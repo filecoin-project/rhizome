@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -22,14 +23,14 @@ type Entry struct {
 
 type Call struct {
 	ChainID, Sender, Target, Value string
-	GasLimit                      uint64
-	Data                          []byte
+	GasLimit                       uint64
+	Data                           []byte
 }
 
 type Acceptance struct {
 	Client, ClientDatasetID, RoutedDatasetID string
-	AddNonce                                NonceKey
-	CreateNonce                             *NonceKey
+	AddNonce                                 NonceKey
+	CreateNonce                              *NonceKey
 	// Binding is the canonical authorized meaning, excluding interchangeable
 	// signatures and transport-only upload IDs. Call retains the exact first calldata.
 	Binding []byte
@@ -135,8 +136,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 		pieces[i] = entry.PieceCID
 	}
 	err = s.begin(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO rhizome_senders (chain_id, sender)
-			VALUES ($1::text::numeric, $2) ON CONFLICT DO NOTHING`, a.Call.ChainID, a.Call.Sender); err != nil {
+		if err := senderlane.Ensure(ctx, tx, a.Call.ChainID, a.Call.Sender); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO rhizome_admissions

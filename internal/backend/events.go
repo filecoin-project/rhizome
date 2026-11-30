@@ -10,7 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 )
 
 func (c *Client) checkEvents(op Operation, receipt *minedReceipt, out *Inclusion, expected outcome) error {
@@ -18,9 +18,9 @@ func (c *Client) checkEvents(op Operation, receipt *minedReceipt, out *Inclusion
 	payee := common.BytesToHash(c.cfg.Payee[:])
 	var verifierCreated, fwssCreated bool
 	var verifierCount, fwssCount int
-	pieces := make([]evm.Piece, len(op.PieceCIDs))
+	pieces := make([]piececid.Piece, len(op.PieceCIDs))
 	for i, text := range op.PieceCIDs {
-		piece, err := evm.DecodePieceCID(text)
+		piece, err := piececid.ParseText(text)
 		if err != nil {
 			return fmt.Errorf("invalid saved piece %d: %w", i, err)
 		}
@@ -95,7 +95,7 @@ func (c *Client) checkEvents(op Operation, receipt *minedReceipt, out *Inclusion
 	return nil
 }
 
-func matchPacked(log *types.Log, set *big.Int, first uint64, pieces []evm.Piece) (int, error) {
+func matchPacked(log *types.Log, set *big.Int, first uint64, pieces []piececid.Piece) (int, error) {
 	event, err := contractevents.PDPPiecesAddedV2.Decode(log)
 	if err != nil {
 		return 0, fmt.Errorf("decode verifier packed append event: %w", err)
@@ -105,8 +105,8 @@ func matchPacked(log *types.Log, set *big.Int, first uint64, pieces []evm.Piece)
 		return 0, errors.New("unexpected verifier packed append position or count")
 	}
 	for i, cid := range cids {
-		piece := pieces[i].Bytes
-		if common.Hash(cid.Header) != common.BytesToHash(piece[:len(piece)-32]) || !bytes.Equal(cid.Root[:], piece[len(piece)-32:]) {
+		piece := pieces[i]
+		if common.Hash(cid.Header) != common.BytesToHash(piece.Header()) || cid.Root != piece.Root() {
 			return 0, errors.New("verifier packed append event contradicts ordered backend pieces")
 		}
 	}

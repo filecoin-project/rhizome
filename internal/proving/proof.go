@@ -2,7 +2,6 @@ package proving
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,7 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
@@ -40,7 +39,7 @@ func challengeIndices(seed common.Hash, dataset, count, leaves uint64) []*big.In
 	return indices
 }
 
-func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64) (common.Hash, []target, map[uint64]evm.Piece, error) {
+func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64) (common.Hash, []target, map[uint64]piececid.Piece, error) {
 	seed, err := a.beacon(ctx, s.view, s.Challenge)
 	if err != nil {
 		return common.Hash{}, nil, nil, err
@@ -69,10 +68,10 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 	if err := a.readAll(ctx, s.view, reads); err != nil {
 		return common.Hash{}, nil, nil, err
 	}
-	pieces := make(map[uint64]evm.Piece, len(byPiece))
+	pieces := make(map[uint64]piececid.Piece, len(byPiece))
 	hashes := make([]common.Hash, len(cids))
 	for pieceID, i := range byPiece {
-		piece, err := decodeCID(cids[i].Data)
+		piece, err := piececid.ParseBinary(cids[i].Data)
 		if err != nil {
 			return common.Hash{}, nil, nil, fmt.Errorf("decode verifier piece %d: %w", pieceID, err)
 		}
@@ -82,7 +81,7 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 	for i := range targets {
 		t := &targets[i]
 		piece := pieces[t.Piece]
-		if t.Leaf >= uint64(1)<<piece.Bytes[len(piece.Bytes)-33] {
+		if t.Leaf >= piece.LeafCount() {
 			return common.Hash{}, nil, nil, errors.New("verifier challenge offset is outside its piece")
 		}
 		t.CID = hashes[byPiece[t.Piece]]
@@ -124,7 +123,7 @@ func (a *Adapter) planProof(ctx context.Context, s datasetState, e expected, sou
 	return a.preflight(ctx, Prove, e, s.view, data, fee)
 }
 
-func collect(ctx context.Context, source Source, targets []target, pieces map[uint64]evm.Piece) ([]contractevents.IPDPTypesProof, error) {
+func collect(ctx context.Context, source Source, targets []target, pieces map[uint64]piececid.Piece) ([]contractevents.IPDPTypesProof, error) {
 	// Deduplicate leaf requests by verifier piece, and preserve the original
 	// ordered (including repeated) verifier slots when assembling calldata.
 	type group struct {
@@ -161,7 +160,7 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 			return nil, fmt.Errorf("wrong witness count for piece %d", g.id)
 		}
 		for j := range resp {
-			if !verifyBranch(piece, g.leaves[j], resp[j]) {
+			if !resp[j].Verify(piece, g.leaves[j]) {
 				return nil, fmt.Errorf("invalid witness for piece %d leaf %d", g.id, g.leaves[j])
 			}
 		}
@@ -173,25 +172,4 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 		out[i] = contractevents.IPDPTypesProof{Leaf: p.Leaf, Proof: p.Siblings}
 	}
 	return out, nil
-}
-
-func verifyBranch(piece evm.Piece, position uint64, proof witness.Proof) bool {
-	height := int(piece.Bytes[len(piece.Bytes)-33])
-	if len(proof.Siblings) != height || position >= uint64(1)<<height {
-		return false
-	}
-	var pair [64]byte
-	node := proof.Leaf
-	for _, sibling := range proof.Siblings {
-		left, right := node, sibling
-		if position&1 != 0 {
-			left, right = right, left
-		}
-		copy(pair[:32], left[:])
-		copy(pair[32:], right[:])
-		node = sha256.Sum256(pair[:])
-		node[31] &= 0x3f
-		position >>= 1
-	}
-	return node == [32]byte(piece.Bytes[len(piece.Bytes)-32:])
 }

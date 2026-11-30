@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/piececid"
 	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
@@ -122,9 +123,19 @@ func TestBuildRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func mustPiece(t *testing.T, text string) piececid.Piece {
+	t.Helper()
+	piece, err := piececid.ParseText(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return piece
+}
+
 func TestFetchValidatesDirectRawResource(t *testing.T) {
 	raw := sequencePiece()
 	const path = "/provider/public/" + sequenceCID
+	piece := mustPiece(t, sequenceCID)
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -170,7 +181,7 @@ func TestFetchValidatesDirectRawResource(t *testing.T) {
 			defer s.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			proofs, err := witness.Fetch(ctx, s.URL+path+"?scope=proof", sequenceCID, []uint64{3, 1})
+			proofs, err := witness.Fetch(ctx, s.URL+path+"?scope=proof", piece, []uint64{3, 1})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("Fetch error = %v, want %q", err, tc.wantErr)
@@ -199,7 +210,7 @@ func TestFetchRejectsOutOfBudgetPieceBeforeRequest(t *testing.T) {
 	}))
 	defer s.Close()
 	cid := pieceCID(witness.MaxRawSize+1, 12, [32]byte{})
-	_, err := witness.Fetch(t.Context(), s.URL, cid, []uint64{0})
+	_, err := witness.Fetch(t.Context(), s.URL, mustPiece(t, cid), []uint64{0})
 	if err == nil || !strings.Contains(err.Error(), "witness limit") {
 		t.Fatalf("Fetch error = %v, want size limit error", err)
 	}
@@ -225,8 +236,9 @@ func TestFetchContextCancelsBodyRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(deadline)
 	defer cancel()
 	result := make(chan error, 1)
+	piece := mustPiece(t, sequenceCID)
 	go func() {
-		_, err := witness.Fetch(ctx, s.URL, sequenceCID, []uint64{0})
+		_, err := witness.Fetch(ctx, s.URL, piece, []uint64{0})
 		result <- err
 	}()
 	select {

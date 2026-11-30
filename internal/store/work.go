@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -98,65 +97,19 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 			nonce = n
 			return err
 		}
-		if err := CheckAdmissionReservation(ctx, tx, w.chainID, w.sender); err != nil {
-			return err
-		}
 		var err error
-		nonce, err = NextSenderNonce(chainNext, w.nextNonce)
-		if err == ErrSenderNonceExhausted {
+		nonce, err = w.lane.Reserve(ctx, w.owner(), chainNext)
+		if err == senderlane.ErrExhausted {
 			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE rhizome_admissions SET sender_nonce = $2::text::numeric, reserved = true
-			WHERE id = $1`, w.id, strconv.FormatUint(nonce, 10))
-		if err == nil {
-			return nil
-		}
-		// Fulfillment adds this guard to the v1 admission schema. Match only
-		// its error so a plain v1 schema still works without the proof column.
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "40001" && pgErr.Message == "sender has an outstanding proof reservation" {
-			return ErrSenderBusy
-		}
+		_, err = tx.Exec(ctx, `UPDATE rhizome_admissions SET sender_nonce = $2::text::numeric WHERE id = $1`,
+			w.id, strconv.FormatUint(nonce, 10))
 		return err
 	})
 	return nonce, err
-}
-
-// CheckAdmissionReservation checks the admission side of the sender lane.
-// Call after locking the sender, in a fresh statement that sees any
-// reservation committed while waiting for the lock.
-func CheckAdmissionReservation(ctx context.Context, tx pgx.Tx, chainID, sender string) error {
-	var busy bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rhizome_admissions
-		WHERE chain_id = $1::text::numeric AND sender = $2 AND reserved)`, chainID, sender).Scan(&busy); err != nil {
-		return err
-	}
-	if busy {
-		return ErrSenderBusy
-	}
-	return nil
-}
-
-// ErrSenderNonceExhausted means assigning the next nonce would overflow the lane.
-var ErrSenderNonceExhausted = errors.New("sender nonce exhausted")
-
-// NextSenderNonce selects a fresh nonce, guarding against stale chain reads.
-// Existing assignments must bypass it so they can be replayed exactly.
-func NextSenderNonce(chainNext uint64, floor *string) (uint64, error) {
-	if floor != nil {
-		n, err := strconv.ParseUint(*floor, 10, 64)
-		if err != nil {
-			return chainNext, fmt.Errorf("read sender nonce floor: %w", err)
-		}
-		chainNext = max(chainNext, n)
-	}
-	if chainNext == math.MaxUint64 {
-		return chainNext, ErrSenderNonceExhausted
-	}
-	return chainNext, nil
 }
 
 // SaveSigned persists the first signed bytes and hash before external submission.
@@ -276,14 +229,10 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 				return ErrConflict
 			}
 		}
-		if w.reserved {
-			if _, err := tx.Exec(ctx, `UPDATE rhizome_senders
-				SET next_nonce = greatest(next_nonce, $3::text::numeric + 1)
-				WHERE chain_id = $1::text::numeric AND sender = $2`, w.chainID, w.sender, *w.nonce); err != nil {
-				return err
-			}
+		if err := w.lane.Consume(ctx, w.owner(), *w.nonce); err != nil {
+			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET state = $2, receipt_block_hash = $3, reserved = false,
+		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET state = $2, receipt_block_hash = $3,
 			lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($4::bigint * interval '1 microsecond'))
 			WHERE id = $1`, w.id, state, block, recheckAfter.Microseconds())
 		return err
@@ -312,13 +261,16 @@ func finish(ctx context.Context, tx pgx.Tx, id pgtype.UUID, delay time.Duration)
 }
 
 type lockedWork struct {
-	id                     pgtype.UUID
-	chainID, sender        string
-	nonce, nextNonce       *string
+	id                      pgtype.UUID
+	lane                    *senderlane.Locked
+	nonce                   *string
 	signedHash, receiptHash *string
-	routedID               *string
-	reserved               bool
-	entryCount             int
+	routedID                *string
+	entryCount              int
+}
+
+func (w lockedWork) owner() senderlane.Owner {
+	return senderlane.Owner{Kind: senderlane.Admission, ID: w.id}
 }
 
 func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(pgx.Tx, lockedWork) error) error {
@@ -330,12 +282,16 @@ func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(
 		if sender {
 			// Sender before admission, including receipt publication. NO KEY UPDATE
 			// permits unrelated admissions to reference an existing sender account.
-			err := tx.QueryRow(ctx, `SELECT s.chain_id::text, s.sender, s.next_nonce::text FROM rhizome_senders AS s
-				JOIN rhizome_admissions AS a ON a.chain_id = s.chain_id AND a.sender = s.sender
-				WHERE a.id = $1 FOR NO KEY UPDATE OF s`, w.id).Scan(&w.chainID, &w.sender, &w.nextNonce)
+			var chainID, address string
+			err := tx.QueryRow(ctx, `SELECT chain_id::text, sender FROM rhizome_admissions WHERE id = $1`,
+				w.id).Scan(&chainID, &address)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrLostClaim
 			}
+			if err != nil {
+				return err
+			}
+			w.lane, err = senderlane.Lock(ctx, tx, chainID, address)
 			if err != nil {
 				return err
 			}
@@ -344,14 +300,14 @@ func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(
 		// snapshot before lock acquisition. Apply holds the lock until commit.
 		err := tx.QueryRow(ctx, `WITH locked AS MATERIALIZED (
 			SELECT sender_nonce, signed_hash, receipt_block_hash,
-				reserved, entry_count, routed_dataset_id, generation, lease_until
+				entry_count, routed_dataset_id, generation, lease_until
 			FROM rhizome_admissions WHERE id = $1 FOR UPDATE
 		)
 		SELECT sender_nonce::text, signed_hash, receipt_block_hash,
-			reserved, entry_count, routed_dataset_id::text FROM locked
+			entry_count, routed_dataset_id::text FROM locked
 		WHERE generation = $2 AND lease_until > clock_timestamp()`, w.id, c.Generation).
 			Scan(&w.nonce, &w.signedHash, &w.receiptHash,
-				&w.reserved, &w.entryCount, &w.routedID)
+				&w.entryCount, &w.routedID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrLostClaim
 		}

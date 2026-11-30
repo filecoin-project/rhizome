@@ -20,16 +20,16 @@ import (
 // Worker reconciles the disposable devnet's single Upload SP and managed
 // datasets. Lease and effect identity live in PostgreSQL, not in the pod.
 type Worker struct {
-	saved     *fulfillmentstore.Store
-	admission *store.Store
-	chain     *evm.Adapter
-	backend   *backend.Client
-	proving   *proving.Adapter
-	chainCfg  evm.Config
-	provider  string
-	scope     string
-	obs       *telemetry.Instruments
-	logger    *slog.Logger
+	saved      *fulfillmentstore.Store
+	admission  *store.Store
+	chain      *evm.Adapter
+	backend    *backend.Client
+	proving    *proving.Adapter
+	chainCfg   evm.Config
+	providerID store.ProviderID
+	scope      string
+	obs        *telemetry.Instruments
+	logger     *slog.Logger
 
 	pieceCursor   string
 	datasetCursor uint64
@@ -38,15 +38,14 @@ type Worker struct {
 	scanPlacement bool
 }
 
-func New(saved *fulfillmentstore.Store, admission *store.Store, chain *evm.Adapter, backendClient *backend.Client, prover *proving.Adapter, cfg evm.Config, route store.ProviderRoute, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
-	provider := route.Key()
+func New(saved *fulfillmentstore.Store, admission *store.Store, chain *evm.Adapter, backendClient *backend.Client, prover *proving.Adapter, cfg evm.Config, providerID store.ProviderID, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
 	scopeHash := sha256.New()
-	for _, item := range []string{cfg.ChainID.String(), cfg.Verifier.Hex(), cfg.FWSS.Hex(), cfg.Sender.Hex(), provider} {
+	for _, item := range []string{cfg.ChainID.String(), cfg.Verifier.Hex(), cfg.FWSS.Hex(), cfg.Sender.Hex(), string(providerID)} {
 		_, _ = scopeHash.Write([]byte(item))
 		_, _ = scopeHash.Write([]byte{0})
 	}
 	return &Worker{saved: saved, admission: admission, chain: chain, backend: backendClient, proving: prover, chainCfg: cfg,
-		provider: provider, scope: "devnet-v1/" + hex.EncodeToString(scopeHash.Sum(nil)), obs: obs, logger: logger}
+		providerID: providerID, scope: "devnet-v1/" + hex.EncodeToString(scopeHash.Sum(nil)), obs: obs, logger: logger}
 }
 
 func (w *Worker) Run(claims, drained context.Context) {

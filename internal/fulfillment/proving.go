@@ -2,28 +2,23 @@ package fulfillment
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
-const proofDatasetPrefix = "proof/dataset/"
-
-type proofPlan struct {
-	Dataset       uint64
-	Kind          proving.Kind
-	SemanticKey   common.Hash
-	ExpectedState []byte
-}
+const (
+	proofDatasetPrefix = "proof/dataset/"
+	proofActionPrefix  = "proof/action/"
+)
 
 type proofProgress struct {
 	Active    string
@@ -42,7 +37,7 @@ func (w *Worker) advanceProving(ctx context.Context, lease fulfillmentstore.Leas
 	if !errors.Is(err, fulfillmentstore.ErrNotFound) {
 		return err
 	}
-	dataset, err := w.admission.NextProvingDataset(ctx, w.datasetCursor)
+	dataset, err := w.admission.NextProvingDataset(ctx, w.providerID, w.datasetCursor)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -97,11 +92,11 @@ func (w *Worker) reconcileDataset(ctx context.Context, lease fulfillmentstore.Le
 			if !canonical {
 				return true, w.saved.ClearProofReceipt(ctx, lease, op.Key, op.Receipt.BlockHash)
 			}
-			var plan proofPlan
-			if err := json.Unmarshal(op.Expected, &plan); err != nil {
+			action, err := w.restoreProof(op)
+			if err != nil {
 				return false, err
 			}
-			if intendedEffect(op) && plan.Kind == proving.Prove {
+			if intendedEffect(op) && action.Kind() == proving.Prove {
 				state.LastProof = op.Key
 			}
 		}
@@ -113,16 +108,15 @@ func (w *Worker) reconcileDataset(ctx context.Context, lease fulfillmentstore.Le
 		return false, err
 	}
 	state.Attempt++
-	state.Active = fmt.Sprintf("proof/action/%s/%d", plan.Action.Key.Hex(), state.Attempt)
+	state.Active = fmt.Sprintf("%s%s/%d", proofActionPrefix, plan.Action.Key().Hex(), state.Attempt)
 	if _, err := w.saved.GetProof(ctx, w.scope, state.Active); errors.Is(err, fulfillmentstore.ErrNotFound) {
-		payload, err := json.Marshal(proofPlan{
-			Dataset: dataset, Kind: plan.Action.Kind, SemanticKey: plan.Action.Key, ExpectedState: plan.Action.ExpectedState,
-		})
+		payload, err := plan.Action.PersistedState()
 		if err != nil {
 			return false, err
 		}
+		exact := plan.Action.Call()
 		call := store.Call{ChainID: w.chainCfg.ChainID.String(), Sender: w.chainCfg.Sender.Hex(), Target: w.chainCfg.Verifier.Hex(),
-			Value: plan.Action.Value.String(), Data: plan.Action.Calldata, GasLimit: plan.Action.Gas}
+			Value: exact.Value.String(), Data: exact.Data, GasLimit: exact.GasLimit}
 		if _, err := w.saved.PrepareProof(ctx, lease, state.Active, call, payload); err != nil {
 			return false, err
 		}
@@ -132,40 +126,31 @@ func (w *Worker) reconcileDataset(ctx context.Context, lease fulfillmentstore.Le
 	return true, saveRecord(ctx, w.saved, lease, key, rev, state)
 }
 
-func (w *Worker) source(dataset uint64) proving.Source {
-	return func(ctx context.Context, pieceID uint64, piece evm.Piece, leaves []uint64) ([]witness.Proof, error) {
-		member, err := w.admission.Membership(ctx, dataset, pieceID)
-		if err != nil {
-			return nil, err
-		}
-		if member.PieceCID != piece.CID || member.Provider != w.provider {
-			return nil, errors.New("challenge does not match retained client-facing membership and Upload SP")
-		}
-		var route store.ProviderRoute
-		if err := json.Unmarshal([]byte(member.Provider), &route); err != nil {
-			return nil, err
-		}
-		return witness.Fetch(ctx, route.PieceURL(piece.CID), piece.CID, leaves)
-	}
-}
-
 func intendedEffect(proof fulfillmentstore.Proof) bool {
 	return proof.Receipt != nil && proof.Receipt.Success && proof.Signed != nil && proof.Receipt.TxHash == proof.Signed.Hash
 }
 
-func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof) error {
-	var plan proofPlan
-	if err := json.Unmarshal(op.Expected, &plan); err != nil {
-		return err
+func (w *Worker) restoreProof(op fulfillmentstore.Proof) (*proving.Action, error) {
+	key, prefixed := strings.CutPrefix(op.Key, proofActionPrefix)
+	digest, attempt, _ := strings.Cut(key, "/")
+	var semanticKey common.Hash
+	if _, err := strconv.ParseUint(attempt, 10, 64); !prefixed || err != nil || semanticKey.UnmarshalText([]byte(digest)) != nil {
+		return nil, errors.New("invalid persisted proving attempt key")
 	}
 	value, ok := new(big.Int).SetString(op.Call.Value, 10)
-	if !ok || value.Sign() < 0 || op.Call.ChainID != w.chainCfg.ChainID.String() ||
+	if !ok || op.Call.ChainID != w.chainCfg.ChainID.String() ||
 		common.HexToAddress(op.Call.Sender) != w.chainCfg.Sender || common.HexToAddress(op.Call.Target) != w.chainCfg.Verifier {
-		return errors.New("proof transaction does not match configured execution scope")
+		return nil, errors.New("proof transaction does not match configured execution scope")
 	}
-	action := proving.Action{Kind: plan.Kind, Key: plan.SemanticKey, ExpectedState: plan.ExpectedState,
-		Calldata: op.Call.Data, Value: value, Gas: op.Call.GasLimit}
-	if handled, err := w.reconcileProofBroadcast(ctx, lease, op, plan, action); handled || err != nil {
+	return proving.RestoreAction(semanticKey, op.Expected, proving.Call{Data: op.Call.Data, Value: value, GasLimit: op.Call.GasLimit})
+}
+
+func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof) error {
+	action, err := w.restoreProof(op)
+	if err != nil {
+		return err
+	}
+	if handled, err := w.reconcileProofBroadcast(ctx, lease, op, action); handled || err != nil {
 		return err
 	}
 	valid, err := w.proving.Check(ctx, action)
@@ -176,7 +161,7 @@ func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease,
 		if !op.Broadcast {
 			return w.saved.CancelProof(ctx, lease, op.Key)
 		}
-		return w.replaceProofWithCancellation(ctx, lease, op, plan.Dataset)
+		return w.replaceProofWithCancellation(ctx, lease, op, action.Dataset())
 	}
 	var raw []byte
 	if op.Signed != nil {
@@ -198,7 +183,7 @@ func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease,
 
 // Reconcile the original transaction first, even when a cancellation is pending.
 // With neither a receipt nor a saved replacement, the caller rechecks the proof.
-func (w *Worker) reconcileProofBroadcast(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, plan proofPlan, action proving.Action) (bool, error) {
+func (w *Worker) reconcileProofBroadcast(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, action *proving.Action) (bool, error) {
 	if op.Signed == nil || !op.Broadcast {
 		return false, nil
 	}
@@ -207,17 +192,17 @@ func (w *Worker) reconcileProofBroadcast(ctx context.Context, lease fulfillments
 		return false, err
 	}
 	if included != nil {
-		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Signed.Hash, string(plan.Kind), plan.Dataset, included)
+		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Signed.Hash, string(action.Kind()), action.Dataset(), included)
 	}
 	if op.Cancellation == nil {
 		return false, nil
 	}
-	included, err = w.proving.ReceiptCancellation(ctx, common.HexToHash(op.Cancellation.Hash), plan.Dataset)
+	included, err = w.proving.ReceiptCancellation(ctx, common.HexToHash(op.Cancellation.Hash), action.Dataset())
 	if err != nil {
 		return false, err
 	}
 	if included != nil {
-		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Cancellation.Hash, "cancel", plan.Dataset, included)
+		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Cancellation.Hash, "cancel", action.Dataset(), included)
 	}
 	return true, w.chain.Broadcast(ctx, op.Cancellation.Raw)
 }
@@ -238,7 +223,7 @@ func (w *Worker) replaceProofWithCancellation(ctx context.Context, lease fulfill
 	return w.chain.Broadcast(ctx, tx.Raw)
 }
 
-func (w *Worker) signAndCheckpointProof(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, action proving.Action) ([]byte, error) {
+func (w *Worker) signAndCheckpointProof(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, action *proving.Action) ([]byte, error) {
 	var nonce uint64
 	if op.SenderNonce != nil {
 		nonce = *op.SenderNonce
@@ -252,7 +237,8 @@ func (w *Worker) signAndCheckpointProof(ctx context.Context, lease fulfillmentst
 			return nil, err
 		}
 	}
-	tx, err := w.chain.Sign(ctx, nonce, action.Calldata, action.Value, action.Gas)
+	call := action.Call()
+	tx, err := w.chain.Sign(ctx, nonce, call.Data, call.Value, call.GasLimit)
 	if err != nil {
 		return nil, err
 	}

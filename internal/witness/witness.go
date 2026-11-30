@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 )
 
 // MaxRawSize is the largest piece the full-piece devnet source can read.
@@ -35,13 +35,39 @@ type Proof struct {
 	Siblings [][32]byte
 }
 
+// Verify checks that this branch proves the given position in piece.
+func (p Proof) Verify(piece piececid.Piece, position uint64) bool {
+	if len(p.Siblings) != int(piece.Height()) || position >= piece.LeafCount() {
+		return false
+	}
+	var pair [2 * nodeSize]byte
+	node := p.Leaf
+	for _, sibling := range p.Siblings {
+		left, right := node, sibling
+		if position&1 != 0 {
+			left, right = right, left
+		}
+		copy(pair[:nodeSize], left[:])
+		copy(pair[nodeSize:], right[:])
+		node = parentHash(pair[:])
+		position >>= 1
+	}
+	return node == piece.Root()
+}
+
+func parentHash(pair []byte) [nodeSize]byte {
+	sum := sha256.Sum256(pair)
+	sum[nodeSize-1] &= 0x3f
+	return sum
+}
+
 // Fetch retrieves an entire raw piece from the configured direct resource URL,
 // using ctx for the deadline, then verifies it and builds proofs in input order.
-func Fetch(ctx context.Context, resourceURL, pieceCID string, positions []uint64) ([]Proof, error) {
-	piece, height, err := geometry(pieceCID, positions)
-	if err != nil {
+func Fetch(ctx context.Context, resourceURL string, piece piececid.Piece, positions []uint64) ([]Proof, error) {
+	if err := checkGeometry(piece, positions); err != nil {
 		return nil, err
 	}
+	size := piece.RawSize()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resourceURL, nil)
 	if err != nil {
@@ -64,13 +90,13 @@ func Fetch(ctx context.Context, resourceURL, pieceCID string, positions []uint64
 	if len(resp.Header.Values("Content-Range")) != 0 {
 		return nil, fmt.Errorf("fetching full piece: unexpected Content-Range")
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != piece.RawSize {
-		return nil, fmt.Errorf("full-piece Content-Length is %d bytes, want %d", resp.ContentLength, piece.RawSize)
+	if resp.ContentLength >= 0 && resp.ContentLength != size {
+		return nil, fmt.Errorf("full-piece Content-Length is %d bytes, want %d", resp.ContentLength, size)
 	}
 
-	raw := make([]byte, piece.RawSize)
+	raw := make([]byte, size)
 	if n, err := io.ReadFull(resp.Body, raw); err != nil {
-		return nil, fmt.Errorf("reading full piece (%d of %d bytes): %w", n, piece.RawSize, err)
+		return nil, fmt.Errorf("reading full piece (%d of %d bytes): %w", n, size, err)
 	}
 	if resp.ContentLength < 0 {
 		// Limit an unknown-length response to the signed size plus an EOF probe.
@@ -79,58 +105,55 @@ func Fetch(ctx context.Context, resourceURL, pieceCID string, positions []uint64
 			if err != nil {
 				return nil, fmt.Errorf("checking end of full piece: %w", err)
 			}
-			return nil, fmt.Errorf("full-piece response exceeds the expected %d bytes", piece.RawSize)
+			return nil, fmt.Errorf("full-piece response exceeds the expected %d bytes", size)
 		}
 	}
-	return build(piece, height, raw, positions)
+	return build(piece, raw, positions)
 }
 
 // Build verifies raw against pieceCID and returns proofs for piece-relative FR32
 // leaf positions, in input order. The tree is zero-filled to the CID's height.
 func Build(pieceCID string, raw []byte, positions []uint64) ([]Proof, error) {
-	piece, height, err := geometry(pieceCID, positions)
+	piece, err := piececid.ParseText(pieceCID)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) != piece.RawSize {
-		return nil, fmt.Errorf("raw piece is %d bytes, want %d", len(raw), piece.RawSize)
+	if err := checkGeometry(piece, positions); err != nil {
+		return nil, err
 	}
-	return build(piece, height, raw, positions)
+	if size := piece.RawSize(); int64(len(raw)) != size {
+		return nil, fmt.Errorf("raw piece is %d bytes, want %d", len(raw), size)
+	}
+	return build(piece, raw, positions)
 }
 
 const nodeSize = sha256.Size
 
-func geometry(pieceCID string, positions []uint64) (evm.Piece, int, error) {
-	piece, err := evm.DecodePieceCID(pieceCID)
-	if err != nil {
-		return evm.Piece{}, 0, err
+func checkGeometry(piece piececid.Piece, positions []uint64) error {
+	if size := piece.RawSize(); size > MaxRawSize {
+		return fmt.Errorf("raw piece is %d bytes, full-piece witness limit is %d", size, MaxRawSize)
 	}
-	if piece.RawSize > MaxRawSize {
-		return evm.Piece{}, 0, fmt.Errorf("raw piece is %d bytes, full-piece witness limit is %d", piece.RawSize, MaxRawSize)
-	}
-	height := int(piece.Bytes[len(piece.Bytes)-nodeSize-1])
-	leaves := uint64(1) << height
+	leaves := piece.LeafCount()
 	for _, pos := range positions {
 		if pos >= leaves {
-			return evm.Piece{}, 0, fmt.Errorf("FR32 leaf index %d is outside the %d-leaf piece", pos, leaves)
+			return fmt.Errorf("FR32 leaf index %d is outside the %d-leaf piece", pos, leaves)
 		}
 	}
-	return piece, height, nil
+	return nil
 }
 
-func build(piece evm.Piece, height int, raw []byte, positions []uint64) ([]Proof, error) {
+func build(piece piececid.Piece, raw []byte, positions []uint64) ([]Proof, error) {
+	height := int(piece.Height())
 	leaves := 1 << height
 	// Store the tree as a binary heap, so children are adjacent for hashing.
 	tree := make([]byte, 2*leaves*nodeSize)
 	padFR32(tree[leaves*nodeSize:], raw)
 	for i := leaves - 1; i > 0; i-- {
 		off := 2 * i * nodeSize
-		sum := sha256.Sum256(tree[off : off+2*nodeSize])
-		sum[nodeSize-1] &= 0x3f
+		sum := parentHash(tree[off : off+2*nodeSize])
 		copy(tree[i*nodeSize:], sum[:])
 	}
-	digest := [nodeSize]byte(piece.Bytes[len(piece.Bytes)-nodeSize:])
-	if [nodeSize]byte(tree[nodeSize:]) != digest {
+	if [nodeSize]byte(tree[nodeSize:]) != piece.Root() {
 		return nil, fmt.Errorf("raw piece commitment does not match PieceCIDv2")
 	}
 

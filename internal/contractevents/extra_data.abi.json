@@ -1,0 +1,27 @@
+{
+  "combined": [
+    {"name": "createPayload", "type": "bytes"},
+    {"name": "addPayload", "type": "bytes"}
+  ],
+  "create": [
+    {"name": "payer", "type": "address"},
+    {"name": "clientDataSetId", "type": "uint256"},
+    {"name": "metadataKeys", "type": "string[]"},
+    {"name": "metadataValues", "type": "string[]"},
+    {"name": "signature", "type": "bytes"}
+  ],
+  "createWithTerms": [
+    {"name": "payer", "type": "address"},
+    {"name": "clientDataSetId", "type": "uint256"},
+    {"name": "metadataKeys", "type": "string[]"},
+    {"name": "metadataValues", "type": "string[]"},
+    {"name": "signature", "type": "bytes"},
+    {"name": "storageTermsId", "type": "bytes32"}
+  ],
+  "add": [
+    {"name": "nonce", "type": "uint256"},
+    {"name": "pieceMetadataKeys", "type": "string[][]"},
+    {"name": "pieceMetadataValues", "type": "string[][]"},
+    {"name": "signature", "type": "bytes"}
+  ]
+}

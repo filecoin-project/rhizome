@@ -2,7 +2,6 @@ package proving
 
 import (
 	"context"
-	"encoding/base32"
 	"errors"
 	"fmt"
 	"math/big"
@@ -122,15 +121,6 @@ func (a *Adapter) beacon(ctx context.Context, view evm.View, epoch uint64) (comm
 		return common.Hash{}, errors.New("native beacon digest differs from the pinned verifier seed")
 	}
 	return seed, nil
-}
-
-var cidBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
-
-func decodeCID(data []byte) (evm.Piece, error) {
-	if len(data) < 39 || len(data) > 47 {
-		return evm.Piece{}, errors.New("verifier does not contain a PieceCIDv2")
-	}
-	return evm.DecodePieceCID("b" + cidBase32.EncodeToString(data))
 }
 
 const maxFEVMGas = 10_000_000_000

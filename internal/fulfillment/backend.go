@@ -34,7 +34,7 @@ type backendSlot struct {
 }
 
 func (w *Worker) advanceBackend(ctx context.Context, lease fulfillmentstore.Lease) error {
-	cid, err := w.admission.NextSourcePiece(ctx, w.provider, w.pieceCursor)
+	cid, err := w.admission.NextSourcePiece(ctx, w.providerID, w.pieceCursor)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}

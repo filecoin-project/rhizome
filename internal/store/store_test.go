@@ -40,37 +40,41 @@ func requireError(t *testing.T, got, want error) {
 	}
 }
 
+var testUploadRoute = ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public"}
+
 func TestPostgresUploadIdempotency(t *testing.T) {
 	ctx, one, two := postgres(t)
-	binding := []byte("size=128&cid=piece")
+	size := uint64(128)
+	constraints := UploadConstraints{Size: &size}
 	start := make(chan struct{})
 	type result struct {
 		upload Upload
 		err    error
 	}
 	results := make(chan result, 2)
-	for store, provider := range map[*Store]string{one: "provider-A", two: "provider-B"} {
+	for store, route := range map[*Store]ProviderRoute{one: testUploadRoute, two: {ServiceURL: "http://other/pdp", RetrievalURL: "http://other/public"}} {
 		go func() {
 			<-start
-			u, err := store.CreateUpload(ctx, "alice", "key", provider, binding)
+			u, err := store.CreateUpload(ctx, "alice", "key", "provider-A", route, constraints)
 			results <- result{u, err}
 		}()
 	}
 	close(start)
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil || a.upload.ID != b.upload.ID || a.upload.Provider != b.upload.Provider {
+	if a.err != nil || b.err != nil || a.upload.ID != b.upload.ID || a.upload.Route != b.upload.Route {
 		t.Fatalf("uploads do not replay one retained route: %+v, %+v", a, b)
 	}
-	_, err := two.CreateUpload(ctx, "alice", "key", "provider-C", []byte("size=129&cid=piece"))
+	otherSize := uint64(129)
+	_, err := two.CreateUpload(ctx, "alice", "key", "provider-A", testUploadRoute, UploadConstraints{Size: &otherSize})
 	requireError(t, err, ErrConflict)
 	_, err = two.GetUpload(ctx, "bob", a.upload.ID)
 	requireError(t, err, ErrNotFound)
-	bob := must(two.CreateUpload(ctx, "bob", "key", "provider-C", binding))(t)
-	if bob.ID == a.upload.ID || bob.Provider != "provider-C" {
+	bob := must(two.CreateUpload(ctx, "bob", "key", "provider-C", testUploadRoute, constraints))(t)
+	if bob.ID == a.upload.ID || bob.ProviderID != "provider-C" {
 		t.Fatalf("client-scoped key returned another client's route: %+v", bob)
 	}
-	u := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
-	v := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	u := must(one.CreateUpload(ctx, "alice", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
+	v := must(one.CreateUpload(ctx, "alice", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
 	if u.ID == v.ID {
 		t.Fatal("independent requests without an idempotency key reused an upload ID")
 	}
@@ -113,7 +117,7 @@ func withCreate(a Acceptance, nonce string) Acceptance {
 
 func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	ctx, one, two := postgres(t)
-	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
 	a := withCreate(acceptance(upload, "11"), "10")
 	b := withCreate(acceptance(upload, "10"), "11")
 	start := make(chan struct{})
@@ -145,7 +149,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 
 	// Equivalent authorization transport must never replace the first exact call
 	// or reuse one entry for the repeated PieceCID.
-	alternative := must(two.CreateUpload(ctx, "alice", "", "provider-B", nil))(t)
+	alternative := must(two.CreateUpload(ctx, "alice", "", "provider-B", testUploadRoute, UploadConstraints{}))(t)
 	retry := accepted.Acceptance
 	retry.Call.Data = []byte{9, 8, 7, 6}
 	retry.Call.GasLimit++
@@ -172,7 +176,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	_, err = two.FindByNonce(ctx, collision.AddNonce)
 	requireError(t, err, ErrNotFound)
 
-	bob := must(two.CreateUpload(ctx, "bob", "", "provider-A", nil))(t)
+	bob := must(two.CreateUpload(ctx, "bob", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
 	wrongSource := withCreate(acceptance(upload, "13"), "14")
 	wrongSource.Entries[1].UploadID = bob.ID
 	_, err = one.Accept(ctx, wrongSource)
@@ -183,7 +187,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 
 func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, one, two := postgres(t)
-	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
 	a := must(one.Accept(ctx, acceptance(upload, "81")))(t)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
 		t.Fatalf("unpublished admission returned hash %q", hash)

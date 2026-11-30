@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
@@ -24,7 +24,7 @@ func TestChallengeIndicesMatchSolidityPackedWidths(t *testing.T) {
 }
 
 func TestCollectDeduplicatesWithoutReorderingVerifierSlots(t *testing.T) {
-	piece, err := evm.DecodePieceCID("bafkzcibcaabn4iqku7pqecmgm3z5djypffroztafkcbdtqhnguzi2jxdcmboyfy")
+	piece, err := piececid.ParseText("bafkzcibcaabn4iqku7pqecmgm3z5djypffroztafkcbdtqhnguzi2jxdcmboyfy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,12 +38,12 @@ func TestCollectDeduplicatesWithoutReorderingVerifierSlots(t *testing.T) {
 		{Leaf: [32]byte{4}, Siblings: [][32]byte{{3}, left}},
 	}
 	targets := []target{{Piece: 8, Leaf: 3}, {Piece: 2, Leaf: 1}, {Piece: 8, Leaf: 3}, {Piece: 8, Leaf: 0}}
-	pieces := map[uint64]evm.Piece{8: piece, 2: piece}
+	pieces := map[uint64]piececid.Piece{8: piece, 2: piece}
 	t.Run("exact order and distinct bindings", func(t *testing.T) {
 		wantRequests := map[uint64][]uint64{8: {3, 0}, 2: {1}}
-		proofs, err := collect(t.Context(), func(_ context.Context, id uint64, got evm.Piece, leaves []uint64) ([]witness.Proof, error) {
+		proofs, err := collect(t.Context(), func(_ context.Context, id uint64, got piececid.Piece, leaves []uint64) ([]witness.Proof, error) {
 			want, ok := wantRequests[id]
-			if !ok || got.CID != piece.CID || !slices.Equal(leaves, want) {
+			if !ok || got.String() != piece.String() || !slices.Equal(leaves, want) {
 				return nil, errors.New("wrong piece binding or leaf batch")
 			}
 			delete(wantRequests, id)
@@ -65,7 +65,7 @@ func TestCollectDeduplicatesWithoutReorderingVerifierSlots(t *testing.T) {
 		}
 	})
 	t.Run("correct branch is not interchangeable across offsets", func(t *testing.T) {
-		if _, err := collect(t.Context(), func(context.Context, uint64, evm.Piece, []uint64) ([]witness.Proof, error) {
+		if _, err := collect(t.Context(), func(context.Context, uint64, piececid.Piece, []uint64) ([]witness.Proof, error) {
 			return []witness.Proof{paths[0], paths[3]}, nil
 		}, targets, pieces); err == nil {
 			t.Fatal("accepted swapped branches")

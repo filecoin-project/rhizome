@@ -11,11 +11,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
-var (
-	createArgs = chainevidence.MustArguments("address", "uint256", "string[]", "string[]", "bytes")
-	addArgs    = chainevidence.MustArguments("uint256", "string[][]", "string[][]", "bytes")
-)
-
 func (c *Client) head(ctx context.Context) (*chainevidence.Block, error) {
 	view, err := chainevidence.ReadBlock(ctx, c.chain, "latest")
 	if err != nil {

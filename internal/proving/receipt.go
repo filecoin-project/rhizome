@@ -22,16 +22,13 @@ import (
 // denotes the intended effect; a replay that executes on a different period
 // consumes the nonce but is not evidence for the saved action. Raw retains the
 // original RPC status. Missing or orphaned inclusion remains unresolved.
-func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, action Action) (*evm.Inclusion, error) {
-	e, err := decodeAction(action)
-	if err != nil {
-		return nil, err
-	}
-	return a.receipt(ctx, hash, e.Dataset, action.Calldata, action.Value, func(ctx context.Context, view evm.View, logs []*types.Log) (bool, error) {
-		if action.Kind == Prove {
-			return a.proofEffect(ctx, view, e, action.Value, logs)
+func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, action *Action) (*evm.Inclusion, error) {
+	call := action.Call()
+	return a.receipt(ctx, hash, action.Dataset(), call.Data, call.Value, func(ctx context.Context, view evm.View, logs []*types.Log) (bool, error) {
+		if action.Kind() == Prove {
+			return a.proofEffect(ctx, view, action.state, call.Value, logs)
 		}
-		return a.transitionEffect(ctx, view, e, logs)
+		return a.transitionEffect(ctx, view, action.state, logs)
 	})
 }
 

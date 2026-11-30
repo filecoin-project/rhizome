@@ -11,8 +11,6 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/testdb"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -88,7 +86,8 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 		ChainID: "314159", Sender: word("c", 40), Target: word("d", 40), Value: "0",
 		GasLimit: 100_000, Data: []byte{1, 2, 3},
 	}
-	upload := must(admissions.CreateUpload(ctx, "alice", "upload", "curio", []byte("binding")))(t)
+	route := store.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public"}
+	upload := must(admissions.CreateUpload(ctx, "alice", "upload", "curio", route, store.UploadConstraints{}))(t)
 	accept := func(nonce string) store.Claim {
 		t.Helper()
 		accepted := must(admissions.Accept(ctx, store.Acceptance{
@@ -137,21 +136,36 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	_, err = admissions.ReserveNonce(ctx, second, 10)
 	checkError(t, err, store.ErrSenderBusy)
 
-	// A legacy worker bypasses Go error classification, but the same row
-	// update under the sender lock must still fail at the SQL trigger.
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM rhizome_senders
-			WHERE chain_id = $1::text::numeric AND sender = $2 FOR NO KEY UPDATE`, call.ChainID, call.Sender); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET sender_nonce = 11, reserved = true
-			WHERE id = $1::text::uuid`, second.ID)
-		return err
-	})
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
-		t.Fatalf("legacy admission worker reserved the proof lane or got nonretryable error: %v", err)
+	// A replacement coordinator inherits the proof reservation. A stale
+	// coordinator must not be able to cancel it and unblock the admission.
+	_, err = pool.Exec(ctx, `UPDATE rhizome_fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, lease.Scope)
+	checkError(t, err, nil)
+	takeover := must(db.Acquire(ctx, lease.Scope, time.Minute))(t)
+	checkError(t, db.CancelProof(ctx, lease, key), ErrLostLease)
+	lease = takeover
+	if n := must(db.ReserveProofNonce(ctx, lease, key, 20))(t); n != 11 {
+		t.Fatalf("proof takeover assigned nonce %d; want retained 11", n)
 	}
+	_, err = admissions.ReserveNonce(ctx, second, 10)
+	checkError(t, err, store.ErrSenderBusy)
+
+	// Re-including a historical admission may not release the active proof.
+	_, err = pool.Exec(ctx, `UPDATE rhizome_admissions SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, first.ID)
+	checkError(t, err, nil)
+	recheck := must(admissions.ClaimDue(ctx, time.Hour))(t)
+	if recheck.ID != first.ID {
+		t.Fatalf("claimed admission %s for recheck; want %s", recheck.ID, first.ID)
+	}
+	checkError(t, admissions.ClearReceipt(ctx, recheck, 0), nil)
+	replay := must(admissions.ClaimDue(ctx, time.Hour))(t)
+	if n := must(admissions.ReserveNonce(ctx, replay, 11))(t); replay.ID != first.ID || n != 10 {
+		t.Fatalf("replayed admission %s with nonce %d; want %s at nonce 10", replay.ID, n, first.ID)
+	}
+	checkError(t, admissions.RecordReceipt(ctx, replay, store.Receipt{
+		BlockHash: word("a", 64), BlockNumber: 101,
+	}, time.Hour), nil)
+	_, err = admissions.ReserveNonce(ctx, second, 10)
+	checkError(t, err, store.ErrSenderBusy)
 	signed := store.SignedTx{Hash: word("3", 64), Raw: []byte("original tx")}
 	cancel := store.SignedTx{Hash: word("4", 64), Raw: []byte("cancel with same nonce")}
 	checkError(t, db.SaveProofSigned(ctx, lease, key, signed), nil)
@@ -181,10 +195,16 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	if n := must(admissions.ReserveNonce(ctx, second, 10))(t); n != 12 {
 		t.Fatalf("next admission nonce = %d; want 12 after proof cancellation", n)
 	}
-	settleAdmission(second, word("7", 64), word("8", 64))
-
+	_, err = db.ReservedProof(ctx, lease.Scope, call.ChainID, call.Sender)
+	checkError(t, err, ErrNotFound)
+	checkError(t, db.ClearProofReceipt(ctx, lease, key, cancellationReceipt.BlockHash), nil)
+	checkError(t, db.RecordProofReceipt(ctx, lease, key, cancellationReceipt), nil)
 	newKey := "dataset/21/prove/20"
 	must(db.PrepareProof(ctx, lease, newKey, call, []byte("challenge=20")))(t)
+	_, err = db.ReserveProofNonce(ctx, lease, newKey, 10)
+	checkError(t, err, ErrSenderBusy)
+	settleAdmission(second, word("7", 64), word("8", 64))
+
 	if n := must(db.ReserveProofNonce(ctx, lease, newKey, 10))(t); n != 13 {
 		t.Fatalf("new proof nonce = %d; want 13", n)
 	}

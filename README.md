@@ -20,6 +20,8 @@ For the fast loop, run `go test ./cmd/... ./internal/...`; set `TEST_DATABASE_UR
 
 The Kubernetes manifests in [`deploy/`](deploy/) run migrations separately from two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 
+If reusing an external PostgreSQL instance from an earlier spike revision, point Rhizome at a fresh dev database before running `rhizome migrate`. The spike does not upgrade existing databases in place.
+
 This profile is for public test fixtures of at most 64 KiB per piece. Rhizome fetches a full piece, verifies its PieceCID, and builds Merkle witnesses locally instead of using a Curio witness endpoint. The SDK still returns at client-facing inclusion; `/devnet/fulfillment` on the private admin port reports backend placements and Rhizome proof receipts separately. One Curio backend does not meet the production protection target. See the [production integration contracts](docs/design/execution-and-integrations.md).
 
 Use a dedicated MSP sender for this database. An ambiguous Curio submission is reconciled against the original FWSS authorization; a chain success without matching Curio tracking is not reported as a placement. An obsolete, possibly sent proof is resolved through its original nonce. Ordinary AddPieces transactions do not have fee replacement in this profile.

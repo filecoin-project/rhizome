@@ -2,14 +2,16 @@ package evm
 
 import (
 	"bytes"
+	"encoding/base32"
 	"errors"
 	"math/big"
-	"slices"
+	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/fwsshash"
 )
 
@@ -34,7 +36,7 @@ func fixtureConfig() Config {
 	}
 }
 
-func mustPack(t *testing.T, abiArgs abi.Arguments, values ...any) []byte {
+func mustPack(t *testing.T, abiArgs interface{ Pack(...any) ([]byte, error) }, values ...any) []byte {
 	t.Helper()
 	data, err := abiArgs.Pack(values...)
 	if err != nil {
@@ -45,17 +47,17 @@ func mustPack(t *testing.T, abiArgs abi.Arguments, values ...any) []byte {
 
 func sdkCombined(t *testing.T, cfg Config, sig []byte) Request {
 	t.Helper()
-	create := mustPack(t, createArgs, cfg.Sender, big.NewInt(12345), []string{"title"}, []string{"dataset β"}, common.FromHex(fixtureCreate))
-	add := mustPack(t, addArgs, big.NewInt(1), [][]string{{}, {"title"}, {}}, [][]string{{}, {"piece β"}, {}}, sig)
-	return Request{Payer: cfg.Sender, PieceCIDs: []string{cidA, cidB, cidA}, ExtraData: mustPack(t, combinedArgs, create, add)}
+	create := mustPack(t, contractevents.FWSSCreate, cfg.Sender, big.NewInt(12345), []string{"title"}, []string{"dataset β"}, common.FromHex(fixtureCreate))
+	add := mustPack(t, contractevents.FWSSAdd, big.NewInt(1), [][]string{{}, {"title"}, {}}, [][]string{{}, {"piece β"}, {}}, sig)
+	return Request{Payer: cfg.Sender, PieceCIDs: []string{cidA, cidB, cidA}, ExtraData: mustPack(t, contractevents.PDPCreateAndAdd, create, add)}
 }
 
 func sdkAppend(t *testing.T, cfg Config) Request {
 	t.Helper()
-	return Request{Payer: cfg.Sender, DataSetID: big.NewInt(42), PieceCIDs: []string{cidB}, ExtraData: mustPack(t, addArgs, big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(fixtureAppend))}
+	return Request{Payer: cfg.Sender, DataSetID: big.NewInt(42), PieceCIDs: []string{cidB}, ExtraData: mustPack(t, contractevents.FWSSAdd, big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(fixtureAppend))}
 }
 
-func TestSynapseLegacyAuthorizations(t *testing.T) {
+func TestSynapseAuthorizations(t *testing.T) {
 	cfg := fixtureConfig()
 	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
@@ -77,7 +79,7 @@ func TestSynapseLegacyAuthorizations(t *testing.T) {
 		{128, "0x01559120227e03642a607ef886b004bf2c1978463ae1d4693ac0f410eb2d1b7a47fe205e5e750f"},
 		{1016, "0x01559120220005de6815dcb348843215a94de532954b60be550a4bec6e74555665e9a5ec4e0f3c"},
 	} {
-		if got := auth.Pieces[i]; got.RawSize != want.size || !bytes.Equal(got.Bytes, common.FromHex(want.wire)) {
+		if got := auth.Pieces[i]; got.RawSize() != want.size || !bytes.Equal(got.Bytes, common.FromHex(want.wire)) {
 			t.Errorf("piece %d: got %+v, want %+v", i, got, want)
 		}
 	}
@@ -116,6 +118,46 @@ func TestSynapseLegacyAuthorizations(t *testing.T) {
 	}
 }
 
+func TestCreateExtraDataVariant(t *testing.T) {
+	cfg := fixtureConfig()
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
+	req := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
+	create, add, err := payloadWires(true, req.ExtraData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := mustPack(t, chainevidence.MustArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32"),
+		cfg.Sender, big.NewInt(12345), []string{"title"}, []string{"dataset β"}, common.FromHex(fixtureCreate), common.Hash{1})
+	unknown := bytes.Clone(create)
+	unknown[95] = 224 // Neither of the supported FWSS head lengths.
+	aliased := bytes.Clone(terms)
+	copy(aliased[96:128], aliased[64:96]) // Metadata values alias metadata keys.
+	for _, tt := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"Create", create, ""},
+		{"CreateWithTerms", terms, "CreateWithTerms is not supported"},
+		{"unknown head", unknown, "invalid create extraData"},
+		{"truncated terms", terms[:len(terms)-1], "invalid create extraData"},
+		{"aliased terms", aliased, "invalid create extraData"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := req
+			req.ExtraData = mustPack(t, contractevents.PDPCreateAndAdd, tt.data, add)
+			_, err := a.AuthorizeReplay(req, nil)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want invalid request: %s", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestRejectABIAliasingAndNonminimalPiece(t *testing.T) {
 	appendReq := sdkAppend(t, fixtureConfig())
 	// Alias the two nested metadata arrays. They decode to identical empty
@@ -124,13 +166,13 @@ func TestRejectABIAliasingAndNonminimalPiece(t *testing.T) {
 	if _, err := RequestAddNonce(appendReq); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("accepted aliased authorization: %v", err)
 	}
-	piece, err := DecodePieceCID(cidB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonminimal := slices.Clone(piece.Bytes)
-	nonminimal[5] = 127 // A height-3 tree carrying only 127 raw bytes.
-	if _, err := DecodePieceCID("b" + cidBase32.EncodeToString(nonminimal)); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("accepted a nonminimal PieceCID: %v", err)
+	cfg := fixtureConfig()
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
+	appendReq = sdkAppend(t, cfg)
+	encoding := base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+	nonminimal := common.FromHex("0x01559120227f03642a607ef886b004bf2c1978463ae1d4693ac0f410eb2d1b7a47fe205e5e750f")
+	appendReq.PieceCIDs[0] = "b" + encoding.EncodeToString(nonminimal) // Height 3, only 127 raw bytes.
+	if _, err := a.AuthorizeReplay(appendReq, big.NewInt(12345)); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "nonminimal PieceCIDv2 tree") {
+		t.Fatalf("nonminimal PieceCID error = %v", err)
 	}
 }

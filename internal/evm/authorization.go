@@ -1,9 +1,7 @@
 package evm
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"math/big"
 
@@ -11,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 )
 
 // Request is the legacy Synapse wire authorization after HTTP authentication.
@@ -28,7 +27,7 @@ type Authorization struct {
 	ClientDataSetID *big.Int
 	AddNonce        *big.Int
 	CreateNonce     *big.Int
-	Pieces          []Piece
+	Pieces          []piececid.Piece
 	Calldata        []byte
 	Value           *big.Int
 	Binding         []byte
@@ -150,12 +149,12 @@ func (a *Adapter) AuthorizeReplay(req Request, retainedClientDataSetID *big.Int)
 		auth.Value = new(big.Int)
 	}
 
-	auth.Pieces = make([]Piece, len(req.PieceCIDs))
+	auth.Pieces = make([]piececid.Piece, len(req.PieceCIDs))
 	cids := make([]contractevents.CidsCid, len(req.PieceCIDs))
 	for i, text := range req.PieceCIDs {
-		piece, err := DecodePieceCID(text)
+		piece, err := piececid.ParseText(text)
 		if err != nil {
-			return Authorization{}, fmt.Errorf("piece %d: %w", i, err)
+			return Authorization{}, fmt.Errorf("piece %d: %w: %w", i, ErrInvalidRequest, err)
 		}
 		auth.Pieces[i], cids[i] = piece, contractevents.CidsCid{Data: piece.Bytes}
 	}
@@ -184,11 +183,14 @@ func decodePayloads(combined bool, wire []byte) (createPayload, addPayload, erro
 		return create, add, err
 	}
 	if combined {
-		var zero [12]byte
-		if !canonicalTails(created, 2, 1, 1, 0) || !bytes.Equal(created[:12], zero[:]) {
-			return create, add, fmt.Errorf("%w: unsupported legacy create extraData", ErrInvalidRequest)
+		switch contractevents.DetectFWSSCreateFormat(created) {
+		case contractevents.FWSSCreateFormatCreate:
+		case contractevents.FWSSCreateFormatCreateWithTerms:
+			return create, add, fmt.Errorf("%w: CreateWithTerms is not supported", ErrInvalidRequest)
+		default:
+			return create, add, fmt.Errorf("%w: invalid create extraData", ErrInvalidRequest)
 		}
-		fields, err := createArgs.Unpack(created)
+		fields, err := contractevents.FWSSCreate.Unpack(created)
 		if err != nil {
 			return create, add, fmt.Errorf("%w: invalid create extraData: %v", ErrInvalidRequest, err)
 		}
@@ -197,7 +199,7 @@ func decodePayloads(combined bool, wire []byte) (createPayload, addPayload, erro
 			return create, add, fmt.Errorf("%w: mismatched create metadata keys and values", ErrInvalidRequest)
 		}
 	}
-	fields, err := addArgs.Unpack(addition)
+	fields, err := contractevents.FWSSAdd.Unpack(addition)
 	if err != nil {
 		return create, add, fmt.Errorf("%w: invalid add extraData: %v", ErrInvalidRequest, err)
 	}
@@ -218,86 +220,19 @@ func payloadWires(combined bool, wire []byte) (created, added []byte, err error)
 		return nil, nil, fmt.Errorf("%w: extraData exceeds the Filecoin message limit", ErrInvalidRequest)
 	}
 	if combined {
-		if !canonicalTails(wire, 0, 0, 0) {
+		if !contractevents.PDPCreateAndAdd.IsCanonical(wire) {
 			return nil, nil, fmt.Errorf("%w: invalid combined extraData", ErrInvalidRequest)
 		}
-		parts, err := combinedArgs.Unpack(wire)
+		parts, err := contractevents.PDPCreateAndAdd.Unpack(wire)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: invalid combined extraData: %v", ErrInvalidRequest, err)
 		}
 		created, wire = parts[0].([]byte), parts[1].([]byte)
 	}
-	if !canonicalTails(wire, 1, 2, 2, 0) {
+	if !contractevents.FWSSAdd.IsCanonical(wire) {
 		return nil, nil, fmt.Errorf("%w: invalid add extraData", ErrInvalidRequest)
 	}
 	return created, wire, nil
-}
-
-// Check canonical consecutive, non-aliasing dynamic tails before allocating any
-// decoded ABI values. Depth 0 is bytes/string, 1 string[], and 2 string[][].
-func canonicalTails(data []byte, staticWords int, depths ...int) bool {
-	end := 32 * (staticWords + len(depths))
-	if len(data) < end {
-		return false
-	}
-	for i, depth := range depths {
-		if abiSize(data[32*(staticWords+i):]) != end {
-			return false
-		}
-		n := tailSize(data[end:], depth)
-		if n < 0 {
-			return false
-		}
-		end += n
-	}
-	return end == len(data)
-}
-
-func tailSize(data []byte, depth int) int {
-	n := abiSize(data)
-	if n < 0 || n > len(data)-32 {
-		return -1
-	}
-	data = data[32:]
-	if depth == 0 {
-		padded := (n + 31) &^ 31
-		if padded > len(data) {
-			return -1
-		}
-		for _, b := range data[n:padded] {
-			if b != 0 {
-				return -1
-			}
-		}
-		return 32 + padded
-	}
-	if n > len(data)/32 {
-		return -1
-	}
-	end := 32 * n
-	for i := range n {
-		if abiSize(data[i*32:]) != end {
-			return -1
-		}
-		size := tailSize(data[end:], depth-1)
-		if size < 0 {
-			return -1
-		}
-		end += size
-	}
-	return 32 + end
-}
-
-func abiSize(data []byte) int {
-	if len(data) < 32 {
-		return -1
-	}
-	for _, b := range data[:30] {
-		if b != 0 {
-			return -1
-		}
-	}
-	return int(binary.BigEndian.Uint16(data[30:32]))
 }
 
 func validUint256(n *big.Int) bool { return n != nil && n.Sign() >= 0 && n.BitLen() <= 256 }

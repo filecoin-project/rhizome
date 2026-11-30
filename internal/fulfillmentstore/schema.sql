@@ -61,23 +61,3 @@ CREATE TABLE rhizome_fulfillment_proof_receipts (
 
 ALTER TABLE rhizome_fulfillment_proofs ADD FOREIGN KEY (id, receipt_tx_hash, receipt_block_hash)
     REFERENCES rhizome_fulfillment_proof_receipts (proof_id, tx_hash, block_hash);
-
-ALTER TABLE rhizome_senders ADD COLUMN proof_reservation text;
-
--- Legacy admission workers lock rhizome_senders before updating reserved.
--- Reject the old worker's reservation in SQL while a proof owns the lane.
-CREATE FUNCTION rhizome_guard_admission_reservation() RETURNS trigger
-    LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.reserved AND NOT OLD.reserved AND EXISTS (
-        SELECT 1 FROM rhizome_senders
-        WHERE chain_id = NEW.chain_id AND sender = NEW.sender AND proof_reservation IS NOT NULL
-    ) THEN
-        RAISE EXCEPTION 'sender has an outstanding proof reservation' USING ERRCODE = '40001';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER rhizome_guard_admission_reservation BEFORE UPDATE OF reserved ON rhizome_admissions
-    FOR EACH ROW EXECUTE FUNCTION rhizome_guard_admission_reservation();

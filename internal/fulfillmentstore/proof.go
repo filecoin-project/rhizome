@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -45,9 +46,7 @@ func (s *Store) ReservedProof(ctx context.Context, scope, chainID, sender string
 	if err != nil {
 		return Proof{}, err
 	}
-	return readProof(ctx, s.pool, `WHERE p.scope = $1 AND p.id = (
-		SELECT proof_reservation::uuid FROM rhizome_senders WHERE chain_id = $2::text::numeric AND sender = $3
-	)`, scope, chainID, sender)
+	return readProof(ctx, s.pool, `WHERE p.scope = $3 AND p.id = (`+senderlane.ProofHolderSQL+`)`, chainID, sender, scope)
 }
 
 // NextResolvedProof returns the next proof with a current receipt in key order,
@@ -68,12 +67,12 @@ func (s *Store) EarliestUnresolvedProof(ctx context.Context, scope, chainID, sen
 	if err != nil {
 		return Proof{}, err
 	}
-	return readProof(ctx, s.pool, `WHERE p.scope = $1 AND p.receipt_block_hash IS NULL AND (
+	return readProof(ctx, s.pool, `WHERE p.scope = $3 AND p.receipt_block_hash IS NULL AND (
 		p.id = (SELECT id FROM rhizome_fulfillment_proofs
-			WHERE scope = $1 AND chain_id = $2::text::numeric AND sender = $3 AND broadcast AND receipt_block_hash IS NULL
+			WHERE scope = $3 AND chain_id = $1::text::numeric AND sender = $2 AND broadcast AND receipt_block_hash IS NULL
 			ORDER BY sender_nonce LIMIT 1)
-		OR p.id = (SELECT proof_reservation::uuid FROM rhizome_senders WHERE chain_id = $2::text::numeric AND sender = $3)
-	) ORDER BY p.sender_nonce LIMIT 1`, scope, chainID, sender)
+		OR p.id = (`+senderlane.ProofHolderSQL+`)
+	) ORDER BY p.sender_nonce LIMIT 1`, chainID, sender, scope)
 }
 
 func readProof(ctx context.Context, q querier, predicate string, args ...any) (Proof, error) {
@@ -143,8 +142,7 @@ func (s *Store) PrepareProof(ctx context.Context, lease Lease, key string, call 
 	}
 	var saved Proof
 	err = s.withLease(ctx, lease, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO rhizome_senders (chain_id, sender)
-			VALUES ($1::text::numeric, $2) ON CONFLICT DO NOTHING`, call.ChainID, call.Sender); err != nil {
+		if err := senderlane.Ensure(ctx, tx, call.ChainID, call.Sender); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO rhizome_fulfillment_proofs
@@ -184,6 +182,10 @@ type proofState struct {
 	broadcast, canceled                 bool
 }
 
+func (p proofState) owner() senderlane.Owner {
+	return senderlane.Owner{Kind: senderlane.Proof, ID: p.id}
+}
+
 func (s *Store) withProof(ctx context.Context, lease Lease, key string, apply func(pgx.Tx, proofState) error) error {
 	return s.withLease(ctx, lease, func(tx pgx.Tx) error {
 		// The scope fence serializes all application writes to this proof row.
@@ -213,27 +215,15 @@ func (s *Store) ReserveProofNonce(ctx context.Context, lease Lease, key string, 
 			nonce = n
 			return err
 		}
-		var floor, reservation *string
-		if err := tx.QueryRow(ctx, `SELECT next_nonce::text, proof_reservation FROM rhizome_senders
-			WHERE chain_id = $1::text::numeric AND sender = $2 FOR NO KEY UPDATE`, p.chainID, p.sender).Scan(&floor, &reservation); err != nil {
-			return err
-		}
-		if reservation != nil {
-			return ErrSenderBusy
-		}
-		if err := store.CheckAdmissionReservation(ctx, tx, p.chainID, p.sender); err != nil {
-			return err
-		}
-		var err error
-		nonce, err = store.NextSenderNonce(chainNext, floor)
-		if err == store.ErrSenderNonceExhausted {
-			return fmt.Errorf("%w: %w", ErrInvalid, err)
-		}
+		lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE rhizome_senders SET proof_reservation = $3::uuid::text
-			WHERE chain_id = $1::text::numeric AND sender = $2`, p.chainID, p.sender, p.id); err != nil {
+		nonce, err = lane.Reserve(ctx, p.owner(), chainNext)
+		if err == senderlane.ErrExhausted {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET sender_nonce = $2::text::numeric WHERE id = $1`,
@@ -358,12 +348,14 @@ func (s *Store) RecordProofReceipt(ctx context.Context, lease Lease, key string,
 		if p.receiptBlock != nil {
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `UPDATE rhizome_senders SET next_nonce = greatest(next_nonce, $3::text::numeric + 1),
-			proof_reservation = CASE WHEN proof_reservation = $4::uuid::text THEN NULL ELSE proof_reservation END
-			WHERE chain_id = $1::text::numeric AND sender = $2`, p.chainID, p.sender, *p.nonce, p.id); err != nil {
+		lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET receipt_tx_hash = $2, receipt_block_hash = $3
+		if err := lane.Consume(ctx, p.owner(), *p.nonce); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET receipt_tx_hash = $2, receipt_block_hash = $3
 			WHERE id = $1`, p.id, hash, block)
 		return err
 	})
@@ -408,9 +400,11 @@ func (s *Store) CancelProof(ctx context.Context, lease Lease, key string) error 
 			return nil
 		}
 		if p.nonce != nil {
-			if _, err := tx.Exec(ctx, `UPDATE rhizome_senders SET proof_reservation = NULL
-				WHERE chain_id = $1::text::numeric AND sender = $2 AND proof_reservation = $3::uuid::text`,
-				p.chainID, p.sender, p.id); err != nil {
+			lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
+			if err != nil {
+				return err
+			}
+			if err := lane.Release(ctx, p.owner()); err != nil {
 				return err
 			}
 		}

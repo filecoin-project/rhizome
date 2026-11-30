@@ -2,19 +2,14 @@ CREATE TABLE rhizome_uploads (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     client text NOT NULL,
     idempotency_key text,
-    request_binding bytea NOT NULL,
-    provider text NOT NULL,
+    provider_id text NOT NULL CHECK (provider_id <> ''),
+    service_url text NOT NULL CHECK (service_url <> ''),
+    retrieval_url text NOT NULL CHECK (retrieval_url <> ''),
+    piece_cid text CHECK (piece_cid <> ''),
+    piece_size bigint CHECK (piece_size > 0),
+    CHECK (piece_cid IS NULL OR piece_size IS NOT NULL),
     UNIQUE (client, idempotency_key),
     UNIQUE (client, id)
-);
-
-CREATE TABLE rhizome_senders (
-    chain_id numeric(78, 0) NOT NULL,
-    sender text NOT NULL,
-    -- The floor protects against a chain nonce observation made before another
-    -- claim finished. Older signed transactions remain available after a reorg.
-    next_nonce numeric(20, 0),
-    PRIMARY KEY (chain_id, sender)
 );
 
 CREATE TABLE rhizome_admissions (
@@ -34,10 +29,7 @@ CREATE TABLE rhizome_admissions (
     calldata bytea NOT NULL CHECK (octet_length(calldata) > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     state text NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted', 'signed', 'submitted', 'confirmed', 'reverted')),
-    sender_nonce numeric(20, 0),
-    -- A reservation survives lease loss, signing, and ambiguous submission.
-    -- Only an attributed receipt consumes it.
-    reserved boolean NOT NULL DEFAULT false,
+    sender_nonce numeric(20, 0) CHECK (sender_nonce >= 0 AND sender_nonce < 18446744073709551615),
     signed_hash text UNIQUE,
     signed_bytes bytea,
     receipt_block_hash text,
@@ -48,16 +40,12 @@ CREATE TABLE rhizome_admissions (
     claim_at timestamptz GENERATED ALWAYS AS (coalesce(lease_until, due_at)) STORED,
     UNIQUE (id, client),
     FOREIGN KEY (chain_id, sender) REFERENCES rhizome_senders (chain_id, sender),
-    CHECK (NOT reserved OR sender_nonce IS NOT NULL),
     CHECK ((signed_hash IS NULL) = (signed_bytes IS NULL)),
     CHECK (signed_bytes IS NULL OR (octet_length(signed_bytes) > 0 AND sender_nonce IS NOT NULL)),
     CHECK ((state = 'accepted') = (signed_hash IS NULL)),
-    CHECK ((state IN ('confirmed', 'reverted')) = (receipt_block_hash IS NOT NULL)),
-    CHECK (receipt_block_hash IS NULL OR NOT reserved)
+    CHECK ((state IN ('confirmed', 'reverted')) = (receipt_block_hash IS NOT NULL))
 );
 
-CREATE UNIQUE INDEX rhizome_one_sender_reservation
-    ON rhizome_admissions (chain_id, sender) WHERE reserved;
 CREATE UNIQUE INDEX rhizome_sender_nonce_assignments
     ON rhizome_admissions (chain_id, sender, sender_nonce) WHERE sender_nonce IS NOT NULL;
 CREATE INDEX rhizome_due_admissions ON rhizome_admissions (claim_at, created_at, id)

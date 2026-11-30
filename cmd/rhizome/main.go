@@ -126,15 +126,16 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
+	const providerID store.ProviderID = "devnet-curio"
+	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
 	api, err := clientservice.New(clientservice.Config{
 		Chain: cfg.chain, Client: cfg.client, Token: cfg.token,
-		ProviderServiceURL: cfg.curioPDP, ProviderRetrievalURL: cfg.curioRead,
+		ProviderID: providerID, Route: route,
 	}, db, chain, obs)
 	if err != nil {
 		return err
 	}
-	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
-	fulfill := fulfillment.New(workDB, db, chain, curio, prover, cfg.chain, route, obs, logger)
+	fulfill := fulfillment.New(workDB, db, chain, curio, prover, cfg.chain, providerID, obs, logger)
 	return serveHTTP(ctx, cfg, db, workDB, api, txmanager.New(db, chain, cfg.chain, obs, logger), fulfill, obs, logger)
 }
 

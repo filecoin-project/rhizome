@@ -18,12 +18,6 @@ type status struct {
 	Proofs           []proofStatus     `json:"proofs"`
 }
 
-type placementStatus struct {
-	CID     string `json:"cid"`
-	PieceID string `json:"pieceId"`
-	TxHash  string `json:"txHash"`
-}
-
 type proofStatus struct {
 	DatasetID string `json:"datasetId"`
 	TxHash    string `json:"txHash"`
@@ -45,47 +39,12 @@ func (w *Worker) Status(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (w *Worker) readStatus(ctx context.Context) (status, error) {
-	out := status{Placements: []placementStatus{}, Proofs: []proofStatus{}}
-	create, _, err := loadRecord[backendSlot](ctx, w.saved, w.scope, backendCreateKey)
+	out := status{Proofs: []proofStatus{}}
+	placement, err := w.readPlacementEvidence(ctx)
 	if err != nil {
 		return out, err
 	}
-	if inclusion := create.Inclusion; inclusion != nil {
-		current, err := w.backend.CreationReady(ctx, inclusion)
-		if err != nil {
-			return out, err
-		}
-		if current {
-			out.BackendDatasetID = strconv.FormatUint(inclusion.DataSetID, 10)
-			rows, err := w.saved.List(ctx, w.scope, datasetPlacementPrefix(inclusion.DataSetID), 128)
-			if err != nil {
-				return out, err
-			}
-			for _, row := range rows {
-				var placement backendSlot
-				if err := json.Unmarshal(row.Value, &placement); err != nil {
-					return out, err
-				}
-				included := placement.Inclusion
-				if included == nil || !included.Success || !included.ProviderTracked || included.DataSetID != inclusion.DataSetID {
-					continue
-				}
-				canonical, err := w.backend.Canonical(ctx, included)
-				if err != nil {
-					return out, err
-				}
-				if !canonical {
-					continue
-				}
-				if len(included.PieceIDs) != len(placement.Operation.PieceCIDs) {
-					return out, errors.New("placement evidence does not cover its committed pieces")
-				}
-				for i, id := range included.PieceIDs {
-					out.Placements = append(out.Placements, placementStatus{CID: placement.Operation.PieceCIDs[i], PieceID: strconv.FormatUint(id, 10), TxHash: included.TxHash.Hex()})
-				}
-			}
-		}
-	}
+	out.BackendDatasetID, out.Placements = placement.DatasetID, placement.Placements
 	rows, err := w.saved.List(ctx, w.scope, proofDatasetPrefix, 128)
 	if err != nil {
 		return out, err
@@ -115,11 +74,11 @@ func (w *Worker) readStatus(ctx context.Context) (status, error) {
 		if !canonical {
 			continue
 		}
-		var plan proofPlan
-		if err := json.Unmarshal(op.Expected, &plan); err != nil {
+		action, err := w.restoreProof(op)
+		if err != nil {
 			return out, err
 		}
-		out.Proofs = append(out.Proofs, proofStatus{DatasetID: strconv.FormatUint(plan.Dataset, 10), TxHash: op.Receipt.TxHash})
+		out.Proofs = append(out.Proofs, proofStatus{DatasetID: strconv.FormatUint(action.Dataset(), 10), TxHash: op.Receipt.TxHash})
 	}
 	return out, nil
 }

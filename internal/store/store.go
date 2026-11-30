@@ -2,13 +2,13 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,7 +18,7 @@ var (
 	ErrNotFound   = errors.New("store: not found")
 	ErrConflict   = errors.New("store: conflicting request")
 	ErrLostClaim  = errors.New("store: work claim expired or superseded")
-	ErrSenderBusy = errors.New("store: sender has an outstanding reservation")
+	ErrSenderBusy = senderlane.ErrBusy
 	ErrInvalid    = errors.New("store: invalid input or transition")
 )
 
@@ -61,6 +61,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
+		if err := senderlane.Install(ctx, tx); err != nil {
+			return fmt.Errorf("install sender lane: %w", err)
+		}
 		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return fmt.Errorf("install schema version 1: %w", err)
 		}
@@ -68,30 +71,49 @@ func (s *Store) Migrate(ctx context.Context) error {
 	})
 }
 
-type Upload struct {
-	ID, Client, IdempotencyKey, Provider string
-	RequestBinding                     []byte
+type UploadConstraints struct {
+	PieceCID string
+	Size     *uint64
 }
 
-func (s *Store) CreateUpload(ctx context.Context, client, idempotencyKey, provider string, requestBinding []byte) (Upload, error) {
-	if client == "" || provider == "" {
-		return Upload{}, fmt.Errorf("%w: client and provider are required", ErrInvalid)
+func (c UploadConstraints) equal(other UploadConstraints) bool {
+	if c.PieceCID != other.PieceCID {
+		return false
+	}
+	if c.Size == nil || other.Size == nil {
+		return c.Size == other.Size
+	}
+	return *c.Size == *other.Size
+}
+
+type Upload struct {
+	ID, Client, IdempotencyKey string
+	ProviderID                 ProviderID
+	Route                      ProviderRoute
+	Constraints                UploadConstraints
+}
+
+const uploadColumns = `id::text, client, coalesce(idempotency_key, ''), provider_id, service_url, retrieval_url,
+	coalesce(piece_cid, ''), piece_size`
+
+func (s *Store) CreateUpload(ctx context.Context, client, idempotencyKey string, providerID ProviderID, route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+	if client == "" || providerID == "" || route.ServiceURL == "" || route.RetrievalURL == "" {
+		return Upload{}, fmt.Errorf("%w: client, provider and route are required", ErrInvalid)
 	}
 	upload, err := scanUpload(s.pool.QueryRow(ctx, `
-		INSERT INTO rhizome_uploads (client, idempotency_key, provider, request_binding)
-		VALUES ($1, nullif($2, ''), $3, coalesce($4, ''::bytea))
+		INSERT INTO rhizome_uploads (client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size)
+		VALUES ($1, nullif($2, ''), $3, $4, $5, nullif($6, ''), $7)
 		ON CONFLICT (client, idempotency_key) DO NOTHING
-		RETURNING id::text, client, coalesce(idempotency_key, ''), provider, request_binding`,
-		client, idempotencyKey, provider, requestBinding))
+		RETURNING `+uploadColumns,
+		client, idempotencyKey, providerID, route.ServiceURL, route.RetrievalURL, constraints.PieceCID, constraints.Size))
 	if !errors.Is(err, ErrNotFound) {
 		return upload, err
 	}
 
 	// Use a new statement snapshot after a concurrent winner commits.
-	upload, err = scanUpload(s.pool.QueryRow(ctx, `
-		SELECT id::text, client, idempotency_key, provider, request_binding
+	upload, err = scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadColumns+`
 		FROM rhizome_uploads WHERE client = $1 AND idempotency_key = $2`, client, idempotencyKey))
-	if err == nil && !bytes.Equal(upload.RequestBinding, requestBinding) {
+	if err == nil && !upload.Constraints.equal(constraints) {
 		return Upload{}, ErrConflict
 	}
 	return upload, err
@@ -102,14 +124,14 @@ func (s *Store) GetUpload(ctx context.Context, client, id string) (Upload, error
 	if err := uid.Scan(id); err != nil {
 		return Upload{}, ErrNotFound
 	}
-	return scanUpload(s.pool.QueryRow(ctx, `
-		SELECT id::text, client, coalesce(idempotency_key, ''), provider, request_binding
+	return scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadColumns+`
 		FROM rhizome_uploads WHERE client = $1 AND id = $2`, client, uid))
 }
 
 func scanUpload(row pgx.Row) (Upload, error) {
 	var upload Upload
-	err := row.Scan(&upload.ID, &upload.Client, &upload.IdempotencyKey, &upload.Provider, &upload.RequestBinding)
+	err := row.Scan(&upload.ID, &upload.Client, &upload.IdempotencyKey, &upload.ProviderID,
+		&upload.Route.ServiceURL, &upload.Route.RetrievalURL, &upload.Constraints.PieceCID, &upload.Constraints.Size)
 	return upload, notFound(err)
 }
 

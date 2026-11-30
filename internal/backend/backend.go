@@ -21,8 +21,8 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
-	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/piececid"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
 
@@ -148,7 +148,7 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 	if err != nil {
 		return Operation{}, fmt.Errorf("sign backend create authorization: %w", err)
 	}
-	extra, err := createArgs.Pack(c.cfg.Payer, id, []string(nil), []string(nil), sig)
+	extra, err := contractevents.FWSSCreate.Pack(c.cfg.Payer, id, []string(nil), []string(nil), sig)
 	if err != nil {
 		return Operation{}, err
 	}
@@ -185,11 +185,11 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	pieceData := make([]hexutil.Bytes, len(pieceCIDs))
 	roots := make(map[[32]byte]struct{}, len(pieceCIDs))
 	for i, text := range pieceCIDs {
-		piece, err := evm.DecodePieceCID(text)
+		piece, err := piececid.ParseText(text)
 		if err != nil {
 			return Operation{}, fmt.Errorf("backend piece %d: %w", i, err)
 		}
-		root := [32]byte(piece.Bytes[len(piece.Bytes)-32:])
+		root := piece.Root()
 		if _, exists := roots[root]; exists {
 			return Operation{}, errors.New("Curio add does not accept duplicate subpiece commitments in a batch")
 		}
@@ -208,7 +208,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	if err != nil {
 		return Operation{}, fmt.Errorf("sign backend add authorization: %w", err)
 	}
-	extra, err := addArgs.Pack(nonceBig, [][]string(nil), [][]string(nil), sig)
+	extra, err := contractevents.FWSSAdd.Pack(nonceBig, [][]string(nil), [][]string(nil), sig)
 	if err != nil {
 		return Operation{}, err
 	}
