@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 var errWrongReceipt = errors.New("backend receipt does not correlate with the frozen operation")
@@ -113,18 +114,18 @@ func (c *Client) Observe(ctx context.Context, op Operation, hash common.Hash) (*
 
 func (c *Client) findSuccess(ctx context.Context, view *chainevidence.Block, op Operation, expected outcome) (*Inclusion, error) {
 	set := common.BigToHash(uintBig(expected.dataset))
-	topics := []common.Hash{fwssABI.Events["DataSetCreated"].ID, set}
+	topics := []common.Hash{contractevents.FWSSDataSetCreated.ID, set}
 	if op.Kind == Add {
-		topics = []common.Hash{fwssABI.Events["PieceAdded"].ID, set, common.BigToHash(uintBig(expected.first))}
+		topics = []common.Hash{contractevents.FWSSPieceAdded.ID, set, common.BigToHash(uintBig(expected.first))}
 	}
 	// The topic keys (dataset and first piece) are unique on the canonical
 	// chain. Don't use StartBlock as a lower bound: a reorg could shorten
 	// the chain between preparation and submission.
 	filter := struct {
 		FromBlock hexutil.Uint64 `json:"fromBlock"`
-		ToBlock hexutil.Uint64 `json:"toBlock"`
-		Address common.Address `json:"address"`
-		Topics []common.Hash `json:"topics"`
+		ToBlock   hexutil.Uint64 `json:"toBlock"`
+		Address   common.Address `json:"address"`
+		Topics    []common.Hash  `json:"topics"`
 	}{ToBlock: *view.Number, Address: c.cfg.FWSS, Topics: topics}
 	var logs []types.Log
 	if err := c.chain.CallContext(ctx, &logs, "eth_getLogs", filter); err != nil {
@@ -146,11 +147,11 @@ func (c *Client) findSuccess(ctx context.Context, view *chainevidence.Block, op 
 type minedReceipt struct {
 	TxHash      common.Hash     `json:"transactionHash"`
 	BlockHash   common.Hash     `json:"blockHash"`
-	BlockNumber *hexutil.Uint64  `json:"blockNumber"`
-	Index       *hexutil.Uint64  `json:"transactionIndex"`
+	BlockNumber *hexutil.Uint64 `json:"blockNumber"`
+	Index       *hexutil.Uint64 `json:"transactionIndex"`
 	From        *common.Address `json:"from"`
 	To          *common.Address `json:"to"`
-	Status      *hexutil.Uint64  `json:"status"`
+	Status      *hexutil.Uint64 `json:"status"`
 	Logs        []*types.Log    `json:"logs"`
 }
 
@@ -175,8 +176,8 @@ func (c *Client) receipt(ctx context.Context, view *chainevidence.Block, op Oper
 	var tx *struct {
 		Hash        common.Hash     `json:"hash"`
 		BlockHash   common.Hash     `json:"blockHash"`
-		BlockNumber *hexutil.Uint64  `json:"blockNumber"`
-		Index       *hexutil.Uint64  `json:"transactionIndex"`
+		BlockNumber *hexutil.Uint64 `json:"blockNumber"`
+		Index       *hexutil.Uint64 `json:"transactionIndex"`
 		From        *common.Address `json:"from"`
 		To          *common.Address `json:"to"`
 		Input       hexutil.Bytes   `json:"input"`

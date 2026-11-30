@@ -9,6 +9,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 // Request is the legacy Synapse wire authorization after HTTP authentication.
@@ -74,24 +76,26 @@ func (a *Adapter) Authorize(ctx context.Context, req Request) (Authorization, er
 	}
 	var clientID *big.Int
 	if req.DataSetID != nil {
-		listener, err := a.readContract(ctx, view, a.cfg.Verifier, pdpABI.Methods["getDataSetListener"], req.DataSetID)
+		listener, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
+			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(req.DataSetID)}, contractevents.PDP.UnpackGetDataSetListener)
 		if err != nil {
 			if dataSetNotLive(err) {
 				return Authorization{}, fmt.Errorf("%w: append dataset is not live", ErrInvalidRequest)
 			}
 			return Authorization{}, err
 		}
-		if listener[0].(common.Address) != a.cfg.FWSS {
+		if listener != a.cfg.FWSS {
 			return Authorization{}, fmt.Errorf("%w: dataset listener is not the configured FWSS", ErrInvalidRequest)
 		}
-		info, err := a.readContract(ctx, view, a.cfg.FWSS, fwssABI.Methods["getDataSet"], req.DataSetID)
+		info, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
+			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(req.DataSetID)}, contractevents.FWSS.UnpackGetDataSet)
 		if err != nil {
 			return Authorization{}, err
 		}
-		if info[0].(*big.Int).Sign() == 0 || info[3].(common.Address) != req.Payer || info[4].(common.Address) != a.cfg.Payee || info[12].(*big.Int).Cmp(req.DataSetID) != 0 {
+		if info.PdpRailId.Sign() == 0 || info.Payer != req.Payer || info.Payee != a.cfg.Payee || info.DataSetId.Cmp(req.DataSetID) != 0 {
 			return Authorization{}, fmt.Errorf("%w: dataset does not belong to this payer and provider route", ErrInvalidRequest)
 		}
-		clientID = info[7].(*big.Int)
+		clientID = info.ClientDataSetId
 	}
 
 	auth, err := a.AuthorizeReplay(req, clientID)
@@ -99,11 +103,12 @@ func (a *Adapter) Authorize(ctx context.Context, req Request) (Authorization, er
 		return Authorization{}, err
 	}
 	if req.DataSetID == nil {
-		deposit, err := a.readContract(ctx, view, a.cfg.Verifier, pdpABI.Methods["FIL_CLEANUP_DEPOSIT"])
+		deposit, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
+			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.Verifier, Data: contractevents.PDP.PackFILCLEANUPDEPOSIT()}, contractevents.PDP.UnpackFILCLEANUPDEPOSIT)
 		if err != nil {
 			return Authorization{}, err
 		}
-		auth.Value = deposit[0].(*big.Int)
+		auth.Value = deposit
 	}
 	auth.View = view
 	return auth, nil
@@ -146,22 +151,19 @@ func (a *Adapter) AuthorizeReplay(req Request, retainedClientDataSetID *big.Int)
 	}
 
 	auth.Pieces = make([]Piece, len(req.PieceCIDs))
-	cids := make([]pieceCID, len(req.PieceCIDs))
+	cids := make([]contractevents.CidsCid, len(req.PieceCIDs))
 	for i, text := range req.PieceCIDs {
 		piece, err := DecodePieceCID(text)
 		if err != nil {
 			return Authorization{}, fmt.Errorf("piece %d: %w", i, err)
 		}
-		auth.Pieces[i], cids[i] = piece, pieceCID{Data: piece.Bytes}
+		auth.Pieces[i], cids[i] = piece, contractevents.CidsCid{Data: piece.Bytes}
 	}
 	addHash := hashAdd(clientID, cids, add)
 	if !a.verify(req.Payer, addHash, add.signature) {
 		return Authorization{}, fmt.Errorf("%w: add signature does not authorize this payer and ordered content", ErrInvalidRequest)
 	}
-	auth.Calldata, err = pdpABI.Pack("addPieces", setID, listener, cids, req.ExtraData)
-	if err != nil {
-		return Authorization{}, fmt.Errorf("pack verifier addPieces: %w", err)
-	}
+	auth.Calldata = contractevents.PDP.PackAddPieces(setID, listener, cids, req.ExtraData)
 	if len(auth.Calldata) > maxCalldataSize {
 		return Authorization{}, fmt.Errorf("%w: addPieces exceeds the Filecoin message limit", ErrInvalidRequest)
 	}

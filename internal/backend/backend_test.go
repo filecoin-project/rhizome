@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
 
@@ -310,7 +311,7 @@ func (s *fixtureChain) GetBlockByNumber(at string, full bool) (*chainevidence.Bl
 }
 
 func (s *fixtureChain) Call(call struct {
-	To common.Address
+	To   common.Address
 	Data hexutil.Bytes
 }, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	s.mu.Lock()
@@ -318,8 +319,9 @@ func (s *fixtureChain) Call(call struct {
 	if at.BlockHash == nil || *at.BlockHash != fixtureBlockHash(s.head) || !at.RequireCanonical {
 		return nil, errors.New("contract read was not pinned to canonical head")
 	}
-	nonce, deposit := fwssABI.Methods["clientNonces"], verifierABI.Methods["FIL_CLEANUP_DEPOSIT"]
-	listener, dataset := verifierABI.Methods["getDataSetListener"], fwssABI.Methods["getDataSet"]
+	pdp, fwss := contractevents.PDPABI, contractevents.FWSSABI
+	nonce, deposit := fwss.Methods["clientNonces"], pdp.Methods["FIL_CLEANUP_DEPOSIT"]
+	listener, dataset := pdp.Methods["getDataSetListener"], fwss.Methods["getDataSet"]
 	switch {
 	case call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, nonce.ID):
 		args, err := nonce.Inputs.Unpack(call.Data[4:])
@@ -336,7 +338,12 @@ func (s *fixtureChain) Call(call struct {
 		return listener.Outputs.Pack(s.cfg.FWSS)
 	case call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, dataset.ID):
 		zero := new(big.Int)
-		return dataset.Outputs.Pack(uintBig(1), zero, zero, s.cfg.Payer, s.cfg.Payee, s.cfg.Payee, zero, uintBig(s.clientID), zero, uintBig(1), zero, zero, uintBig(s.dataset))
+		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
+			PdpRailId: uintBig(1), CacheMissRailId: zero, CdnRailId: zero,
+			Payer: s.cfg.Payer, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Payee,
+			CommissionBps: zero, ClientDataSetId: uintBig(s.clientID), PdpEndEpoch: zero, ProviderId: uintBig(1),
+			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: uintBig(s.dataset),
+		})
 	default:
 		return nil, errors.New("unexpected contract call")
 	}
@@ -385,7 +392,7 @@ func (s *fixtureChain) mine(number uint64, hash common.Hash, op Operation, logs 
 
 func createLogs(t *testing.T, cfg Config, dataset uint64) []*types.Log {
 	t.Helper()
-	pdp, fwss := verifierABI.Events["DataSetCreated"], fwssABI.Events["DataSetCreated"]
+	pdp, fwss := contractevents.PDPDataSetCreated, contractevents.FWSSDataSetCreated
 	set := common.BigToHash(uintBig(dataset))
 	data, err := fwss.Inputs.NonIndexed().Pack(uintBig(3), new(big.Int), new(big.Int), cfg.Payer, cfg.Payee, cfg.Payee, []string(nil), []string(nil))
 	must(t, err)
@@ -397,15 +404,15 @@ func createLogs(t *testing.T, cfg Config, dataset uint64) []*types.Log {
 
 func addLogs(t *testing.T, cfg Config, dataset, first uint64, pieces ...[]byte) []*types.Log {
 	t.Helper()
-	pdp, fwss := verifierABI.Events["PiecesAddedV2"], fwssABI.Events["PieceAdded"]
+	pdp, fwss := contractevents.PDPPiecesAddedV2, contractevents.FWSSPieceAdded
 	set := common.BigToHash(uintBig(dataset))
-	packed := make([]packedCID, len(pieces))
+	packed := make([]contractevents.CidsPackedCid, len(pieces))
 	var logs []*types.Log
 	for i, raw := range pieces {
-		packed[i] = packedCID{Header: common.BytesToHash(raw[:len(raw)-32]), Root: [32]byte(raw[len(raw)-32:])}
-		data, err := fwss.Inputs.NonIndexed().Pack(pieceCID{raw}, []string(nil), []string(nil))
+		packed[i] = contractevents.CidsPackedCid{Header: common.BytesToHash(raw[:len(raw)-32]), Root: [32]byte(raw[len(raw)-32:])}
+		data, err := fwss.Inputs.NonIndexed().Pack(contractevents.CidsCid{Data: raw}, []string(nil), []string(nil))
 		must(t, err)
-		logs = append(logs, &types.Log{Address: cfg.FWSS, Topics: []common.Hash{fwss.ID, set, common.BigToHash(uintBig(first+uint64(i)))}, Data: data})
+		logs = append(logs, &types.Log{Address: cfg.FWSS, Topics: []common.Hash{fwss.ID, set, common.BigToHash(uintBig(first + uint64(i)))}, Data: data})
 	}
 	data, err := pdp.Inputs.NonIndexed().Pack(uintBig(first), packed)
 	must(t, err)

@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 type testChain struct {
@@ -65,21 +66,28 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 	if at.BlockHash == nil || *at.BlockHash != s.block.Hash || !at.RequireCanonical || call.From != s.cfg.Sender {
 		return nil, errors.New("call was not pinned to canonical admission view")
 	}
-	deposit := pdpABI.Methods["FIL_CLEANUP_DEPOSIT"]
+	pdp := contractevents.PDPABI
+	deposit := pdp.Methods["FIL_CLEANUP_DEPOSIT"]
 	if call.To == s.cfg.Verifier && bytes.Equal(call.Data, deposit.ID) && call.Value == nil {
 		return deposit.Outputs.Pack(s.value)
 	}
-	listener := pdpABI.Methods["getDataSetListener"]
+	listener := pdp.Methods["getDataSetListener"]
 	if call.To == s.cfg.Verifier && bytes.HasPrefix(call.Data, listener.ID) && call.Value == nil {
 		if s.listenerErr != nil {
 			return nil, s.listenerErr
 		}
 		return listener.Outputs.Pack(s.cfg.FWSS)
 	}
-	dataset := fwssABI.Methods["getDataSet"]
+	fwss := contractevents.FWSSABI
+	dataset := fwss.Methods["getDataSet"]
 	if call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, dataset.ID) && call.Value == nil {
 		zero := big.NewInt(0)
-		return dataset.Outputs.Pack(big.NewInt(1), zero, zero, s.cfg.Sender, s.cfg.Payee, s.cfg.Sender, zero, big.NewInt(12345), zero, zero, zero, zero, big.NewInt(42))
+		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
+			PdpRailId: big.NewInt(1), CacheMissRailId: zero, CdnRailId: zero,
+			Payer: s.cfg.Sender, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Sender,
+			CommissionBps: zero, ClientDataSetId: big.NewInt(12345), PdpEndEpoch: zero, ProviderId: zero,
+			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: big.NewInt(42),
+		})
 	}
 	if err := s.exactCall(call, at); err != nil {
 		return nil, err
@@ -103,8 +111,8 @@ func (s *testChain) exactCall(call callArgs, at rpc.BlockNumberOrHash) error {
 
 type rejected string
 
-func (rejected) Error() string     { return "contract data not for the API response" }
-func (rejected) ErrorCode() int    { return 3 }
+func (rejected) Error() string    { return "contract data not for the API response" }
+func (rejected) ErrorCode() int   { return 3 }
 func (e rejected) ErrorData() any { return string(e) }
 
 func TestPinnedPreflightCarriesTheExactValueAndCall(t *testing.T) {
@@ -138,8 +146,7 @@ func TestPinnedPreflightCarriesTheExactValueAndCall(t *testing.T) {
 	if err != nil || auth.Value.Sign() != 0 || auth.ClientDataSetID.Int64() != 12345 {
 		t.Fatalf("append did not use the configured FWSS dataset relation or zero value: %+v, %v", auth, err)
 	}
-	id := pdpABI.Errors["DataSetNotLive"].ID
-	stub.listenerErr = rejected(hexutil.Encode(id[:4]))
+	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
 	if _, err := a.Authorize(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("deleted dataset must be invalid: %v", err)
 	}
@@ -224,23 +231,23 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 		logs = append(logs, &types.Log{Address: address, Data: data, Topics: topics, BlockHash: stub.block.Hash, BlockNumber: 37, TxHash: signed.Hash, Index: 5 + uint(len(logs))})
 	}
 
-	created := fwssABI.Events["DataSetCreated"]
+	created := contractevents.FWSSDataSetCreated
 	log(cfg.FWSS, mustPack(t, created.Inputs.NonIndexed(), big.NewInt(9), new(big.Int), new(big.Int), cfg.Sender, cfg.Sender, cfg.Payee, []string{"title"}, []string{"dataset β"}), created.ID, set, common.BigToHash(big.NewInt(1)))
-	log(cfg.Verifier, nil, pdpABI.Events["DataSetCreated"].ID, set, common.BytesToHash(cfg.Sender[:]))
-	packed := make([]packedCID, len(auth.Pieces))
+	log(cfg.Verifier, nil, contractevents.PDPDataSetCreated.ID, set, common.BytesToHash(cfg.Sender[:]))
+	packed := make([]contractevents.CidsPackedCid, len(auth.Pieces))
 	for i, p := range auth.Pieces {
-		packed[i] = packedCID{Header: common.BytesToHash(p.Bytes[:len(p.Bytes)-32]), Root: [32]byte(p.Bytes[len(p.Bytes)-32:])}
+		packed[i] = contractevents.CidsPackedCid{Header: common.BytesToHash(p.Bytes[:len(p.Bytes)-32]), Root: [32]byte(p.Bytes[len(p.Bytes)-32:])}
 	}
-	batch := pdpABI.Events["PiecesAddedV2"]
+	batch := contractevents.PDPPiecesAddedV2
 	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), new(big.Int), packed[:2]), batch.ID, set)
 	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), big.NewInt(2), packed[2:]), batch.ID, set)
-	added := fwssABI.Events["PieceAdded"]
+	added := contractevents.FWSSPieceAdded
 	for i, p := range auth.Pieces {
 		var keys, values []string
 		if i == 1 {
 			keys, values = []string{"title"}, []string{"piece β"}
 		}
-		log(cfg.FWSS, mustPack(t, added.Inputs.NonIndexed(), pieceCID{p.Bytes}, keys, values), added.ID, set, common.BigToHash(big.NewInt(int64(i))))
+		log(cfg.FWSS, mustPack(t, added.Inputs.NonIndexed(), contractevents.CidsCid{Data: p.Bytes}, keys, values), added.ID, set, common.BigToHash(big.NewInt(int64(i))))
 	}
 	receipt := &types.Receipt{TxHash: signed.Hash, Status: 1, Logs: logs, BlockHash: stub.block.Hash, BlockNumber: big.NewInt(37)}
 	loadReceipt := func() {
@@ -270,6 +277,34 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 		t.Fatal("accepted inconsistent piece IDs across verifier and FWSS")
 	}
 	logs[4].Topics[2] = wrong
+	data := logs[4].Data
+	for _, malformed := range [][]byte{{}, data[:32]} {
+		logs[4].Data = malformed
+		loadReceipt()
+		if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+			t.Fatalf("accepted a piece event with %d data bytes: %+v, %v", len(malformed), out, err)
+		}
+	}
+	logs[4].Data = append(bytes.Clone(data), make([]byte, 32)...)
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); err != nil || out == nil || !out.Success || fmt.Sprint(out.PieceIDs) != "[0 1 2]" {
+		t.Fatalf("equivalent event encoding did not yield the saved outcomes: %+v, %v", out, err)
+	}
+	logs[4].Data = data
+	legacy := chainevidence.MustABI(`[{"type":"event","name":"PiecesAdded","inputs":[{"type":"uint256","indexed":true},{"type":"uint256[]"},{"type":"tuple[]","components":[{"name":"data","type":"bytes"}]}]}]`).Events["PiecesAdded"]
+	cids := make([]contractevents.CidsCid, len(auth.Pieces))
+	for i, piece := range auth.Pieces {
+		cids[i] = contractevents.CidsCid{Data: piece.Bytes}
+	}
+	oldBatch := *logs[2]
+	oldBatch.Topics = []common.Hash{legacy.ID, set}
+	oldBatch.Data = mustPack(t, legacy.Inputs.NonIndexed(), []*big.Int{new(big.Int), big.NewInt(1), big.NewInt(2)}, cids)
+	receipt.Logs = append([]*types.Log{logs[0], logs[1], &oldBatch}, logs[4:]...)
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+		t.Fatalf("legacy verifier event counted as append evidence: %+v, %v", out, err)
+	}
+	receipt.Logs = logs
 	loadReceipt()
 	stub.block.Hash = common.HexToHash("0xabcd")
 	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err != nil {

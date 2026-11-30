@@ -19,6 +19,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
@@ -29,7 +31,7 @@ const maxCalldata = 64<<10 - 128 - 3 // FEVM envelope, signature, and CBOR strin
 type Config struct {
 	RPCURL, ServiceURL           string
 	ChainID                      *big.Int
-	Verifier, FWSS, Payer, Payee  common.Address
+	Verifier, FWSS, Payer, Payee common.Address
 	Depth                        uint64 // blocks after inclusion; zero defaults to two
 }
 
@@ -97,14 +99,14 @@ const (
 // fields; refresh them only from a finalized, provider-tracked re-inclusion
 // of the same dataset and client dataset IDs.
 type Operation struct {
-	Kind                            Kind
+	Kind                              Kind
 	DataSetID, ClientDataSetID, Nonce uint64
-	PieceCIDs                        []string
-	Body, Calldata                   []byte
-	Value                            *big.Int
-	StartBlock                       uint64
-	CreationBlockHash                common.Hash
-	CreationBlockNumber              uint64
+	PieceCIDs                         []string
+	Body, Calldata                    []byte
+	Value                             *big.Int
+	StartBlock                        uint64
+	CreationBlockHash                 common.Hash
+	CreationBlockNumber               uint64
 }
 
 // Inclusion is canonical evidence as observed at a particular head. A
@@ -134,7 +136,8 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 	if err != nil {
 		return Operation{}, err
 	}
-	value, err := c.readUint(ctx, view, c.cfg.Verifier, verifierABI.Methods["FIL_CLEANUP_DEPOSIT"])
+	value, err := chainevidence.ReadContract(ctx, c.chain, view.Hash,
+		chainevidence.ReadCall{To: c.cfg.Verifier, Data: contractevents.PDP.PackFILCLEANUPDEPOSIT()}, contractevents.PDP.UnpackFILCLEANUPDEPOSIT)
 	if err != nil {
 		return Operation{}, err
 	}
@@ -149,10 +152,7 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 	if err != nil {
 		return Operation{}, err
 	}
-	calldata, err := verifierABI.Pack("createDataSet", c.cfg.FWSS, extra)
-	if err != nil {
-		return Operation{}, err
-	}
+	calldata := contractevents.PDP.PackCreateDataSet(c.cfg.FWSS, extra)
 	body, err := json.Marshal(struct {
 		RecordKeeper string `json:"recordKeeper"`
 		ExtraData    string `json:"extraData"`
@@ -181,7 +181,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 		return Operation{}, err
 	}
 	pieces := make([]pdphttp.Piece, len(pieceCIDs))
-	cids := make([]pieceCID, len(pieceCIDs))
+	cids := make([]contractevents.CidsCid, len(pieceCIDs))
 	pieceData := make([]hexutil.Bytes, len(pieceCIDs))
 	roots := make(map[[32]byte]struct{}, len(pieceCIDs))
 	for i, text := range pieceCIDs {
@@ -212,10 +212,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	if err != nil {
 		return Operation{}, err
 	}
-	calldata, err := verifierABI.Pack("addPieces", uintBig(dataset.DataSetID), common.Address{}, cids, extra)
-	if err != nil {
-		return Operation{}, err
-	}
+	calldata := contractevents.PDP.PackAddPieces(uintBig(dataset.DataSetID), common.Address{}, cids, extra)
 	if len(calldata) > maxCalldata {
 		return Operation{}, errors.New("backend add exceeds the Filecoin message limit")
 	}

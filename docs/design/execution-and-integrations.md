@@ -129,6 +129,8 @@ Proceed with dependent work at inclusion. If a reorg removes it, keep accepted d
 
 Continue reconciliation after SDK success. This inclusion boundary does not satisfy the separate [confidence gate for irreversible actions](#chain-confidence-for-irreversible-actions).
 
+MSP requires the verifier's `PiecesAddedV2` events for AddPieces; legacy `PiecesAdded` events are not evidence of completion. It matches decoded event fields to the saved operation without re-encoding the event payload. Missing or undecodable required fields do not count as evidence. Canonical block inclusion and an exact match on submitted calldata are still required.
+
 ### SDK transaction waiting
 
 The SDK's `waitForAddPieces` and `waitForCreateDataSetAddPieces` wait on chain receipts and recover using FWSS nonce state. Preserve this completion path for MSP: return the real transaction hash, and let the SDK derive success and assigned IDs from chain evidence.

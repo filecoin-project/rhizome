@@ -1,0 +1,907 @@
+{
+  "contracts": {
+    "PDPVerifier.sol:PDPVerifier": {
+      "abi": [
+        {
+          "type": "event",
+          "name": "DataSetCreated",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "storageProvider",
+              "type": "address",
+              "indexed": true,
+              "internalType": "address"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "NextProvingPeriod",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "challengeEpoch",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "leafCount",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "PiecesAddedV2",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "firstPieceId",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "pieceCids",
+              "type": "tuple[]",
+              "indexed": false,
+              "internalType": "struct Cids.PackedCid[]",
+              "components": [
+                {
+                  "name": "header",
+                  "type": "bytes32",
+                  "internalType": "bytes32"
+                },
+                {
+                  "name": "root",
+                  "type": "bytes32",
+                  "internalType": "bytes32"
+                }
+              ]
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "PossessionProven",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "challenges",
+              "type": "tuple[]",
+              "indexed": false,
+              "internalType": "struct IPDPTypes.PieceIdAndOffset[]",
+              "components": [
+                {
+                  "name": "pieceId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "offset",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                }
+              ]
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "ProofFeePaid",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "fee",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "function",
+          "name": "FIL_CLEANUP_DEPOSIT",
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "pure"
+        },
+        {
+          "type": "function",
+          "name": "addPieces",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "listenerAddr",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "pieceData",
+              "type": "tuple[]",
+              "internalType": "struct Cids.Cid[]",
+              "components": [
+                {
+                  "name": "data",
+                  "type": "bytes",
+                  "internalType": "bytes"
+                }
+              ]
+            },
+            {
+              "name": "extraData",
+              "type": "bytes",
+              "internalType": "bytes"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "payable"
+        },
+        {
+          "type": "function",
+          "name": "calculateProofFee",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "createDataSet",
+          "inputs": [
+            {
+              "name": "listenerAddr",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "extraData",
+              "type": "bytes",
+              "internalType": "bytes"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "payable"
+        },
+        {
+          "type": "function",
+          "name": "dataSetLive",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "bool",
+              "internalType": "bool"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "findPieceIds",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "leafIndexs",
+              "type": "uint256[]",
+              "internalType": "uint256[]"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "tuple[]",
+              "internalType": "struct IPDPTypes.PieceIdAndOffset[]",
+              "components": [
+                {
+                  "name": "pieceId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "offset",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                }
+              ]
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getChallengeFinality",
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getChallengeRange",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getDataSetLeafCount",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getDataSetListener",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "address",
+              "internalType": "address"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getDataSetStorageProvider",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "",
+              "type": "address",
+              "internalType": "address"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getNextChallengeEpoch",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getPieceCid",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "pieceId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "tuple",
+              "internalType": "struct Cids.Cid",
+              "components": [
+                {
+                  "name": "data",
+                  "type": "bytes",
+                  "internalType": "bytes"
+                }
+              ]
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getRandomness",
+          "inputs": [
+            {
+              "name": "epoch",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getScheduledRemovals",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256[]",
+              "internalType": "uint256[]"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "nextProvingPeriod",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "challengeEpoch",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "extraData",
+              "type": "bytes",
+              "internalType": "bytes"
+            }
+          ],
+          "outputs": [],
+          "stateMutability": "nonpayable"
+        },
+        {
+          "type": "function",
+          "name": "provePossession",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "proofs",
+              "type": "tuple[]",
+              "internalType": "struct IPDPTypes.Proof[]",
+              "components": [
+                {
+                  "name": "leaf",
+                  "type": "bytes32",
+                  "internalType": "bytes32"
+                },
+                {
+                  "name": "proof",
+                  "type": "bytes32[]",
+                  "internalType": "bytes32[]"
+                }
+              ]
+            }
+          ],
+          "outputs": [],
+          "stateMutability": "payable"
+        },
+        {
+          "type": "error",
+          "name": "DataSetNotLive",
+          "inputs": []
+        }
+      ]
+    },
+    "FilecoinWarmStorageService.sol:WarmStorage": {
+      "abi": [
+        {
+          "type": "event",
+          "name": "PieceAdded",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "pieceId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "pieceCid",
+              "type": "tuple",
+              "indexed": false,
+              "internalType": "struct Cids.Cid",
+              "components": [
+                {
+                  "name": "data",
+                  "type": "bytes",
+                  "internalType": "bytes"
+                }
+              ]
+            },
+            {
+              "name": "keys",
+              "type": "string[]",
+              "indexed": false,
+              "internalType": "string[]"
+            },
+            {
+              "name": "values",
+              "type": "string[]",
+              "indexed": false,
+              "internalType": "string[]"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "DataSetCreated",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "providerId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "pdpRailId",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "cacheMissRailId",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "cdnRailId",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "payer",
+              "type": "address",
+              "indexed": false,
+              "internalType": "address"
+            },
+            {
+              "name": "serviceProvider",
+              "type": "address",
+              "indexed": false,
+              "internalType": "address"
+            },
+            {
+              "name": "payee",
+              "type": "address",
+              "indexed": false,
+              "internalType": "address"
+            },
+            {
+              "name": "metadataKeys",
+              "type": "string[]",
+              "indexed": false,
+              "internalType": "string[]"
+            },
+            {
+              "name": "metadataValues",
+              "type": "string[]",
+              "indexed": false,
+              "internalType": "string[]"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "event",
+          "name": "FaultRecord",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "indexed": true,
+              "internalType": "uint256"
+            },
+            {
+              "name": "periodsFaulted",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            },
+            {
+              "name": "deadline",
+              "type": "uint256",
+              "indexed": false,
+              "internalType": "uint256"
+            }
+          ],
+          "anonymous": false
+        },
+        {
+          "type": "function",
+          "name": "viewContractAddress",
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "",
+              "type": "address",
+              "internalType": "address"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "clientNonces",
+          "inputs": [
+            {
+              "name": "payer",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "nonce",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "getDataSet",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "info",
+              "type": "tuple",
+              "internalType": "struct DataSetInfoView",
+              "components": [
+                {
+                  "name": "pdpRailId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "cacheMissRailId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "cdnRailId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "payer",
+                  "type": "address",
+                  "internalType": "address"
+                },
+                {
+                  "name": "payee",
+                  "type": "address",
+                  "internalType": "address"
+                },
+                {
+                  "name": "serviceProvider",
+                  "type": "address",
+                  "internalType": "address"
+                },
+                {
+                  "name": "commissionBps",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "clientDataSetId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "pdpEndEpoch",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "providerId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "pendingOneTimePayments",
+                  "type": "uint96",
+                  "internalType": "uint96"
+                },
+                {
+                  "name": "lifecycleReserveBalance",
+                  "type": "uint96",
+                  "internalType": "uint96"
+                },
+                {
+                  "name": "dataSetId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                }
+              ]
+            }
+          ],
+          "stateMutability": "view"
+        }
+      ]
+    },
+    "FilecoinWarmStorageServiceStateView.sol:StateView": {
+      "abi": [
+        {
+          "type": "function",
+          "name": "getPDPConfig",
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "maxProvingPeriod",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "challengeWindowSize",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "challengesPerProof",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "initChallengeWindowStart",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "provenPeriods",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "periodId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "bool",
+              "internalType": "bool"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "provenThisPeriod",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "bool",
+              "internalType": "bool"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "provingActivationEpoch",
+          "inputs": [
+            {
+              "name": "dataSetId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        },
+        {
+          "type": "function",
+          "name": "provingDeadline",
+          "inputs": [
+            {
+              "name": "setId",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ],
+          "stateMutability": "view"
+        }
+      ]
+    }
+  }
+}

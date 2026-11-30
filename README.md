@@ -24,6 +24,12 @@ This profile is for public test fixtures of at most 64 KiB per piece. Rhizome fe
 
 Use a dedicated MSP sender for this database. An ambiguous Curio submission is reconciled against the original FWSS authorization; a chain success without matching Curio tracking is not reported as a placement. An obsolete, possibly sent proof is resolved through its original nonce. Ordinary AddPieces transactions do not have fee replacement in this profile.
 
+## Refresh Ethereum bindings
+
+Run `bash dev/gen-contract-abi.sh` (requires `curl`, `jq`, and Go) to fetch the published ABIs and rebuild the checked-in JSON input and Go bindings. The devnet and this command use the same [`dev/fwss.rev`](dev/fwss.rev) pin; to update, change that pin and rerun the command.
+
+To use published files already on disk, run `bash dev/gen-contract-abi.sh /path/to/service_contracts/abi`. `go generate ./internal/contractevents` rebuilds just the Go bindings from the checked-in JSON.
+
 ## Design
 
 - [Direct tus upload proposal](docs/proposals/tus-upload-proposal.md) — standalone proposal for resumable uploads to storage providers.

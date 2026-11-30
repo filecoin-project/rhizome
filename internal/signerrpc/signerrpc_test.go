@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
@@ -29,10 +29,10 @@ func TestSignTransaction(t *testing.T) {
 		Gas:       100_000,
 		To:        &cfg.Verifier,
 		Value:     big.NewInt(0),
-		Data:      addPiecesData(t, 1, common.Address{}),
+		Data:      addPiecesData(1, common.Address{}),
 	}
 	combined := dynamic
-	combined.Data = addPiecesData(t, 0, cfg.FWSS)
+	combined.Data = addPiecesData(0, cfg.FWSS)
 	combined.Value = deposit
 
 	chain := hexutil.EncodeUint64(31415926)
@@ -72,10 +72,10 @@ func TestSignTransaction(t *testing.T) {
 	unknownMethod, appendListener, noDeposit, wrongDeposit, wrongListener := dynamic, dynamic, combined, combined, combined
 	unknownMethod.Data = append([]byte(nil), dynamic.Data...)
 	unknownMethod.Data[0] ^= 1
-	appendListener.Data = addPiecesData(t, 1, cfg.FWSS)
+	appendListener.Data = addPiecesData(1, cfg.FWSS)
 	noDeposit.Value = big.NewInt(0)
 	wrongDeposit.Value = new(big.Int).Add(deposit, big.NewInt(1))
-	wrongListener.Data = addPiecesData(t, 0, other)
+	wrongListener.Data = addPiecesData(0, other)
 	legacy := types.NewTx(&types.LegacyTx{
 		GasPrice: dynamic.GasFeeCap, Gas: dynamic.Gas, To: &cfg.Verifier, Data: dynamic.Data,
 	})
@@ -168,21 +168,8 @@ func newTestSigner(t *testing.T) (http.Handler, Config) {
 	return h, cfg
 }
 
-func addPiecesData(t *testing.T, dataset int64, listener common.Address) []byte {
-	t.Helper()
-	parsed, err := abi.JSON(strings.NewReader(`[{"type":"function","name":"addPieces","inputs":[
-		{"name":"setId","type":"uint256"},
-		{"name":"listenerAddr","type":"address"},
-		{"name":"pieceData","type":"tuple[]","components":[{"name":"data","type":"bytes"}]},
-		{"name":"extraData","type":"bytes"}]}]`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := parsed.Pack("addPieces", big.NewInt(dataset), listener, []struct{ Data []byte }{{Data: []byte{1, 2, 3}}}, []byte{4, 5})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
+func addPiecesData(dataset int64, listener common.Address) []byte {
+	return contractevents.PDP.PackAddPieces(big.NewInt(dataset), listener, []contractevents.CidsCid{{Data: []byte{1, 2, 3}}}, []byte{4, 5})
 }
 
 func encodeTx(t *testing.T, tx *types.Transaction) string {

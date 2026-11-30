@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 type Inclusion struct {
@@ -116,7 +117,7 @@ func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte
 }
 
 func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calldata []byte) error {
-	method := pdpABI.Methods["addPieces"]
+	method := contractevents.PDPABI.Methods["addPieces"]
 	if !bytes.HasPrefix(calldata, method.ID) {
 		return errors.New("unexpected saved verifier method")
 	}
@@ -125,7 +126,7 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 		return fmt.Errorf("decode saved verifier call: %w", err)
 	}
 	setID, listener := fields[0].(*big.Int), fields[1].(common.Address)
-	cids := *abi.ConvertType(fields[2], new([]pieceCID)).(*[]pieceCID)
+	cids := *abi.ConvertType(fields[2], new([]contractevents.CidsCid)).(*[]contractevents.CidsCid)
 	combined := setID.Sign() == 0
 	if len(cids) == 0 || combined && listener != a.cfg.FWSS || !combined && (!validID(setID) || listener != (common.Address{})) {
 		return errors.New("unexpected saved call route or piece count")
@@ -138,14 +139,8 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 		return errors.New("invalid saved authorization metadata")
 	}
 
-	pdpCreate := pdpABI.Events["DataSetCreated"]
-	pdpLegacy := pdpABI.Events["PiecesAdded"]
-	pdpBatch := pdpABI.Events["PiecesAddedV2"]
-	fwssCreate := fwssABI.Events["DataSetCreated"]
-	fwssAdd := fwssABI.Events["PieceAdded"]
 	var pdpSet, fwssSet *big.Int
 	var pdpPieces, fwssPieces = make([]*big.Int, 0, len(cids)), make([]*big.Int, 0, len(cids))
-	pdpPieceEvent := common.Hash{}
 	sequence := chainevidence.LogSequence{TxHash: receipt.TxHash, BlockHash: receipt.BlockHash, BlockNumber: out.BlockNumber, TxIndex: uint64(receipt.TransactionIndex)}
 	for _, log := range receipt.Logs {
 		if !sequence.Accept(log) {
@@ -156,62 +151,61 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 		}
 		var topic = log.Topics[0]
 		switch {
-		case log.Address == a.cfg.Verifier && topic == pdpCreate.ID:
-			if !combined || pdpSet != nil || len(log.Topics) != 3 || len(log.Data) != 0 || log.Topics[2] != common.BytesToHash(a.cfg.Sender[:]) {
+		case log.Address == a.cfg.Verifier && topic == contractevents.PDPDataSetCreated.ID:
+			event, err := contractevents.PDPDataSetCreated.Decode(log)
+			if err != nil || !combined || pdpSet != nil || log.Topics[2] != common.BytesToHash(a.cfg.Sender[:]) {
 				return errors.New("unexpected verifier dataset creation event")
 			}
-			pdpSet = log.Topics[1].Big()
-			if !validID(pdpSet) {
+			if !validID(event.SetId) {
 				return errors.New("verifier created an invalid dataset ID")
 			}
-		case log.Address == a.cfg.FWSS && topic == fwssCreate.ID:
-			if !combined || fwssSet != nil || len(log.Topics) != 3 {
+			pdpSet = event.SetId
+		case log.Address == a.cfg.FWSS && topic == contractevents.FWSSDataSetCreated.ID:
+			event, err := contractevents.FWSSDataSetCreated.Decode(log)
+			if err != nil || !combined || fwssSet != nil {
 				return errors.New("unexpected FWSS dataset creation event")
 			}
-			fwssSet = log.Topics[1].Big()
-			values, err := chainevidence.UnpackCanonical(fwssCreate.Inputs.NonIndexed(), log.Data)
-			if err != nil || !validID(fwssSet) || values[3].(common.Address) != create.payer || values[4].(common.Address) != a.cfg.Sender || values[5].(common.Address) != a.cfg.Payee || !slices.Equal(values[6].([]string), create.keys) || !slices.Equal(values[7].([]string), create.values) {
+			if !validID(event.DataSetId) || event.Payer != create.payer || event.ServiceProvider != a.cfg.Sender || event.Payee != a.cfg.Payee ||
+				!slices.Equal(event.MetadataKeys, create.keys) || !slices.Equal(event.MetadataValues, create.values) {
 				return errors.New("FWSS dataset creation contradicts the saved authorization")
 			}
-		case log.Address == a.cfg.Verifier && (topic == pdpLegacy.ID || topic == pdpBatch.ID):
+			fwssSet = event.DataSetId
+		case log.Address == a.cfg.Verifier && topic == contractevents.PDPPiecesAddedV2.ID:
 			expectedSet := setID
 			if combined {
 				expectedSet = pdpSet
 			}
-			if !matchesDataSet(log, expectedSet, 2) || pdpPieceEvent != (common.Hash{}) && (topic != pdpPieceEvent || topic == pdpLegacy.ID) || len(pdpPieces) == len(cids) {
+			if expectedSet == nil || len(pdpPieces) == len(cids) {
 				return errors.New("unexpected verifier piece event")
 			}
-			pdpPieceEvent = topic
-			if topic == pdpBatch.ID {
-				pdpPieces, err = matchPackedPieces(pdpBatch, log.Data, cids, pdpPieces)
-			} else {
-				pdpPieces, err = matchLegacyPieces(pdpLegacy, log.Data, cids)
-			}
+			pdpPieces, err = matchPackedPieces(log, expectedSet, cids, pdpPieces)
 			if err != nil {
 				return err
 			}
-		case log.Address == a.cfg.FWSS && topic == fwssAdd.ID:
+		case log.Address == a.cfg.FWSS && topic == contractevents.FWSSPieceAdded.ID:
 			expectedSet := setID
 			if combined {
 				expectedSet = fwssSet
 			}
 			i := len(fwssPieces)
-			if !matchesDataSet(log, expectedSet, 3) || i >= len(cids) {
+			if expectedSet == nil || i >= len(cids) {
 				return errors.New("unexpected FWSS piece event")
 			}
-			values, err := chainevidence.UnpackCanonical(fwssAdd.Inputs.NonIndexed(), log.Data)
+			event, err := contractevents.FWSSPieceAdded.Decode(log)
 			if err != nil {
 				return fmt.Errorf("decode FWSS piece event: %w", err)
 			}
-			cid := *abi.ConvertType(values[0], new(pieceCID)).(*pieceCID)
+			if event.DataSetId.Cmp(expectedSet) != 0 {
+				return errors.New("unexpected FWSS piece dataset")
+			}
 			var keys, metadata []string
 			if len(add.keys) != 0 {
 				keys, metadata = add.keys[i], add.values[i]
 			}
-			if !bytes.Equal(cid.Data, cids[i].Data) || !slices.Equal(values[1].([]string), keys) || !slices.Equal(values[2].([]string), metadata) {
+			if !bytes.Equal(event.PieceCid.Data, cids[i].Data) || !slices.Equal(event.Keys, keys) || !slices.Equal(event.Values, metadata) {
 				return errors.New("FWSS piece event contradicts the saved ordered content")
 			}
-			fwssPieces = append(fwssPieces, log.Topics[2].Big())
+			fwssPieces = append(fwssPieces, event.PieceId)
 		}
 	}
 	if combined {
@@ -241,38 +235,15 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 	return nil
 }
 
-func matchesDataSet(log *types.Log, expected *big.Int, topics int) bool {
-	if len(log.Topics) != topics || expected == nil {
-		return false
-	}
-	return log.Topics[1] == common.Hash(uintWord(expected))
-}
-
-func matchLegacyPieces(event abi.Event, data []byte, expected []pieceCID) ([]*big.Int, error) {
-	values, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), data)
-	if err != nil {
-		return nil, fmt.Errorf("decode verifier piece event: %w", err)
-	}
-	ids := values[0].([]*big.Int)
-	cids := *abi.ConvertType(values[1], new([]pieceCID)).(*[]pieceCID)
-	if len(ids) != len(expected) || len(cids) != len(expected) {
-		return nil, errors.New("unexpected verifier piece count")
-	}
-	for i, cid := range cids {
-		if !bytes.Equal(cid.Data, expected[i].Data) {
-			return nil, errors.New("verifier event does not match the saved ordered content")
-		}
-	}
-	return ids, nil
-}
-
-func matchPackedPieces(event abi.Event, data []byte, expected []pieceCID, ids []*big.Int) ([]*big.Int, error) {
-	values, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), data)
+func matchPackedPieces(log *types.Log, setID *big.Int, expected []contractevents.CidsCid, ids []*big.Int) ([]*big.Int, error) {
+	event, err := contractevents.PDPPiecesAddedV2.Decode(log)
 	if err != nil {
 		return nil, fmt.Errorf("decode verifier packed piece event: %w", err)
 	}
-	first := values[0].(*big.Int)
-	cids := *abi.ConvertType(values[1], new([]packedCID)).(*[]packedCID)
+	if event.SetId.Cmp(setID) != 0 {
+		return nil, errors.New("unexpected verifier packed piece dataset")
+	}
+	first, cids := event.FirstPieceId, event.PieceCids
 	if len(cids) == 0 || len(cids) > len(expected)-len(ids) {
 		return nil, errors.New("unexpected verifier packed piece count")
 	}

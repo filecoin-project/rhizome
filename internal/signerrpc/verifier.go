@@ -3,35 +3,30 @@ package signerrpc
 import (
 	"context"
 	"encoding/binary"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 const (
 	maxCalldataBytes   = 64<<10 - 128 - 3 // Filecoin message cap minus envelope and CBOR length.
-	minProofs          = 5 // Pinned FWSS CHALLENGES_PER_PROOF.
+	minProofs          = 5                // Pinned FWSS CHALLENGES_PER_PROOF.
 	maxProofs          = 64
 	maxProofDepth      = 50 // PDP max PieceCIDv2 height.
 	maxCancellationGas = 1_000_000_000
 )
 
 var (
-	nextPeriodSelector  = methodSelector("nextProvingPeriod(uint256,uint256,bytes)")
-	proveSelector       = methodSelector("provePossession(uint256,(bytes32,bytes32[])[])")
-	cancelSelector      = methodSelector("getDataSetLeafCount(uint256)")
-	listenerSelector    = methodSelector("getDataSetListener(uint256)")
-	ownerSelector       = methodSelector("getDataSetStorageProvider(uint256)")
-	fwssDataSetSelector = methodSelector("getDataSet(uint256)")
+	addPiecesSelector  = [4]byte(contractevents.PDPABI.Methods["addPieces"].ID)
+	nextPeriodSelector = [4]byte(contractevents.PDPABI.Methods["nextProvingPeriod"].ID)
+	proveSelector      = [4]byte(contractevents.PDPABI.Methods["provePossession"].ID)
+	cancelSelector     = [4]byte(contractevents.PDPABI.Methods["getDataSetLeafCount"].ID)
 )
-
-func methodSelector(signature string) [4]byte {
-	return [4]byte(crypto.Keccak256([]byte(signature)))
-}
 
 func (h *handler) checkTransactionCall(ctx context.Context, tx *types.Transaction) *rpcError {
 	data := tx.Data()
@@ -87,7 +82,7 @@ func canonicalProofs(data []byte) bool {
 			common.Hash(array[tail+32:tail+64]) != uintWord(64) {
 			return false
 		}
-		depth, ok := wordUint64(array[tail+64:tail+96])
+		depth, ok := wordUint64(array[tail+64 : tail+96])
 		if !ok || depth > maxProofDepth {
 			return false
 		}
@@ -112,48 +107,36 @@ func (h *handler) checkDataset(ctx context.Context, id uint64, clientID *hexutil
 	if err := h.chain.CallContext(ctx, &block, "eth_getBlockByNumber", "latest", false); err != nil || block.Hash == (common.Hash{}) {
 		return &rpcError{-32603, "could not read verifier scope at a canonical block"}
 	}
-	view := rpc.BlockNumberOrHashWithHash(block.Hash, true)
-	listener, err := h.readDataset(ctx, view, h.scope.Verifier, listenerSelector, id)
+	pdp, fwss := contractevents.PDP, contractevents.FWSS
+	dataset := new(big.Int).SetUint64(id)
+	listener, err := chainevidence.ReadContract(ctx, h.chain, block.Hash,
+		chainevidence.ReadCall{To: h.scope.Verifier, Data: pdp.PackGetDataSetListener(dataset)}, pdp.UnpackGetDataSetListener)
 	if err != nil {
 		return &rpcError{-32603, "could not read the verifier dataset listener"}
 	}
-	if len(listener) != 32 || common.Hash(listener) != h.fwssWord {
+	if listener != h.scope.FWSS {
 		return &rpcError{-32602, "dataset listener is not the configured FWSS"}
 	}
 	if clientID == nil {
-		owner, err := h.readDataset(ctx, view, h.scope.Verifier, ownerSelector, id)
+		providers, err := chainevidence.ReadContract(ctx, h.chain, block.Hash,
+			chainevidence.ReadCall{To: h.scope.Verifier, Data: pdp.PackGetDataSetStorageProvider(dataset)}, pdp.UnpackGetDataSetStorageProvider)
 		if err != nil {
 			return &rpcError{-32603, "could not read the verifier dataset owner"}
 		}
-		if len(owner) != 64 || common.Hash(owner[:32]) != common.BytesToHash(h.scope.Sender[:]) {
+		// The ABI leaves both outputs unnamed; the first is the current storage provider.
+		if providers.Arg0 != h.scope.Sender {
 			return &rpcError{-32602, "verifier dataset is not owned by the signer"}
 		}
 		return nil
 	}
-	info, err := h.readDataset(ctx, view, h.scope.FWSS, fwssDataSetSelector, id)
+	info, err := chainevidence.ReadContract(ctx, h.chain, block.Hash,
+		chainevidence.ReadCall{To: h.scope.FWSS, Data: fwss.PackGetDataSet(dataset)}, fwss.UnpackGetDataSet)
 	if err != nil {
 		return &rpcError{-32603, "could not read the backend FWSS dataset route"}
 	}
-	// getDataSet is a static 13-word struct. Validate rail, payer, payee and
-	// both dataset identities, using exact ABI words to reject dirty padding.
-	if len(info) != 13*32 || common.Hash(info[:32]) == (common.Hash{}) ||
-		common.Hash(info[3*32:4*32]) != common.BytesToHash(h.scope.Sender[:]) ||
-		common.Hash(info[4*32:5*32]) != common.BytesToHash(h.scope.CurioPayee[:]) ||
-		common.Hash(info[7*32:8*32]) != hexWord(clientID) || common.Hash(info[12*32:]) != uintWord(id) {
+	if info.PdpRailId.Sign() == 0 || info.Payer != h.scope.Sender || info.Payee != h.scope.CurioPayee ||
+		info.ClientDataSetId.Cmp((*big.Int)(clientID)) != 0 || info.DataSetId.Cmp(dataset) != 0 {
 		return &rpcError{-32602, "backend dataset is outside the configured payer and payee route"}
 	}
 	return nil
-}
-
-func (h *handler) readDataset(ctx context.Context, view rpc.BlockNumberOrHash, target common.Address, selector [4]byte, id uint64) (hexutil.Bytes, error) {
-	var data [36]byte
-	copy(data[:4], selector[:])
-	binary.BigEndian.PutUint64(data[28:], id)
-	call := struct {
-		To   common.Address `json:"to"`
-		Data hexutil.Bytes `json:"data"`
-	}{target, data[:]}
-	var result hexutil.Bytes
-	err := h.chain.CallContext(ctx, &result, "eth_call", call, view)
-	return result, err
 }

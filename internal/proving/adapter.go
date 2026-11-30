@@ -13,13 +13,14 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
 type Config struct {
 	Verifier, FWSS, Sender common.Address
-	InclusionLead         uint64 // intended number of epochs for inclusion; defaults to one
+	InclusionLead          uint64 // intended number of epochs for inclusion; defaults to one
 }
 
 type Adapter struct {
@@ -86,11 +87,10 @@ type datasetState struct {
 }
 
 func (a *Adapter) listenerView(ctx context.Context, view evm.View) (common.Address, error) {
-	fields, err := a.read(ctx, view, a.cfg.FWSS, "viewContractAddress")
+	addr, err := readAt(ctx, a, view, a.cfg.FWSS, fwss.PackViewContractAddress(), fwss.UnpackViewContractAddress)
 	if err != nil {
 		return common.Address{}, err
 	}
-	addr := fields[0].(common.Address)
 	if addr == (common.Address{}) {
 		return common.Address{}, errors.New("FWSS view contract is zero")
 	}
@@ -99,71 +99,72 @@ func (a *Adapter) listenerView(ctx context.Context, view evm.View) (common.Addre
 
 func (a *Adapter) state(ctx context.Context, view evm.View, dataset uint64) (datasetState, error) {
 	s := datasetState{view: view}
-	id := []any{uintArg(dataset)}
-	v := a.cfg.Verifier
-	live, err := a.read(ctx, view, v, "dataSetLive", id...)
-	if err != nil || !live[0].(bool) {
+	id, v := uintArg(dataset), a.cfg.Verifier
+	live, err := readAt(ctx, a, view, v, pdp.PackDataSetLive(id), pdp.UnpackDataSetLive)
+	if err != nil || !live {
 		return s, err
 	}
+	var listener, viewAddress common.Address
+	var leaves, challenge, challengeRange *big.Int
+	var removals []*big.Int
 	route := []readRequest{
-		{name: "getDataSetListener", target: v, args: id},
-		{name: "getDataSetLeafCount", target: v, args: id},
-		{name: "getNextChallengeEpoch", target: v, args: id},
-		{name: "getChallengeRange", target: v, args: id},
-		{name: "getScheduledRemovals", target: v, args: id},
-		{name: "viewContractAddress", target: a.cfg.FWSS},
+		readInto(v, pdp.PackGetDataSetListener(id), pdp.UnpackGetDataSetListener, &listener),
+		readInto(v, pdp.PackGetDataSetLeafCount(id), pdp.UnpackGetDataSetLeafCount, &leaves),
+		readInto(v, pdp.PackGetNextChallengeEpoch(id), pdp.UnpackGetNextChallengeEpoch, &challenge),
+		readInto(v, pdp.PackGetChallengeRange(id), pdp.UnpackGetChallengeRange, &challengeRange),
+		readInto(v, pdp.PackGetScheduledRemovals(id), pdp.UnpackGetScheduledRemovals, &removals),
+		readInto(a.cfg.FWSS, fwss.PackViewContractAddress(), fwss.UnpackViewContractAddress, &viewAddress),
 	}
 	if err := a.readAll(ctx, view, route); err != nil {
 		return s, err
 	}
-	if route[0].values[0].(common.Address) != a.cfg.FWSS {
+	if listener != a.cfg.FWSS {
 		return s, nil // This dataset no longer has the configured listener.
 	}
 	s.live = true
-	if s.leafCount, err = uintValue(route[1].values[0], "dataset leaf count"); err != nil {
+	if s.leafCount, err = uintValue(leaves, "dataset leaf count"); err != nil {
 		return s, err
 	}
-	if s.Challenge, err = uintValue(route[2].values[0], "challenge epoch"); err != nil {
+	if s.Challenge, err = uintValue(challenge, "challenge epoch"); err != nil {
 		return s, err
 	}
-	if s.Range, err = uintValue(route[3].values[0], "challenge range"); err != nil {
+	if s.Range, err = uintValue(challengeRange, "challenge range"); err != nil {
 		return s, err
 	}
-	s.queued = len(route[4].values[0].([]*big.Int)) != 0
-	listener := route[5].values[0].(common.Address)
-	if listener == (common.Address{}) {
+	s.queued = len(removals) != 0
+	if viewAddress == (common.Address{}) {
 		return s, errors.New("FWSS view contract is zero")
 	}
+	var config contractevents.GetPDPConfigOutput
+	var info contractevents.DataSetInfoView
+	var activation, deadline *big.Int
 	reads := []readRequest{
-		{name: "getPDPConfig", target: listener},
-		{name: "provingActivationEpoch", target: listener, args: id},
-		{name: "provingDeadline", target: listener, args: id},
-		{name: "provenThisPeriod", target: listener, args: id},
-		{name: "getDataSet", target: listener, args: id},
+		readInto(viewAddress, fwssView.PackGetPDPConfig(), fwssView.UnpackGetPDPConfig, &config),
+		readInto(viewAddress, fwssView.PackProvingActivationEpoch(id), fwssView.UnpackProvingActivationEpoch, &activation),
+		readInto(viewAddress, fwssView.PackProvingDeadline(id), fwssView.UnpackProvingDeadline, &deadline),
+		readInto(viewAddress, fwssView.PackProvenThisPeriod(id), fwssView.UnpackProvenThisPeriod, &s.proven),
+		readInto(viewAddress, fwss.PackGetDataSet(id), fwss.UnpackGetDataSet, &info),
 	}
 	if err := a.readAll(ctx, view, reads); err != nil {
 		return s, err
 	}
-	config := reads[0].values
-	s.Period = config[0].(uint64)
-	if s.Window, err = uintValue(config[1], "proving window"); err != nil {
+	s.Period = config.MaxProvingPeriod
+	if s.Window, err = uintValue(config.ChallengeWindowSize, "proving window"); err != nil {
 		return s, err
 	}
-	if s.Count, err = uintValue(config[2], "challenge count"); err != nil {
+	if s.Count, err = uintValue(config.ChallengesPerProof, "challenge count"); err != nil {
 		return s, err
 	}
-	if s.Activation, err = uintValue(reads[1].values[0], "proving activation"); err != nil {
+	if s.Activation, err = uintValue(activation, "proving activation"); err != nil {
 		return s, err
 	}
-	if s.Deadline, err = uintValue(reads[2].values[0], "proving deadline"); err != nil {
+	if s.Deadline, err = uintValue(deadline, "proving deadline"); err != nil {
 		return s, err
 	}
-	s.proven = reads[3].values[0].(bool)
-	info := reads[4].values
-	if info[0].(*big.Int).Sign() == 0 {
+	if info.PdpRailId.Sign() == 0 {
 		return s, errors.New("live verifier dataset has no FWSS PDP rail")
 	}
-	if s.end, err = uintValue(info[8], "PDP payment end epoch"); err != nil {
+	if s.end, err = uintValue(info.PdpEndEpoch, "PDP payment end epoch"); err != nil {
 		return s, err
 	}
 	if s.Period == 0 || s.Window == 0 || s.Window >= s.Period || s.Count == 0 || s.Count > 64 || s.Deadline != 0 && (s.Activation == 0 || s.Deadline <= s.Activation || (s.Deadline-s.Activation)%s.Period != 0) {
@@ -189,15 +190,15 @@ func (e expected) key(kind Kind) common.Hash {
 	// newly picked challenge or the volatile planning block. For a proof the
 	// ordered targets and seed distinguish a replaced round on a fork.
 	type identity struct {
-		Version     uint8
-		Kind        Kind
-		Dataset     uint64
-		Activation  uint64
-		Deadline    uint64
-		Challenge   uint64      `json:",omitempty"`
-		Range       uint64      `json:",omitempty"`
-		Seed        common.Hash `json:",omitzero"`
-		Targets     []target    `json:",omitempty"`
+		Version    uint8
+		Kind       Kind
+		Dataset    uint64
+		Activation uint64
+		Deadline   uint64
+		Challenge  uint64      `json:",omitempty"`
+		Range      uint64      `json:",omitempty"`
+		Seed       common.Hash `json:",omitzero"`
+		Targets    []target    `json:",omitempty"`
 	}
 	i := identity{Version: e.Version, Kind: kind, Dataset: e.Dataset, Activation: e.Schedule.Activation, Deadline: e.NextDeadline}
 	if kind == Prove {
@@ -232,7 +233,7 @@ func decodeAction(action Action) (expected, error) {
 	default:
 		return e, errors.New("unknown proving action kind")
 	}
-	if e.Version != 1 || e.Dataset == 0 || len(action.Calldata) < 36 || !bytes.HasPrefix(action.Calldata, contract.Methods[method].ID) ||
+	if e.Version != 1 || e.Dataset == 0 || len(action.Calldata) < 36 || !bytes.HasPrefix(action.Calldata, contractevents.PDPABI.Methods[method].ID) ||
 		!bytes.Equal(action.Calldata[4:36], common.LeftPadBytes(uintArg(e.Dataset).Bytes(), 32)) || action.Value == nil || action.Value.Sign() < 0 || action.Value.BitLen() > 256 ||
 		e.CallHash != callHash(action.Calldata, action.Value) || e.key(action.Kind) != action.Key {
 		return e, errors.New("invalid persisted proving action identity")
@@ -297,10 +298,7 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 		return plan, nil
 	}
 	e.NextChallenge, e.NextDeadline = challenge, deadline
-	data, err := contract.Pack("nextProvingPeriod", uintArg(dataset), uintArg(challenge), []byte{})
-	if err != nil {
-		return plan, err
-	}
+	data := pdp.PackNextProvingPeriod(uintArg(dataset), uintArg(challenge), nil)
 	plan.Action, err = a.preflight(ctx, kind, e, view, data, new(big.Int))
 	return plan, err
 }
@@ -369,11 +367,11 @@ func (a *Adapter) Check(ctx context.Context, action Action) (bool, error) {
 }
 
 func (a *Adapter) finality(ctx context.Context, view evm.View) (uint64, error) {
-	values, err := a.read(ctx, view, a.cfg.Verifier, "getChallengeFinality")
+	value, err := readAt(ctx, a, view, a.cfg.Verifier, pdp.PackGetChallengeFinality(), pdp.UnpackGetChallengeFinality)
 	if err != nil {
 		return 0, err
 	}
-	finality, err := uintValue(values[0], "challenge finality")
+	finality, err := uintValue(value, "challenge finality")
 	if err != nil || finality > maxFinality {
 		return 0, errors.New("invalid verifier challenge finality")
 	}
@@ -381,9 +379,5 @@ func (a *Adapter) finality(ctx context.Context, view evm.View) (uint64, error) {
 }
 
 func (a *Adapter) proofFee(ctx context.Context, view evm.View, dataset uint64) (*big.Int, error) {
-	value, err := a.read(ctx, view, a.cfg.Verifier, "calculateProofFee", uintArg(dataset))
-	if err != nil {
-		return nil, err
-	}
-	return value[0].(*big.Int), nil
+	return readAt(ctx, a, view, a.cfg.Verifier, pdp.PackCalculateProofFee(uintArg(dataset)), pdp.UnpackCalculateProofFee)
 }

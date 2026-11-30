@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 const (
@@ -46,7 +47,7 @@ func hashCreate(clientID *big.Int, payee common.Address, create createPayload) c
 	return crypto.Keccak256Hash(createTypeHash[:], id[:], payeeWord[:], metadata[:])
 }
 
-func hashAdd(clientID *big.Int, cids []pieceCID, add addPayload) common.Hash {
+func hashAdd(clientID *big.Int, cids []contractevents.CidsCid, add addPayload) common.Hash {
 	id, nonce := uintWord(clientID), uintWord(add.nonce)
 	encoded := make([]byte, 32*len(cids))
 	for i, cid := range cids {

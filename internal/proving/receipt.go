@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
@@ -63,7 +63,7 @@ func dataSetNotLive(err error) bool {
 	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != 3 || !errors.As(err, &dataErr) {
 		return false
 	}
-	selector := crypto.Keccak256Hash([]byte("DataSetNotLive()"))
+	selector := contractevents.PDPVerifierDataSetNotLiveErrorID()
 	return dataErr.ErrorData() == hexutil.Encode(selector[:4])
 }
 
@@ -71,7 +71,7 @@ func cancellationData(dataset uint64) ([]byte, error) {
 	if dataset == 0 {
 		return nil, errors.New("a verifier dataset ID is required")
 	}
-	return contract.Pack("getDataSetLeafCount", uintArg(dataset))
+	return pdp.PackGetDataSetLeafCount(uintArg(dataset)), nil
 }
 
 // ReceiptCancellation treats both statuses as canonical nonce consumption.
@@ -179,9 +179,7 @@ func (a *Adapter) receiptBlock(ctx context.Context, view evm.View, hash common.H
 }
 
 func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, value *big.Int, logs []*types.Log) (bool, error) {
-	possession := contract.Events["PossessionProven"]
-	fee := contract.Events["ProofFeePaid"]
-	set := common.BigToHash(uintArg(e.Dataset))
+	set := uintArg(e.Dataset)
 	var paid, proven bool
 	match := true
 	for _, log := range logs {
@@ -189,28 +187,24 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 			continue
 		}
 		switch log.Topics[0] {
-		case fee.ID:
-			if paid || len(log.Topics) != 2 || log.Topics[1] != set {
-				return false, errors.New("unexpected proof fee event")
-			}
-			fields, err := chainevidence.UnpackCanonical(fee.Inputs.NonIndexed(), log.Data)
-			if err != nil || fields[0].(*big.Int).Cmp(value) > 0 {
+		case contractevents.PDPProofFeePaid.ID:
+			event, err := contractevents.PDPProofFeePaid.Decode(log)
+			if err != nil || paid || event.SetId.Cmp(set) != 0 || event.Fee.Cmp(value) > 0 {
 				return false, errors.New("invalid proof fee event")
 			}
 			paid = true
-		case possession.ID:
-			if !paid || proven || len(log.Topics) != 2 || log.Topics[1] != set {
-				return false, errors.New("unexpected possession proven event")
-			}
-			fields, err := chainevidence.UnpackCanonical(possession.Inputs.NonIndexed(), log.Data)
+		case contractevents.PDPPossessionProven.ID:
+			event, err := contractevents.PDPPossessionProven.Decode(log)
 			if err != nil {
 				return false, fmt.Errorf("decode possession proven event: %w", err)
 			}
-			positions := *abi.ConvertType(fields[0], new([]offset)).(*[]offset)
-			if len(positions) != len(e.Targets) {
+			if !paid || proven || event.SetId.Cmp(set) != 0 {
+				return false, errors.New("unexpected possession proven event")
+			}
+			if len(event.Challenges) != len(e.Targets) {
 				return false, errors.New("proof receipt has the wrong challenge count")
 			}
-			for i, pos := range positions {
+			for i, pos := range event.Challenges {
 				t := e.Targets[i]
 				match = match && pos.PieceId.IsUint64() && pos.Offset.IsUint64() && pos.PieceId.Uint64() == t.Piece && pos.Offset.Uint64() == t.Leaf
 			}
@@ -230,28 +224,25 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 	}
 	id := uintArg(e.Dataset)
 	period := (s.Deadline-s.Activation)/s.Period - 1
+	var activation, challenge, challengeRange, seed *big.Int
+	var provenPeriod bool
 	reads := []readRequest{
-		{name: "provingActivationEpoch", target: listener, args: []any{id}},
-		{name: "provenPeriods", target: listener, args: []any{id, uintArg(period)}},
-		{name: "getNextChallengeEpoch", target: a.cfg.Verifier, args: []any{id}},
-		{name: "getChallengeRange", target: a.cfg.Verifier, args: []any{id}},
-		{name: "getRandomness", target: a.cfg.Verifier, args: []any{uintArg(s.Challenge)}},
+		readInto(listener, fwssView.PackProvingActivationEpoch(id), fwssView.UnpackProvingActivationEpoch, &activation),
+		readInto(listener, fwssView.PackProvenPeriods(id, uintArg(period)), fwssView.UnpackProvenPeriods, &provenPeriod),
+		readInto(a.cfg.Verifier, pdp.PackGetNextChallengeEpoch(id), pdp.UnpackGetNextChallengeEpoch, &challenge),
+		readInto(a.cfg.Verifier, pdp.PackGetChallengeRange(id), pdp.UnpackGetChallengeRange, &challengeRange),
+		readInto(a.cfg.Verifier, pdp.PackGetRandomness(uintArg(s.Challenge)), pdp.UnpackGetRandomness, &seed),
 	}
-	pieceReads, byPiece := a.pieceReads(id, e.Targets)
-	const periodReads = 5
-	reads = append(reads, pieceReads...)
+	reads, cids, byPiece := a.pieceReads(reads, id, e.Targets)
 	if err := a.readAll(ctx, view, reads); err != nil {
 		return false, err
 	}
-	if reads[0].values[0].(*big.Int).Cmp(uintArg(s.Activation)) != 0 || !reads[1].values[0].(bool) ||
-		reads[2].values[0].(*big.Int).Cmp(uintArg(s.Challenge)) != 0 || reads[3].values[0].(*big.Int).Cmp(uintArg(s.Range)) != 0 ||
-		common.BigToHash(reads[4].values[0].(*big.Int)) != e.Seed {
+	if activation.Cmp(uintArg(s.Activation)) != 0 || !provenPeriod || challenge.Cmp(uintArg(s.Challenge)) != 0 ||
+		challengeRange.Cmp(uintArg(s.Range)) != 0 || common.BigToHash(seed) != e.Seed {
 		return false, nil
 	}
 	for _, t := range e.Targets {
-		value := reads[periodReads+byPiece[t.Piece]].values[0]
-		cid := abi.ConvertType(value, new(struct{ Data []byte })).(*struct{ Data []byte })
-		if crypto.Keccak256Hash(cid.Data) != t.CID {
+		if crypto.Keccak256Hash(cids[byPiece[t.Piece]].Data) != t.CID {
 			return false, nil
 		}
 	}
@@ -259,36 +250,29 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 }
 
 func (a *Adapter) transitionEffect(ctx context.Context, view evm.View, e expected, logs []*types.Log) (bool, error) {
-	event := contract.Events["NextProvingPeriod"]
-	faultEvent := contract.Events["FaultRecord"]
 	id := uintArg(e.Dataset)
-	set := common.BigToHash(id)
 	var found, nonempty, faulted bool
 	var faults, faultDeadline uint64
 	for _, log := range logs {
-		if log.Address != a.cfg.Verifier || len(log.Topics) == 0 || log.Topics[0] != event.ID {
-			if log.Address == a.cfg.FWSS && len(log.Topics) != 0 && log.Topics[0] == faultEvent.ID {
-				if faulted || len(log.Topics) != 2 || log.Topics[1] != set {
-					return false, errors.New("unexpected proving fault event")
-				}
-				fields, err := chainevidence.UnpackCanonical(faultEvent.Inputs.NonIndexed(), log.Data)
-				if err != nil || !fields[0].(*big.Int).IsUint64() || !fields[1].(*big.Int).IsUint64() {
-					return false, errors.New("invalid proving fault event")
-				}
-				faults, faultDeadline = fields[0].(*big.Int).Uint64(), fields[1].(*big.Int).Uint64()
-				faulted = true
-			}
+		if len(log.Topics) == 0 {
 			continue
 		}
-		if found || len(log.Topics) != 2 || log.Topics[1] != set {
-			return false, errors.New("unexpected next proving period event")
+		switch {
+		case log.Address == a.cfg.FWSS && log.Topics[0] == contractevents.FWSSFaultRecord.ID:
+			event, err := contractevents.FWSSFaultRecord.Decode(log)
+			if err != nil || faulted || event.DataSetId.Cmp(id) != 0 || !event.PeriodsFaulted.IsUint64() || !event.Deadline.IsUint64() {
+				return false, errors.New("invalid proving fault event")
+			}
+			faults, faultDeadline = event.PeriodsFaulted.Uint64(), event.Deadline.Uint64()
+			faulted = true
+		case log.Address == a.cfg.Verifier && log.Topics[0] == contractevents.PDPNextProvingPeriod.ID:
+			event, err := contractevents.PDPNextProvingPeriod.Decode(log)
+			if err != nil || found || event.SetId.Cmp(id) != 0 || event.ChallengeEpoch.Cmp(uintArg(e.NextChallenge)) != 0 {
+				return false, errors.New("next proving period event differs from the saved call")
+			}
+			nonempty = event.LeafCount.Sign() != 0
+			found = true
 		}
-		fields, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), log.Data)
-		if err != nil || fields[0].(*big.Int).Cmp(uintArg(e.NextChallenge)) != 0 {
-			return false, errors.New("next proving period event differs from the saved call")
-		}
-		nonempty = fields[1].(*big.Int).Sign() != 0
-		found = true
 	}
 	if !found {
 		return false, errors.New("missing next proving period event")
@@ -318,14 +302,15 @@ func (a *Adapter) transitionEffect(ctx context.Context, view evm.View, e expecte
 	if err != nil {
 		return false, err
 	}
+	var observedActivation, observedDeadline, observedChallenge *big.Int
 	reads := []readRequest{
-		{name: "provingActivationEpoch", target: listener, args: []any{id}},
-		{name: "provingDeadline", target: listener, args: []any{id}},
-		{name: "getNextChallengeEpoch", target: a.cfg.Verifier, args: []any{id}},
+		readInto(listener, fwssView.PackProvingActivationEpoch(id), fwssView.UnpackProvingActivationEpoch, &observedActivation),
+		readInto(listener, fwssView.PackProvingDeadline(id), fwssView.UnpackProvingDeadline, &observedDeadline),
+		readInto(a.cfg.Verifier, pdp.PackGetNextChallengeEpoch(id), pdp.UnpackGetNextChallengeEpoch, &observedChallenge),
 	}
 	if err := a.readAll(ctx, view, reads); err != nil {
 		return false, err
 	}
-	return reads[0].values[0].(*big.Int).Cmp(uintArg(activation)) == 0 && reads[1].values[0].(*big.Int).Cmp(uintArg(deadline)) == 0 &&
-		reads[2].values[0].(*big.Int).Cmp(uintArg(e.NextChallenge)) == 0, nil
+	return observedActivation.Cmp(uintArg(activation)) == 0 && observedDeadline.Cmp(uintArg(deadline)) == 0 &&
+		observedChallenge.Cmp(uintArg(e.NextChallenge)) == 0, nil
 }

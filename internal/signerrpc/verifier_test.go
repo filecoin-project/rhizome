@@ -7,42 +7,22 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
 func TestSignVerifierProofAndCancellation(t *testing.T) {
 	h, cfg := newTestSigner(t)
 	signer := dialTestSigner(t, h)
-	parsed, err := abi.JSON(strings.NewReader(`[
-		{"type":"function","name":"nextProvingPeriod","inputs":[{"type":"uint256"},{"type":"uint256"},{"type":"bytes"}]},
-		{"type":"function","name":"provePossession","inputs":[{"type":"uint256"},{"type":"tuple[]","components":[{"name":"leaf","type":"bytes32"},{"name":"proof","type":"bytes32[]"}]}]},
-		{"type":"function","name":"getDataSetLeafCount","inputs":[{"type":"uint256"}]}
-	]`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pack := func(method string, args ...any) []byte {
-		t.Helper()
-		data, err := parsed.Pack(method, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
-	type proof struct {
-		Leaf  [32]byte
-		Proof [][32]byte
-	}
-	proofs := []proof{
+	pdp := contractevents.PDP
+	proofs := []contractevents.IPDPTypesProof{
 		{Leaf: [32]byte{1}, Proof: [][32]byte{{2}, {3}}},
 		{Leaf: [32]byte{4}, Proof: [][32]byte{{5}, {6}, {7}}},
 		{Leaf: [32]byte{8}, Proof: [][32]byte{{9}, {10}}},
@@ -50,12 +30,12 @@ func TestSignVerifierProofAndCancellation(t *testing.T) {
 		{Leaf: [32]byte{14}, Proof: [][32]byte{{15}, {16}}},
 	}
 	id, epoch := big.NewInt(7), big.NewInt(100)
-	advance := pack("nextProvingPeriod", id, epoch, []byte{})
-	possess := pack("provePossession", id, proofs)
-	cancel := pack("getDataSetLeafCount", big.NewInt(12)) // No live dataset is needed to consume its nonce.
+	advance := pdp.PackNextProvingPeriod(id, epoch, nil)
+	possess := pdp.PackProvePossession(id, proofs)
+	cancel := pdp.PackGetDataSetLeafCount(big.NewInt(12)) // No live dataset is needed to consume its nonce.
 	aliased := bytes.Clone(possess)
 	copy(aliased[4+4*32:4+5*32], aliased[4+3*32:4+4*32])
-	overdeep := append([]proof(nil), proofs...)
+	overdeep := append([]contractevents.IPDPTypesProof(nil), proofs...)
 	overdeep[0].Proof = make([][32]byte, 51)
 
 	chainID := big.NewInt(31415926)
@@ -69,23 +49,24 @@ func TestSignVerifierProofAndCancellation(t *testing.T) {
 	}{
 		{"advance", advance, 0, 150_000, 0},
 		{"advance with value", advance, 1, 150_000, -32602},
-		{"advance with extra data", pack("nextProvingPeriod", id, epoch, []byte{1}), 0, 150_000, -32602},
-		{"advance with unset epoch", pack("nextProvingPeriod", id, new(big.Int), []byte{}), 0, 150_000, -32602},
-		{"advance on other verifier dataset", pack("nextProvingPeriod", big.NewInt(8), epoch, []byte{}), 0, 150_000, -32602},
+		{"advance with extra data", pdp.PackNextProvingPeriod(id, epoch, []byte{1}), 0, 150_000, -32602},
+		{"advance with unset epoch", pdp.PackNextProvingPeriod(id, new(big.Int), nil), 0, 150_000, -32602},
+		{"advance on other verifier dataset", pdp.PackNextProvingPeriod(big.NewInt(8), epoch, nil), 0, 150_000, -32602},
 		{"prove with fee cap", possess, 5000, 250_000, 0},
 		{"prove with rounded down fee", possess, 0, 250_000, 0},
 		{"proof value over cap", possess, 5001, 250_000, -32602},
-		{"prove on other listener", pack("provePossession", big.NewInt(9), proofs), 23, 250_000, -32602},
-		{"prove when scope cannot be read", pack("provePossession", big.NewInt(12), proofs), 23, 250_000, -32603},
-		{"empty proofs", pack("provePossession", id, []proof{}), 0, 250_000, -32602},
-		{"too few FWSS proofs", pack("provePossession", id, proofs[:4]), 0, 250_000, -32602},
+		{"prove on other listener", pdp.PackProvePossession(big.NewInt(9), proofs), 23, 250_000, -32602},
+		{"prove when scope cannot be read", pdp.PackProvePossession(big.NewInt(12), proofs), 23, 250_000, -32603},
+		{"prove with truncated owner response", pdp.PackProvePossession(big.NewInt(13), proofs), 23, 250_000, -32603},
+		{"empty proofs", pdp.PackProvePossession(id, nil), 0, 250_000, -32602},
+		{"too few FWSS proofs", pdp.PackProvePossession(id, proofs[:4]), 0, 250_000, -32602},
 		{"aliased proof", aliased, 0, 250_000, -32602},
-		{"overdeep proof", pack("provePossession", id, overdeep), 0, 250_000, -32602},
+		{"overdeep proof", pdp.PackProvePossession(id, overdeep), 0, 250_000, -32602},
 		{"truncated proof", possess[:len(possess)-1], 0, 250_000, -32602},
 		{"cancel", cancel, 0, 1_000_000_000, 0},
 		{"cancel with excessive gas", cancel, 0, 1_000_000_001, -32602},
 		{"cancel with value", cancel, 1, 250_000, -32602},
-		{"cancel with invalid ID", pack("getDataSetLeafCount", new(big.Int).Lsh(big.NewInt(1), 64)), 0, 250_000, -32602},
+		{"cancel with invalid ID", pdp.PackGetDataSetLeafCount(new(big.Int).Lsh(big.NewInt(1), 64)), 0, 250_000, -32602},
 		{"cancel with trailing bytes", append(bytes.Clone(cancel), 0), 0, 250_000, -32602},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +113,7 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 	t.Helper()
 	blockHash := common.HexToHash("0xf1")
 	other := common.HexToAddress("0xbad1")
+	pdp, fwss := contractevents.PDPABI.Methods, contractevents.FWSSABI.Methods
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req request
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -159,7 +141,7 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 			}
 			id, _ := wordUint64(call.Data[4:])
 			switch {
-			case call.To == cfg.Verifier && [4]byte(call.Data[:4]) == listenerSelector:
+			case call.To == cfg.Verifier && bytes.Equal(call.Data[:4], pdp["getDataSetListener"].ID):
 				listener := cfg.FWSS
 				if id == 9 {
 					listener = other
@@ -169,7 +151,7 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 				} else {
 					res.Result = common.BytesToHash(listener[:])
 				}
-			case call.To == cfg.Verifier && [4]byte(call.Data[:4]) == ownerSelector:
+			case call.To == cfg.Verifier && bytes.Equal(call.Data[:4], pdp["getDataSetStorageProvider"].ID):
 				owner := cfg.Sender
 				if id == 8 {
 					owner = other
@@ -177,7 +159,10 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 				data := [64]byte{}
 				copy(data[12:32], owner[:])
 				res.Result = hexutil.Bytes(data[:])
-			case call.To == cfg.FWSS && [4]byte(call.Data[:4]) == fwssDataSetSelector:
+				if id == 13 {
+					res.Result = hexutil.Bytes(data[:32])
+				}
+			case call.To == cfg.FWSS && bytes.Equal(call.Data[:4], fwss["getDataSet"].ID):
 				payer, payee := cfg.Sender, cfg.CurioPayee
 				if id == 8 {
 					payee = other
@@ -192,6 +177,9 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 				data[8*32-1] = 91 // FWSS client dataset ID
 				data[13*32-1] = byte(id)
 				res.Result = hexutil.Bytes(data[:])
+				if id == 13 {
+					res.Result = hexutil.Bytes(data[:12*32])
+				}
 			default:
 				t.Errorf("unexpected scope query: %s %x", call.To, call.Data)
 				res.Error = &rpcError{-32601, "method not found"}

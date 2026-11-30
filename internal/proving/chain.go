@@ -7,46 +7,19 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
-// The pinned PDPVerifier and FWSS dispatcher/view contract signatures.
-var contract = chainevidence.MustABI(`[
-{"type":"function","name":"dataSetLive","inputs":[{"type":"uint256"}],"outputs":[{"type":"bool"}]},
-{"type":"function","name":"getDataSetListener","inputs":[{"type":"uint256"}],"outputs":[{"type":"address"}]},
-{"type":"function","name":"getDataSetLeafCount","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"getScheduledRemovals","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256[]"}]},
-{"type":"function","name":"getChallengeFinality","inputs":[],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"getNextChallengeEpoch","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"getChallengeRange","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"getRandomness","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"calculateProofFee","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"findPieceIds","inputs":[{"type":"uint256"},{"type":"uint256[]"}],"outputs":[{"type":"tuple[]","components":[{"name":"pieceId","type":"uint256"},{"name":"offset","type":"uint256"}]}]},
-{"type":"function","name":"getPieceCid","inputs":[{"type":"uint256"},{"type":"uint256"}],"outputs":[{"type":"tuple","components":[{"name":"data","type":"bytes"}]}]},
-{"type":"function","name":"viewContractAddress","inputs":[],"outputs":[{"type":"address"}]},
-{"type":"function","name":"getPDPConfig","inputs":[],"outputs":[{"type":"uint64"},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"}]},
-{"type":"function","name":"provingActivationEpoch","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"provingDeadline","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
-{"type":"function","name":"provenThisPeriod","inputs":[{"type":"uint256"}],"outputs":[{"type":"bool"}]},
-{"type":"function","name":"provenPeriods","inputs":[{"type":"uint256"},{"type":"uint256"}],"outputs":[{"type":"bool"}]},
-{"type":"function","name":"getDataSet","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"address"},{"type":"address"},{"type":"address"},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"uint96"},{"type":"uint96"},{"type":"uint256"}]},
-{"type":"function","name":"nextProvingPeriod","inputs":[{"type":"uint256"},{"type":"uint256"},{"type":"bytes"}],"outputs":[]},
-{"type":"function","name":"provePossession","inputs":[{"type":"uint256"},{"type":"tuple[]","components":[{"name":"leaf","type":"bytes32"},{"name":"proof","type":"bytes32[]"}]}],"outputs":[]},
-{"type":"event","name":"NextProvingPeriod","inputs":[{"type":"uint256","indexed":true},{"type":"uint256"},{"type":"uint256"}]},
-{"type":"event","name":"PossessionProven","inputs":[{"type":"uint256","indexed":true},{"type":"tuple[]","components":[{"name":"pieceId","type":"uint256"},{"name":"offset","type":"uint256"}]}]},
-{"type":"event","name":"ProofFeePaid","inputs":[{"type":"uint256","indexed":true},{"type":"uint256"}]},
-{"type":"event","name":"FaultRecord","inputs":[{"type":"uint256","indexed":true},{"type":"uint256"},{"type":"uint256"}]}
-]`)
+var pdp, fwss, fwssView = contractevents.PDP, contractevents.FWSS, contractevents.FWSSView
 
 func uintArg(v uint64) *big.Int { return new(big.Int).SetUint64(v) }
 
-func uintValue(v any, name string) (uint64, error) {
-	n := v.(*big.Int)
+func uintValue(n *big.Int, name string) (uint64, error) {
 	if !n.IsUint64() {
 		return 0, fmt.Errorf("%s exceeds uint64", name)
 	}
@@ -65,26 +38,29 @@ func (a *Adapter) latest(ctx context.Context) (evm.View, error) {
 }
 
 type call struct {
-	From  common.Address `json:"from"`
-	To    common.Address `json:"to"`
-	Data  hexutil.Bytes  `json:"data"`
-	Value *hexutil.Big   `json:"value,omitempty"`
+	From  common.Address  `json:"from"`
+	To    common.Address  `json:"to"`
+	Data  hexutil.Bytes   `json:"data"`
+	Value *hexutil.Big    `json:"value,omitempty"`
 	Gas   *hexutil.Uint64 `json:"gas,omitempty"`
 }
 
-func (a *Adapter) read(ctx context.Context, view evm.View, target common.Address, name string, args ...any) ([]any, error) {
-	reads := []readRequest{{name: name, target: target, args: args}}
-	if err := a.readAll(ctx, view, reads); err != nil {
-		return nil, err
-	}
-	return reads[0].values, nil
+func readAt[T any](ctx context.Context, a *Adapter, view evm.View, to common.Address, data []byte, unpack func([]byte) (T, error)) (T, error) {
+	return chainevidence.ReadContract(ctx, a.client, view.BlockHash, chainevidence.ReadCall{From: a.cfg.Sender, To: to, Data: data}, unpack)
 }
 
 type readRequest struct {
-	name   string
 	target common.Address
-	args   []any
-	values []any
+	data   []byte
+	decode func([]byte) error
+}
+
+func readInto[T any](target common.Address, data []byte, unpack func([]byte) (T, error), dst *T) readRequest {
+	return readRequest{target, data, func(raw []byte) error {
+		var err error
+		*dst, err = unpack(raw)
+		return err
+	}}
 }
 
 func (a *Adapter) readAll(ctx context.Context, view evm.View, reads []readRequest) error {
@@ -92,11 +68,7 @@ func (a *Adapter) readAll(ctx context.Context, view evm.View, reads []readReques
 	raw := make([]hexutil.Bytes, len(reads))
 	batch := make([]rpc.BatchElem, len(reads))
 	for i, r := range reads {
-		data, err := contract.Pack(r.name, r.args...)
-		if err != nil {
-			return fmt.Errorf("encode %s: %w", r.name, err)
-		}
-		batch[i] = rpc.BatchElem{Method: "eth_call", Args: []any{call{From: a.cfg.Sender, To: r.target, Data: data}, selector}, Result: &raw[i]}
+		batch[i] = rpc.BatchElem{Method: "eth_call", Args: []any{chainevidence.ReadCall{From: a.cfg.Sender, To: r.target, Data: r.data}, selector}, Result: &raw[i]}
 	}
 	if len(batch) == 1 {
 		elem := &batch[0]
@@ -106,13 +78,11 @@ func (a *Adapter) readAll(ctx context.Context, view evm.View, reads []readReques
 	}
 	for i, r := range reads {
 		if batch[i].Error != nil {
-			return fmt.Errorf("read %s: %w", r.name, batch[i].Error)
+			return fmt.Errorf("read contract %s [%x]: %w", r.target, r.data[:4], batch[i].Error)
 		}
-		values, err := chainevidence.UnpackCanonical(contract.Methods[r.name].Outputs, raw[i])
-		if err != nil {
-			return fmt.Errorf("decode %s: %w", r.name, err)
+		if err := r.decode(raw[i]); err != nil {
+			return fmt.Errorf("decode contract %s [%x] response: %w", r.target, r.data[:4], err)
 		}
-		reads[i].values = values
 	}
 	return nil
 }
@@ -143,12 +113,12 @@ func (a *Adapter) beacon(ctx context.Context, view evm.View, epoch uint64) (comm
 	if len(digest) != common.HashLength {
 		return common.Hash{}, errors.New("invalid native beacon digest length")
 	}
-	actual, err := a.read(ctx, view, a.cfg.Verifier, "getRandomness", uintArg(epoch))
+	actual, err := readAt(ctx, a, view, a.cfg.Verifier, pdp.PackGetRandomness(uintArg(epoch)), pdp.UnpackGetRandomness)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	seed := common.BytesToHash(digest)
-	if common.BigToHash(actual[0].(*big.Int)) != seed {
+	if common.BigToHash(actual) != seed {
 		return common.Hash{}, errors.New("native beacon digest differs from the pinned verifier seed")
 	}
 	return seed, nil
@@ -156,12 +126,11 @@ func (a *Adapter) beacon(ctx context.Context, view evm.View, epoch uint64) (comm
 
 var cidBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
-func decodeCID(value any) (evm.Piece, error) {
-	piece := abi.ConvertType(value, new(struct{ Data []byte })).(*struct{ Data []byte })
-	if len(piece.Data) < 39 || len(piece.Data) > 47 {
+func decodeCID(data []byte) (evm.Piece, error) {
+	if len(data) < 39 || len(data) > 47 {
 		return evm.Piece{}, errors.New("verifier does not contain a PieceCIDv2")
 	}
-	return evm.DecodePieceCID("b" + cidBase32.EncodeToString(piece.Data))
+	return evm.DecodePieceCID("b" + cidBase32.EncodeToString(data))
 }
 
 const maxFEVMGas = 10_000_000_000

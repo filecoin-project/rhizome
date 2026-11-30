@@ -8,13 +8,12 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 )
 
 var (
@@ -101,25 +100,6 @@ type callArgs struct {
 	Data  hexutil.Bytes  `json:"data"`
 }
 
-func (a *Adapter) readContract(ctx context.Context, view View, target common.Address, method abi.Method, args ...any) ([]any, error) {
-	data := make([]byte, len(method.ID), len(method.ID)+32*len(args))
-	copy(data, method.ID)
-	params, err := method.Inputs.Pack(args...)
-	if err != nil {
-		return nil, fmt.Errorf("encode %s: %w", method.Name, err)
-	}
-	var result hexutil.Bytes
-	call := callArgs{From: a.cfg.Sender, To: target, Data: append(data, params...)}
-	if err := a.pinnedRPC(ctx, view, &result, "eth_call", call); err != nil {
-		return nil, fmt.Errorf("read %s: %w", method.Name, err)
-	}
-	values, err := chainevidence.UnpackCanonical(method.Outputs, result)
-	if err != nil {
-		return nil, fmt.Errorf("decode %s response: %w", method.Name, err)
-	}
-	return values, nil
-}
-
 func (a *Adapter) pinnedRPC(ctx context.Context, view View, result any, method string, call callArgs) error {
 	if view.BlockHash == (common.Hash{}) {
 		return errors.New("missing preflight block hash")
@@ -141,8 +121,8 @@ func (a *Adapter) Preflight(ctx context.Context, calldata []byte, value *big.Int
 	if err := a.pinnedRPC(ctx, view, &result, "eth_call", call); err != nil {
 		return 0, simulationError("simulate verifier addPieces", err)
 	}
-	if len(result) != 32 {
-		return 0, errors.New("invalid verifier addPieces simulation result")
+	if _, err := contractevents.PDP.UnpackAddPieces(result); err != nil {
+		return 0, fmt.Errorf("decode verifier addPieces simulation result: %w", err)
 	}
 	var gas hexutil.Uint64
 	if err := a.pinnedRPC(ctx, view, &gas, "eth_estimateGas", call); err != nil {
@@ -172,7 +152,7 @@ func dataSetNotLive(err error) bool {
 		return false
 	}
 	data, ok := dataErr.ErrorData().(string)
-	id := pdpABI.Errors["DataSetNotLive"].ID
+	id := contractevents.PDPVerifierDataSetNotLiveErrorID()
 	return ok && strings.EqualFold(data, hexutil.Encode(id[:4]))
 }
 

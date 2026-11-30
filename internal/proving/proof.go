@@ -9,22 +9,17 @@ import (
 	"math/big"
 	"slices"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/contractevents"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
-type offset struct {
-	PieceId *big.Int
-	Offset  *big.Int
-}
-
 type target struct {
-	Piece  uint64
-	Leaf   uint64
-	CID    common.Hash
+	Piece uint64
+	Leaf  uint64
+	CID   common.Hash
 }
 
 func sameTargets(a, b []target) bool { return slices.Equal(a, b) }
@@ -51,11 +46,10 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 		return common.Hash{}, nil, nil, err
 	}
 	id := uintArg(dataset)
-	values, err := a.read(ctx, s.view, a.cfg.Verifier, "findPieceIds", id, challengeIndices(seed, dataset, s.Count, s.Range))
+	mapping, err := readAt(ctx, a, s.view, a.cfg.Verifier, pdp.PackFindPieceIds(id, challengeIndices(seed, dataset, s.Count, s.Range)), pdp.UnpackFindPieceIds)
 	if err != nil {
 		return common.Hash{}, nil, nil, err
 	}
-	mapping := *abi.ConvertType(values[0], new([]offset)).(*[]offset)
 	if uint64(len(mapping)) != s.Count {
 		return common.Hash{}, nil, nil, errors.New("verifier returned the wrong number of challenge targets")
 	}
@@ -71,14 +65,14 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 		}
 		targets[i] = target{Piece: piece, Leaf: leaf}
 	}
-	reads, byPiece := a.pieceReads(id, targets)
+	reads, cids, byPiece := a.pieceReads(nil, id, targets)
 	if err := a.readAll(ctx, s.view, reads); err != nil {
 		return common.Hash{}, nil, nil, err
 	}
 	pieces := make(map[uint64]evm.Piece, len(byPiece))
-	hashes := make([]common.Hash, len(reads))
+	hashes := make([]common.Hash, len(cids))
 	for pieceID, i := range byPiece {
-		piece, err := decodeCID(reads[i].values[0])
+		piece, err := decodeCID(cids[i].Data)
 		if err != nil {
 			return common.Hash{}, nil, nil, fmt.Errorf("decode verifier piece %d: %w", pieceID, err)
 		}
@@ -96,21 +90,17 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 	return seed, targets, pieces, nil
 }
 
-func (a *Adapter) pieceReads(dataset *big.Int, targets []target) ([]readRequest, map[uint64]int) {
+func (a *Adapter) pieceReads(reads []readRequest, dataset *big.Int, targets []target) ([]readRequest, []contractevents.CidsCid, map[uint64]int) {
 	byPiece := make(map[uint64]int, len(targets))
-	var reads []readRequest
+	cids := make([]contractevents.CidsCid, len(targets))
 	for _, t := range targets {
 		if _, ok := byPiece[t.Piece]; !ok {
-			byPiece[t.Piece] = len(reads)
-			reads = append(reads, readRequest{name: "getPieceCid", target: a.cfg.Verifier, args: []any{dataset, uintArg(t.Piece)}})
+			i := len(byPiece)
+			byPiece[t.Piece] = i
+			reads = append(reads, readInto(a.cfg.Verifier, pdp.PackGetPieceCid(dataset, uintArg(t.Piece)), pdp.UnpackGetPieceCid, &cids[i]))
 		}
 	}
-	return reads, byPiece
-}
-
-type verifierProof struct {
-	Leaf  [32]byte
-	Proof [][32]byte
+	return reads, cids[:len(byPiece)], byPiece
 }
 
 func (a *Adapter) planProof(ctx context.Context, s datasetState, e expected, source Source) (*Action, error) {
@@ -129,15 +119,12 @@ func (a *Adapter) planProof(ctx context.Context, s datasetState, e expected, sou
 	if err != nil {
 		return nil, err
 	}
-	data, err := contract.Pack("provePossession", uintArg(e.Dataset), proofs)
-	if err != nil {
-		return nil, err
-	}
+	data := pdp.PackProvePossession(uintArg(e.Dataset), proofs)
 	e.Seed, e.Targets = seed, targets
 	return a.preflight(ctx, Prove, e, s.view, data, fee)
 }
 
-func collect(ctx context.Context, source Source, targets []target, pieces map[uint64]evm.Piece) ([]verifierProof, error) {
+func collect(ctx context.Context, source Source, targets []target, pieces map[uint64]evm.Piece) ([]contractevents.IPDPTypesProof, error) {
 	// Deduplicate leaf requests by verifier piece, and preserve the original
 	// ordered (including repeated) verifier slots when assembling calldata.
 	type group struct {
@@ -180,10 +167,10 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 		}
 		g.proofs = resp
 	}
-	out := make([]verifierProof, len(bindings))
+	out := make([]contractevents.IPDPTypesProof, len(bindings))
 	for i, b := range bindings {
 		p := groups[b.group].proofs[b.leaf]
-		out[i] = verifierProof{Leaf: p.Leaf, Proof: p.Siblings}
+		out[i] = contractevents.IPDPTypesProof{Leaf: p.Leaf, Proof: p.Siblings}
 	}
 	return out, nil
 }

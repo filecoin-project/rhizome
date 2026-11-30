@@ -100,6 +100,7 @@ func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 		{"other dataset listener", func(req *signerwire.AddPieces) { req.DataSetID = testID(9) }, -32602},
 		{"other dataset payer", func(req *signerwire.AddPieces) { req.DataSetID = testID(10) }, -32602},
 		{"unavailable dataset", func(req *signerwire.AddPieces) { req.DataSetID = testID(12) }, -32603},
+		{"truncated dataset response", func(req *signerwire.AddPieces) { req.DataSetID = testID(13) }, -32603},
 		{"wrong signed client ID", func(req *signerwire.AddPieces) { req.ClientDataSetID = testID(90) }, -32602},
 		{"creation nonce", func(req *signerwire.AddPieces) { req.Nonce = req.ClientDataSetID }, -32602},
 		{"unset verifier dataset ID", func(req *signerwire.AddPieces) { req.DataSetID = nil }, -32602},
@@ -154,12 +155,12 @@ func requireFWSSSignature(t *testing.T, cfg Config, primary string, message apit
 		VerifyingContract: cfg.FWSS.Hex(),
 	}
 	schema := apitypes.Types{
-		"EIP712Domain": {{Name: "name", Type: "string"}, {Name: "version", Type: "string"}, {Name: "chainId", Type: "uint256"}, {Name: "verifyingContract", Type: "address"}},
+		"EIP712Domain":  {{Name: "name", Type: "string"}, {Name: "version", Type: "string"}, {Name: "chainId", Type: "uint256"}, {Name: "verifyingContract", Type: "address"}},
 		"MetadataEntry": {{Name: "key", Type: "string"}, {Name: "value", Type: "string"}},
-		"Cid": {{Name: "data", Type: "bytes"}},
+		"Cid":           {{Name: "data", Type: "bytes"}},
 		"PieceMetadata": {{Name: "pieceIndex", Type: "uint256"}, {Name: "metadata", Type: "MetadataEntry[]"}},
 		"CreateDataSet": {{Name: "clientDataSetId", Type: "uint256"}, {Name: "payee", Type: "address"}, {Name: "metadata", Type: "MetadataEntry[]"}},
-		"AddPieces": {{Name: "clientDataSetId", Type: "uint256"}, {Name: "nonce", Type: "uint256"}, {Name: "pieceData", Type: "Cid[]"}, {Name: "pieceMetadata", Type: "PieceMetadata[]"}},
+		"AddPieces":     {{Name: "clientDataSetId", Type: "uint256"}, {Name: "nonce", Type: "uint256"}, {Name: "pieceData", Type: "Cid[]"}, {Name: "pieceMetadata", Type: "PieceMetadata[]"}},
 	}
 	digest, _, err := apitypes.TypedDataAndHash(apitypes.TypedData{Types: schema, PrimaryType: primary, Domain: domain, Message: message})
 	if err != nil {

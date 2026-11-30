@@ -26,12 +26,10 @@ const (
 	maxBodyBytes  = 1 << 20
 )
 
-var addPiecesSelector = methodSelector("addPieces(uint256,address,(bytes)[],bytes)")
-
 type Config struct {
 	Sender, Verifier, FWSS, CurioPayee common.Address
-	CleanupDepositWei, MaxProofFeeWei string // decimal attoFIL
-	Chain                             *rpc.Client
+	CleanupDepositWei, MaxProofFeeWei  string // decimal attoFIL
+	Chain                              *rpc.Client
 }
 
 // New returns a disposable devnet signer restricted to the configured verifier
