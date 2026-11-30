@@ -12,6 +12,7 @@ Durability depends on how many copies remain usable, how often and how closely f
 
 - MSP is a Go modular monolith backed by PostgreSQL. Multiple instances are active at once: any instance can serve requests, and workers claim independent durable work without a system-wide leader.
 - Key custody and signing audit are separate from the monolith. Transaction management retains the transaction lifecycle. Independent operation-level permission enforcement comes later.
+- Rhizome is the client-facing MSP and proves its client-facing PDP datasets on-chain. Backend SPs independently prove their own datasets on-chain. See [ADR 0001](adr/0001-independent-client-and-backend-proving.md).
 - Clients upload to and retrieve from storage providers (SPs) directly. Repair transfers also go directly between SPs.
 - Use scoped ownership for work such as a proof round or sending-account coordination. Short planning and batch-formation operations use atomic database transactions.
 
