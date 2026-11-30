@@ -12,7 +12,8 @@ Durability depends on how many copies remain usable, how often and how closely f
 
 - MSP is a Go modular monolith backed by PostgreSQL. Multiple instances are active at once: any instance can serve requests, and workers claim independent durable work without a system-wide leader.
 - Key custody and signing audit are separate from the monolith. Transaction management retains the transaction lifecycle. Independent operation-level permission enforcement comes later.
-- Clients upload to and retrieve from storage providers (SPs) directly. Repair transfers also go directly between SPs.
+- Rhizome is the client-facing MSP and proves its client-facing PDP datasets on-chain. Backend SPs independently prove their own datasets on-chain. See [ADR 0001](adr/0001-independent-client-and-backend-proving.md).
+- Clients upload to and retrieve from storage providers (SPs) directly. Repair transfers also go directly between SPs. See [ADR 0003](adr/0003-direct-piece-transfers.md).
 - Use scoped ownership for work such as a proof round or sending-account coordination. Short planning and batch-formation operations use atomic database transactions.
 
 ## Higher-level architecture
@@ -91,7 +92,7 @@ MSP aims to maintain three PDP copies at distinct eligible SPs. An **admission**
 
 MSP selects the Upload SP at tus preflight. For a new admission, validate caller authority, run exact contract preflight, and establish [parked-source evidence](design/execution-and-integrations.md#parked-source-evidence) for the signed PieceCID. MSP does not verify which upload supplied the piece. The [funding policy](design/funding-and-lifecycle.md#agreed-admission-policies) also rejects known shortfalls in backend funding or three eligible destinations. Use evidence already available for these shortfall checks; unknown backend readiness by itself permits admission. After validating authority and correlating the request, an accepted replay recovers the original operation before new-admission checks.
 
-After acceptance, start additional transfers eagerly and proceed with client-facing and Upload-SP AddPieces independently. Either commitment can finish first, while replication continues. Batch the backend AddPieces work.
+After acceptance, start additional transfers eagerly and proceed with client-facing and Upload-SP AddPieces independently. Either commitment can finish first, while replication continues. Batch the backend AddPieces work. See [ADR 0004](adr/0004-independent-client-confirmation.md) for the trade-off.
 
 ### Staging retention
 
@@ -124,6 +125,8 @@ Use the [storage model's protocol](design/storage-model.md#planning-consistency-
 - **Late completion and owner loss:** An issued request can finish after demand or ownership changes. Ownership checks reject stale local writes; the current worker reconciles the external effect through the persisted operation.
 
 ## Dataset topology and AddPieces batching
+
+One Rhizome service can serve client datasets on multiple chains through [deployment-scoped client routes](design/execution-and-integrations.md#deployment-scoped-client-api). All processes sharing its database make backend commitments on one configured chain and FWSS deployment. Client-facing chain selection does not partition [shared backend protection](design/storage-model.md#reuse-compatibility). See [ADR 0002](adr/0002-shared-backend-protection.md) for the trade-off.
 
 Pool pieces from many client datasets into fewer backend SP datasets. A client's pieces can span several backend datasets. Batch AddPieces by destination dataset and retain placement-level membership and outcomes.
 

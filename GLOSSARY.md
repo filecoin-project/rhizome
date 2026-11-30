@@ -47,6 +47,15 @@ A specific storage relationship for a piece at an SP, including its backend data
 **PDP dataset**:
 A collection of committed pieces covered by a PDP proving relationship. Client-facing and backend datasets have a many-to-many relationship, with backend datasets pooling pieces from multiple clients.
 
+**Client-facing dataset**:
+A PDP dataset covered by a client-to-MSP storage deal, for which the MSP is responsible for proving.
+
+**Backend dataset**:
+A PDP dataset covered by an MSP-to-SP storage deal, for which the SP is responsible for proving.
+
+**Piece witness**:
+Evidence that challenged data belongs to a piece identified by its PieceCID. It is an input to a PDP proof, not evidence of dataset membership on its own.
+
 **Repair**:
 Restoration of the required storage protection for managed data. Initial replication and replacement of failed copies are instances of the same process.
 

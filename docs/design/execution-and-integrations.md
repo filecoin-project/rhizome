@@ -31,6 +31,29 @@ Enqueue a logical transaction with its domain intent and the caller's reconcilia
 
 One caller wake may cover several requests, but replace only complete snapshots of the same logical request. Preserve exact receipt evidence needed by replay or downstream effects. A consumer that cannot finish applying the current outcome leaves its own key due. Unresolved requests retain timed retries; a known branch change makes stale outcomes discoverable for revalidation, including previously resolved requests. A wake does not replace a chain-applicability check.
 
+## Deployment-scoped client API
+
+Synapse addresses Rhizome under `/deployments/{chainId}/{fwssAddress}`, relative to the configured MSP base URL. `chainId` is the EVM chain ID in canonical decimal, and `fwssAddress` is the FWSS EIP-712 verifying-contract address (`0x` and 40 hex digits; compare decoded bytes and emit lowercase). Use the prefix for `POST /uploads/preflight`, `POST /pdp/data-sets/{dataSetId}/pieces`, `POST /pdp/data-sets/create-and-add`, and the corresponding status URLs. Direct provider URLs are outside this namespace.
+
+Resolve both path values against operator configuration before any dataset lookup or provider selection. A chain can have multiple client-facing FWSS deployments at distinct addresses, including during an incompatible replacement. Each selector must resolve unambiguously within an endpoint. Reject missing, malformed, or unsupported selectors without a default. Use the configured network, RPCs, contracts, and MSP accounts. Verify RPCs against the configured network identity; chain ID alone is not sufficient. Never repoint an existing selector or internal `chain_key` to a different network.
+
+Configure [one shared backend deployment](storage-model.md#reuse-compatibility) separately. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
+
+Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. For an existing dataset, resolve it on the configured verifier and correlate its listener with the selected FWSS before binding a new admission. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
+
+Synapse derives the prefix from its signing configuration before upload. Use that deployment for dataset lookup, signing, submission, receipt interpretation, and FWSS nonce recovery, including the configured FWSS view address. Save it with the prepared commit and ordered upload IDs. Direct-to-provider SDK calls remain unchanged.
+
+Keep saved bindings usable for reconciliation, status, and supported [replay](#replay-behavior) across configuration changes. Reject replay or recovery with a mismatched client configuration.
+
+Configure exactly one PDP verifier and one Filecoin Pay v1 contract per chain. The [PostgreSQL bindings](storage-model.md#acceptance-records) store those addresses on the chain row, not on each FWSS deployment. A replacement FWSS address creates a new authorization namespace, not a new dataset, payment, or sender-nonce namespace. Changing a verifier or Filecoin Pay v1 address for an existing chain binding is outside this design.
+
+### Deployment routing verification
+
+- Exercise colliding dataset IDs and payer nonces on client chains A and B, with both using the same backend on chain C. Admit the same PieceCID on both: the admissions, proofs, and client funding stay on their respective chains, while the two interests can share one set of suitable backend placements. Removing or invalidating one interest must not release placements still needed by the other.
+- Configure two FWSS addresses on one client chain. The same payer nonce can be claimed once per FWSS, but a verifier dataset, payment account, or rail has one identity across both. Reject a configuration that gives either FWSS a different verifier or Filecoin Pay v1 address. Replay an old deployment's accepted request after introducing its replacement; it must stay on the original binding.
+- Reject an unknown selector before provider or chain I/O. Reject mismatched signing domains, record keepers, dataset listeners and upload IDs. A status hash from a different deployment must not resolve through the requested prefix.
+- Lose the commit response and restart. After upload expiry, resubmit under the saved prefix and recover the same admission and original hash. Wait for the receipt and exercise nonce fallback against the original deployment. A reorg on A must not invalidate B's evidence; an outage on C can affect both clients but must not retarget either client's backend work.
+
 ## Source-backed authorization boundary
 
 The FWSS and PDP contracts define the following rules for admissions, meaning accepted signed AddPieces requests, including requests that also create a dataset.
@@ -76,7 +99,7 @@ Each accepted ordered entry is identified by:
 
 Client service retains this identity before on-chain piece IDs exist. Storage management uses it to record interest at acceptance and to apply later changes to that same interest.
 
-After confirmation, retain the entry's association with `(chain, PDP verifier, on-chain client-facing dataset ID, assigned piece ID)` so membership removal can withdraw the correct interest.
+After confirmation, retain the entry's association with `(chain_key, on-chain client-facing dataset ID, assigned piece ID)` so membership removal can withdraw the correct interest. The chain binding identifies the verifier; retain the exact observed target in receipt evidence.
 
 A fresh nonce creates a distinct addition even for the same PieceCID and dataset. Repeated PieceCIDs within one request also stay distinct: `[P, P]` creates two interests, two assigned piece IDs, and independently removable memberships, each with its own metadata. Share compatible source evidence and backend placements; deduplicate content lookups and coordination-lock keys while preserving every signed entry and its ordered outcome.
 
@@ -99,11 +122,11 @@ After validating caller authority and correlating the submitted request, apply t
 | Accepted operation has no known external result | Reconcile the same operation and return its actual unresolved status. |
 | Accepted operation has a conclusive terminal result | Return its retained result. |
 
-After an uncertain attempt, the client must resend the original signed `extraData` and ordered body. Calling high-level `commit()` again can generate a fresh nonce, and if the original attempt created a dataset whose ID the client never learned, a later commit can create another dataset. The SDK needs a way to replay the signed request; neither the transaction hash nor the PieceCID replaces that request. Cancellation and HTTP timeouts end the wait; accepted obligations remain.
+After an uncertain attempt, the client must resend the original signed `extraData` and ordered body under the original deployment prefix. Calling high-level `commit()` again can generate a fresh nonce, and if the original attempt created a dataset whose ID the client never learned, a later commit can create another dataset. Neither the transaction hash nor the PieceCID replaces the original request. Cancellation and HTTP timeouts end the wait; accepted obligations remain.
 
 ## Transaction-hash response contract
 
-On the PDP-compatible POST route for existing-dataset addition, return `201` with a `Location` ending in the first real transaction hash. Synapse extracts `txHash` from that header and retains `extraData` and the piece count for chain-based waiting and recovery.
+On both PDP-compatible commit routes, return `201` with a status `Location` under the same deployment prefix, ending in the first real transaction hash. Synapse extracts `txHash` from that header and retains the deployment, `extraData`, and the piece count for chain-based waiting and recovery.
 
 After durable admission, wait outside the acceptance transaction for Transaction management to persist the signed transaction bytes, their hash, and durable submission work. Return that hash only once these records exist. If the deadline expires first, use the HTTP error path and leave the accepted work and interests intact. The concrete timeout/error mapping belongs to API integration.
 
@@ -173,17 +196,17 @@ FWSS supports `CreateDataSetWithStorageTerms` and its terms-aware creation `extr
 
 For a standalone introduction to the approach, see the [direct tus upload proposal](../proposals/tus-upload-proposal.md). This section defines the current design.
 
-The Synapse integration must call the authenticated MSP `POST /uploads/preflight` before sending bytes. Preflight accepts an optional expected PieceCID or raw length, works before either is known, and checks staging limits. MSP selects an Upload SP and persists a client-bound upload record without allocating a resource at the SP. Replaying the same client-scoped idempotency key and parameters recovers that upload identity; different parameters conflict. Preflight authorizes staging only; it reserves no funds and accepts no storage obligation.
+The Synapse integration must call the authenticated MSP `POST /uploads/preflight` under the [deployment prefix](#deployment-scoped-client-api) before sending bytes. Preflight accepts an optional expected PieceCID or raw length, works before either is known, and checks staging limits. MSP selects an Upload SP from the shared backend's eligible providers and persists an upload record bound to the client and its deployment, without allocating a resource at the SP. Replaying the same client-scoped idempotency key with the same deployment and parameters recovers that upload identity; changing either conflicts. Preflight authorizes staging only; it reserves no funds and accepts no storage obligation.
 
 Return an MSP `uploadId`, the provider's absolute HTTPS `creationUrl`, a scoped `uploadGrant`, `maxSize`, and `creationExpiresAt`. The grant is an MSP-signed bearer JWT verified by the SP using MSP's public keys. Bind issuer, provider audience, creation operation, expiry, upload ID, client, size limit, and any known size or expected PieceCID. Use the CID's encoded raw size when present. The deadline limits initial allocation only. There is no grant renewal: if no resource was created by the deadline, the client requests fresh creation credentials with a new preflight key. Preflight replay does not extend the original deadline.
 
-The SDK creates the resource at the provider with tus 1.0.0 Creation, uploads directly with PATCH, and uses resource HEAD to recover its durable accepted offset. Unknown lengths use `creation-defer-length`; the provider enforces the size limit throughout and enforces any known size exactly. Preserve the full resource and result URLs, including deployment prefixes. Expose browser CORS on the required routes and send credentials only to authorized provider origins. Resumption requires replayable input.
+The SDK uses the returned absolute `creationUrl` unchanged and creates the resource at the provider with tus 1.0.0 Creation. It uploads directly with PATCH and uses resource HEAD to recover its durable accepted offset. Unknown lengths use `creation-defer-length`; the provider enforces the size limit throughout and enforces any known size exactly. Preserve the provider's full resource and result URLs without adding the MSP prefix. Expose browser CORS on the required routes and send credentials only to authorized provider origins. Resumption requires replayable input.
 
 The provider persists at most one resource per MSP upload ID, bound to its grant, before returning `201 Location`. Equivalent creation retries recover the existing resource under its access rules; conflicting parameters fail and expired resources cannot be recreated under the same ID. The provider establishes authenticated resource access for HEAD, PATCH, and result lookup independent of the creation grant's lifetime. Persist acknowledged bytes and offsets. On completion, durably schedule restartable CommP computation, expected-CID validation, and retrieval publication. Capture and persist any required witness cache from the same CommP calculation rather than rereading the piece in the normal upload path.
 
 The provider advertises a repeatable, authenticated result lookup for the SDK on creation and resource HEAD responses. The result reports `receiving`, `processing`, `parked`, `failed`, or `expired`; `parked` supplies the upload ID, resulting PieceCID, and staging retention deadline. The SDK uses the PieceCID to sign AddPieces. Completing transfer or processing does not consume the resource identity. No client finalize request is required. Creation With Upload, parallel partial uploads, migration during upload, and already-present deduplication are outside this flow.
 
-The SDK sends signed AddPieces to MSP, with one `uploadId` per ordered entry alongside the signed body. IDs are transport metadata, not FWSS authorization fields. For a new admission, use each client-bound upload record to resolve the selected provider and its configured endpoint, never a client-supplied retrieval URL. Check that the signed PieceCID is available there; MSP neither consumes the tus result nor checks which upload supplied the bytes. A batch may span SPs; duplicate signed entries remain distinct and may share the same source. For an accepted replay, use the retained attribution without requiring a live upload resource.
+The SDK sends signed AddPieces to MSP, with one `uploadId` per ordered entry alongside the signed body. IDs are transport metadata, not FWSS authorization fields. For a new admission, require every upload record to match the authenticated client and selected deployment. Resolve its selected provider and configured endpoint from that record, never a client-supplied retrieval URL. Check that the signed PieceCID is available there; MSP neither consumes the tus result nor checks which upload supplied the bytes. A batch may span SPs; duplicate signed entries remain distinct and may share the same source. For an accepted replay, use the retained attribution without requiring a live upload resource.
 
 Provider support for grant enforcement, idempotent creation and the piece result is an application contract, not a feature of [tus 1.0.0](https://tus.io/protocols/resumable-upload).
 

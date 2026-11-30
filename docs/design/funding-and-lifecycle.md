@@ -6,7 +6,7 @@ Related: [architecture ownership/policy](../architecture.md#payments-lifecycle),
 
 Payments owns funding observations and readiness, and supplies them to Client service and Storage management. Client service applies admission policy; Storage management owns backend fulfillment. Transaction management executes their durable requests.
 
-Observe each Filecoin Pay payer account at its payment-contract, token, and payer scope, retaining the chain reference. Datasets, rails, and operators can share the account's funds. FWSS operator allowances have their own token/payer/operator scope and aggregate usage. Account for competing uses of shared funds and allowances when assessing each admission.
+Observe Filecoin Pay v1 payer accounts at `(chain_key, token, payer)` and operator allowances at `(chain_key, token, payer, operator)`. Resolve the payment contract from the [chain record](storage-model.md#acceptance-records) and retain the chain reference with each observation. Datasets and rails that use the same account share its funds, even across FWSS deployments. Account for competing uses of shared funds and allowances when assessing each admission.
 
 Client-side and SP-side storage terms are separate commercial relationships. Assess MSP backend funding independently of client funding. Mixed client-side terms do not partition placement reuse; reuse can reduce backend costs while preserving the client's signed memberships and contract-enforced charges.
 
@@ -68,7 +68,7 @@ Exact client preflight, suitable Upload-SP selection, and the [parked-source che
 
 ## Incoming-rail settlement
 
-Reconcile each incoming rail at `(chain, payment contract, rail ID)`. Payments chooses the target epoch and owns settlement intent and actual progress; Transaction management owns the call's execution and revisable outcome.
+Reconcile each incoming Filecoin Pay v1 rail at `(chain_key, rail_id)`. Payments chooses the target epoch and owns settlement intent and actual progress; Transaction management owns the call's execution and revisable outcome.
 
 1. Read applicable outcomes for the rail's outstanding or revised intents and refresh rail/proving evidence if needed. Apply matched receipt evidence idempotently under the rail lock. Retain actual progress and amounts by intent and receipt, not by the requested target.
 2. Do not open another settlement while an earlier effect is unresolved. An unknown send is recovered through the same transaction request; an applicable no-op or revert is a known transaction outcome, not unresolved transport. Refresh evidence or defer rather than repeatedly issuing a call that cannot advance the rail.

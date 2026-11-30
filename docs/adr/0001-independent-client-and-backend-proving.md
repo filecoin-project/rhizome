@@ -1,0 +1,3 @@
+# Prove client-facing and backend datasets independently
+
+Rhizome is the client's MSP and is responsible for preserving the data across storage providers (SPs), even though clients upload and retrieve directly from SPs. Rhizome submits on-chain PDP proofs for its client-facing datasets, and each SP proves its own backend datasets independently; a [piece witness](../design/proving-and-assessment.md) is an input to Rhizome's proof, not a substitute for the SP's own proof. We accept the cost of proving at both layers so clients can verify Rhizome's storage commitment on-chain without tracking which SPs currently hold their data, while Rhizome can verify each SP's separate storage commitment on-chain.

@@ -1,0 +1,3 @@
+# Confirm client membership without waiting for backend replication
+
+After admission, Rhizome proceeds with client-facing AddPieces and backend protection independently, so either commitment can land first. This keeps backend replication and batching off the client's confirmation path: successful client-facing inclusion confirms dataset membership, not that the protection target has been met. The Upload SP may still hold the only copy when the first client-facing proof is due, so Rhizome requires [witness readiness from staged data](../design/execution-and-integrations.md#witness-readiness) before admission and accepts the risk that losing that sole copy before replication can make the piece unrecoverable.
