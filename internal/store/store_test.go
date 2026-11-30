@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/testdb"
 )
 
@@ -17,7 +18,7 @@ func postgres(t *testing.T) (context.Context, *Store, *Store) {
 	t.Helper()
 	ctx, pools := testdb.Postgres(t, 2)
 	s1, s2 := New(pools[0]), New(pools[1])
-	if err := s1.Migrate(ctx); err != nil {
+	if err := db.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	return ctx, s1, s2
@@ -188,16 +189,23 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, one, two := postgres(t)
 	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", testUploadRoute, UploadConstraints{}))(t)
-	a := must(one.Accept(ctx, acceptance(upload, "81")))(t)
+	input := acceptance(upload, "81")
+	input.Call.GasLimit = math.MaxUint64
+	input.PreflightBlockNumber = math.MaxUint64 - 1
+	a := must(one.Accept(ctx, input))(t)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
 		t.Fatalf("unpublished admission returned hash %q", hash)
 	}
 	first := must(one.ClaimDue(ctx, time.Minute))(t)
 	_, err := one.ReserveNonce(ctx, first, math.MaxUint64)
 	requireError(t, err, ErrInvalid)
-	nonce := must(one.ReserveNonce(ctx, first, 7))(t)
-	if first.ID != a.ID || nonce != 7 {
+	const chainNonce = uint64(math.MaxUint64 - 4)
+	nonce := must(one.ReserveNonce(ctx, first, chainNonce))(t)
+	if first.ID != a.ID || nonce != chainNonce {
 		t.Fatalf("unexpected first reservation: claim %q nonce %d", first.ID, nonce)
+	}
+	if first.Call.GasLimit != input.Call.GasLimit || first.PreflightBlockNumber != input.PreflightBlockNumber {
+		t.Fatalf("claim lost gas limit or preflight block number: %+v", first.Acceptance)
 	}
 	signed := SignedTx{Hash: "0x" + strings.Repeat("e", 64), Raw: []byte{0xfa, 0xce}}
 	requireError(t, one.SaveSigned(ctx, first, signed), nil)
@@ -213,7 +221,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if byHash.State != StateSigned || !reflect.DeepEqual(byHash.Signed, &signed) {
 		t.Fatalf("signed response alias not recoverable before broadcast: %+v", byHash)
 	}
-	_, err = one.pool.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
+	_, err = one.pool.Exec(ctx, `UPDATE admissions SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
 	requireError(t, one.MarkSubmitted(ctx, first, 0), ErrLostClaim)
 	takeover := must(two.ClaimDue(ctx, time.Minute))(t)
@@ -229,11 +237,11 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if second.ID != b.ID {
 		t.Fatalf("claim = %q, want independent work %q", second.ID, b.ID)
 	}
-	_, err = one.ReserveNonce(ctx, second, 8)
+	_, err = one.ReserveNonce(ctx, second, chainNonce+1)
 	requireError(t, err, ErrSenderBusy)
 	requireError(t, one.Retry(ctx, second, 0), nil)
 
-	receipt := Receipt{BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
+	receipt := Receipt{BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: math.MaxUint64 - 1, Success: true,
 		DatasetID: "21", PieceIDs: []string{"500", "501", "502"}, Raw: []byte("attributed receipt")}
 	wrongRoute := receipt
 	wrongRoute.DatasetID = "22"
@@ -249,11 +257,11 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		t.Fatalf("status lost the receipt or ordered piece IDs: %+v", confirmed)
 	}
 	second = must(one.ClaimDue(ctx, time.Minute))(t)
-	if next := must(one.ReserveNonce(ctx, second, 7))(t); second.ID != b.ID || next != 8 {
+	if next := must(one.ReserveNonce(ctx, second, chainNonce))(t); second.ID != b.ID || next != chainNonce+1 {
 		t.Fatalf("stale chain read reused an earlier nonce: claim %q nonce %d", second.ID, next)
 	}
 
-	_, err = one.pool.Exec(ctx, `UPDATE rhizome_admissions SET due_at = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
+	_, err = one.pool.Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
 	if age := must(two.OldestDue(ctx))(t); age != 0 {
 		t.Fatalf("oldest unresolved work includes settled receipt rechecks: age = %s", age)
@@ -271,7 +279,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if old.ID != a.ID || old.Receipt != nil || old.State != StateSubmitted || !reflect.DeepEqual(old.Signed, &signed) {
 		t.Fatalf("orphaned outcome lost original replay identity: %+v", old)
 	}
-	if replayNonce := must(two.ReserveNonce(ctx, old, 8))(t); replayNonce != nonce {
+	if replayNonce := must(two.ReserveNonce(ctx, old, chainNonce+1))(t); replayNonce != nonce {
 		t.Fatalf("orphaned transaction was assigned nonce %d, want original %d", replayNonce, nonce)
 	}
 	reincluded := receipt
@@ -283,7 +291,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if third.ID != c.ID {
 		t.Fatalf("claim = %q, want third admission %q", third.ID, c.ID)
 	}
-	_, err = two.ReserveNonce(ctx, third, 9)
+	_, err = two.ReserveNonce(ctx, third, chainNonce+2)
 	requireError(t, err, ErrSenderBusy)
 
 	signedB := SignedTx{Hash: "0x" + strings.Repeat("f", 64), Raw: []byte{0xfa, 0xcf}}
@@ -303,7 +311,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if failed.State != StateReverted || failed.Receipt == nil || failed.Receipt.Success || failed.Receipt.BlockHash != reverted.BlockHash {
 		t.Fatalf("reverted receipt was not retained: %+v", failed)
 	}
-	if next := must(two.ReserveNonce(ctx, third, 8))(t); next != 9 {
-		t.Fatalf("reverted transaction did not consume sender nonce: got %d, want 9", next)
+	if next := must(two.ReserveNonce(ctx, third, chainNonce+1))(t); next != chainNonce+2 {
+		t.Fatalf("reverted transaction did not consume sender nonce: got %d, want %d", next, chainNonce+2)
 	}
 }

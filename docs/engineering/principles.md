@@ -101,7 +101,7 @@ Use the signer for key custody and signing audit, with operation authorization i
 
 Do not use an ORM. Keep SQL and transaction boundaries explicit and reviewable, especially where correctness depends on constraints, concurrent updates, or atomic changes across records.
 
-Typed SQL code generation versus handwritten parameter/result handling remains undecided. Choose when representative queries and transactions clarify the trade-offs.
+Generate typed query bindings with sqlc for pgx. Keep domain decisions and transaction orchestration in the owning module, not in generated bindings.
 
 ## References and scope
 

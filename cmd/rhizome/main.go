@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/backend"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/fulfillment"
 	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
@@ -62,24 +63,16 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return diagnostic("could not initialize PostgreSQL pool", err)
 	}
 	defer pool.Close()
-	db := store.New(pool)
-	workDB := fulfillmentstore.New(pool)
 	if !serve {
-		if err := db.Migrate(ctx); err != nil {
+		if err := db.Migrate(ctx, pool); err != nil {
 			return diagnostic("PostgreSQL migration failed", err)
-		}
-		if err := workDB.Migrate(ctx); err != nil {
-			return diagnostic("fulfillment migration failed", err)
 		}
 		return nil
 	}
 	startup, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	if err := db.Ready(startup); err != nil {
-		return diagnostic("admission database not ready (check PostgreSQL and run rhizome migrate)", err)
-	}
-	if err := workDB.Ready(startup); err != nil {
-		return diagnostic("fulfillment database not ready (check PostgreSQL and run rhizome migrate)", err)
+	if err := db.Ready(startup, pool); err != nil {
+		return diagnostic("database not ready (check PostgreSQL and run rhizome migrate)", err)
 	}
 	signer, err := connectSigner(startup, cfg)
 	if err != nil {
@@ -126,17 +119,19 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
+	admissions := store.New(pool)
+	workDB := fulfillmentstore.New(pool)
 	const providerID store.ProviderID = "devnet-curio"
 	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
 	api, err := clientservice.New(clientservice.Config{
 		Chain: cfg.chain, Client: cfg.client, Token: cfg.token,
 		ProviderID: providerID, Route: route,
-	}, db, chain, obs)
+	}, admissions, chain, obs)
 	if err != nil {
 		return err
 	}
-	fulfill := fulfillment.New(workDB, db, chain, curio, prover, cfg.chain, providerID, obs, logger)
-	return serveHTTP(ctx, cfg, db, workDB, api, txmanager.New(db, chain, cfg.chain, obs, logger), fulfill, obs, logger)
+	fulfill := fulfillment.New(workDB, admissions, chain, curio, prover, cfg.chain, providerID, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, txmanager.New(admissions, chain, cfg.chain, obs, logger), fulfill, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
@@ -151,7 +146,7 @@ func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
 	return signer, nil
 }
 
-func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfillmentstore.Store, apiHandler http.Handler,
+func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
 	worker *txmanager.Worker, fulfill *fulfillment.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
@@ -159,7 +154,7 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfill
 	admin.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		probe, cancel := context.WithTimeout(r.Context(), 600*time.Millisecond)
 		defer cancel()
-		if draining.Load() || db.Ready(probe) != nil || workDB.Ready(probe) != nil {
+		if draining.Load() || db.Ready(probe, pool) != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

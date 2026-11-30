@@ -1,0 +1,146 @@
+package db
+
+import (
+	"errors"
+	"math"
+	"testing"
+
+	"github.com/filecoin-project/rhizome/internal/testdb"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+func TestBaselineInstall(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	first, second := pools[0], pools[1]
+	if err := Ready(ctx, second); !errors.Is(err, errNotInstalled) {
+		t.Fatalf("readiness before installation: %v", err)
+	}
+
+	// Force a DDL failure after the admission tables have been created.
+	if _, err := first.Exec(ctx, `CREATE TABLE fulfillment_proofs ()`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, first); err == nil {
+		t.Fatal("installation succeeded despite a conflicting table")
+	}
+	if err := Ready(ctx, second); !errors.Is(err, errNotInstalled) {
+		t.Fatalf("readiness after failed installation: %v", err)
+	}
+	if _, err := first.Exec(ctx, `DROP TABLE fulfillment_proofs`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both installers must succeed on retry. Any DDL left behind by the
+	// failed attempt would prevent the baseline from installing.
+	result := make(chan error, 1)
+	go func() { result <- Migrate(ctx, first) }()
+	err := Migrate(ctx, second)
+	if otherErr := <-result; err != nil || otherErr != nil {
+		t.Fatalf("concurrent installation: %v, %v", err, otherErr)
+	}
+	if err := Ready(ctx, second); err != nil {
+		t.Fatalf("readiness after installation: %v", err)
+	}
+}
+
+func TestUnsignedNumericRoundTrip(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 1)
+	if err := Migrate(ctx, pools[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []uint64{0, uint64(math.MaxInt64) + 1, 10_000_000_000_000_000_000, math.MaxUint64} {
+		var number pgtype.Numeric
+		err := pools[0].QueryRow(ctx, `SELECT $1::numeric::uint64`, NumericFromUint64(want)).Scan(&number)
+		if err != nil {
+			t.Fatalf("round trip %d: %v", want, err)
+		}
+		got, err := NumericToUint64(number)
+		if err != nil || got != want {
+			t.Fatalf("round trip %d: got %d, %v", want, got, err)
+		}
+	}
+
+	var overflow pgtype.Numeric
+	err := pools[0].QueryRow(ctx, `SELECT $1::numeric(20,0) + 1`, NumericFromUint64(math.MaxUint64)).Scan(&overflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NumericToUint64(overflow); err == nil {
+		t.Fatal("accepted a numeric greater than MaxUint64")
+	}
+}
+
+func TestUnsignedDomainsRejectOutOfRange(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 1)
+	if err := Migrate(ctx, pools[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`SELECT (-1)::uint64`,
+		`SELECT 18446744073709551616::uint64`,
+		`SELECT 18446744073709551615::assignable_sender_nonce`,
+		`SELECT (-1)::uint256`,
+		`SELECT 115792089237316195423570985008687907853269984665640564039457584007913129639936::uint256`,
+	} {
+		_, err := pools[0].Exec(ctx, query)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Errorf("%s: want check violation, got %v", query, err)
+		}
+	}
+}
+
+func TestReceiptOutcomeIDs(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 1)
+	pool := pools[0]
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
+		t.Fatal(err)
+	}
+	var admissionID pgtype.UUID
+	err := pool.QueryRow(ctx, `INSERT INTO admissions (
+		client, client_dataset_id, binding, preflight_block_hash, preflight_block_number,
+		entry_count, chain_id, sender, target, value, gas_limit, calldata
+	) VALUES ('client', 1, '\x01', 'preflight', 1, 1, 1, 'sender', 'target', 0, 1, '\x01')
+	RETURNING id`).Scan(&admissionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name                        string
+		success, hasDataset, hasIDs bool
+		wantValid                   bool
+	}{
+		{"success_with_both", true, true, true, true},
+		{"success_with_dataset_only", true, true, false, false},
+		{"success_with_piece_only", true, false, true, false},
+		{"success_with_neither", true, false, false, false},
+		{"revert_with_both", false, true, true, false},
+		{"revert_with_dataset_only", false, true, false, false},
+		{"revert_with_piece_only", false, false, true, false},
+		{"revert_with_neither", false, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pieces := []string{}
+			if tc.hasIDs {
+				pieces = []string{"1"}
+			}
+			_, err := pool.Exec(ctx, `INSERT INTO receipts (admission_id, block_hash, block_number, success, dataset_id, piece_ids)
+				VALUES ($1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, admissionID, tc.name, tc.success, tc.hasDataset, pieces)
+			if tc.wantValid {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "receipts_outcome_ids_check" {
+				t.Fatalf("want receipt outcome ID check violation, got %v", err)
+			}
+		})
+	}
+}

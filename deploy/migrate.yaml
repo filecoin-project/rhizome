@@ -3,7 +3,8 @@
 # Secret rhizome-migration (key RHIZOME_DATABASE_URL) with a migration role for
 # the same external PostgreSQL database as the service, in the same namespace.
 # Both roles must use the same schema/search path. Grant the runtime role
-# schema usage and the table privileges needed by the service, not DDL.
+# schema usage, SELECT on schema_version, and its application table privileges,
+# not DDL.
 # Use kubectl in the workload namespace; create a new Job rather than applying
 # over a completed Job. Do not roll out if the migration fails.
 # Validate with: kubectl create --dry-run=server -f deploy/migrate.yaml

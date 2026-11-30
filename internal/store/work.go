@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/db/admission"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -40,29 +41,20 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 	}
 	var c Claim
 	err := s.begin(ctx, func(tx pgx.Tx) error {
-		var id pgtype.UUID
-		var nonce *string
-		err := tx.QueryRow(ctx, `WITH due AS (
-			SELECT id FROM rhizome_admissions
-			WHERE format = 1 AND claim_at <= statement_timestamp()
-			ORDER BY claim_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
-		)
-		UPDATE rhizome_admissions AS a SET generation = a.generation + 1,
-			lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond'),
-			due_at = CASE WHEN a.due_at > statement_timestamp() THEN a.due_at END
-		FROM due WHERE a.id = due.id
-		RETURNING a.id, a.generation, a.sender_nonce::text`, lease.Microseconds()).Scan(&id, &c.Generation, &nonce)
+		q := s.q.WithTx(tx)
+		row, err := q.ClaimDue(ctx, lease.Microseconds())
 		if err != nil {
 			return notFound(err)
 		}
-		if nonce != nil {
-			n, err := strconv.ParseUint(*nonce, 10, 64)
+		c.Generation = row.Generation
+		if row.SenderNonce.Valid {
+			n, err := db.NumericToUint64(row.SenderNonce)
 			if err != nil {
 				return fmt.Errorf("read assigned sender nonce: %w", err)
 			}
 			c.SenderNonce = &n
 		}
-		c.Admission, err = readAdmission(ctx, tx, `WHERE a.id = $1`, id)
+		c.Admission, err = readAdmission(ctx, q, admission.ReadAdmissionParams{ID: row.ID})
 		return err
 	})
 	return c, err
@@ -71,17 +63,14 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 // OldestDue measures currently claimable unresolved work. Periodic receipt
 // revalidation of included transactions is deliberately excluded.
 func (s *Store) OldestDue(ctx context.Context) (time.Duration, error) {
-	var due, now time.Time
-	err := s.pool.QueryRow(ctx, `SELECT claim_at, statement_timestamp() FROM rhizome_admissions
-		WHERE format = 1 AND receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
-		ORDER BY claim_at LIMIT 1`).Scan(&due, &now)
+	row, err := s.q.OldestDue(ctx)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	return now.Sub(due), nil
+	return row.Now.Time.Sub(row.ClaimAt.Time), nil
 }
 
 // ReserveNonce uses a pre-observed next chain nonce. Never abandon a reservation
@@ -89,12 +78,12 @@ func (s *Store) OldestDue(ctx context.Context) (time.Duration, error) {
 // configured sender must not be used by another signer outside this store.
 func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (uint64, error) {
 	var nonce uint64
-	err := s.withClaim(ctx, c, true, func(tx pgx.Tx, w lockedWork) error {
-		if w.nonce != nil {
+	err := s.withClaim(ctx, c, true, func(q *admission.Queries, w lockedWork) error {
+		if w.SenderNonce.Valid {
 			// Including a transaction retires its reservation, not its assignment.
 			// Orphaned signed transactions must keep the original nonce.
-			n, err := strconv.ParseUint(*w.nonce, 10, 64)
-			nonce = n
+			var err error
+			nonce, err = db.NumericToUint64(w.SenderNonce)
 			return err
 		}
 		var err error
@@ -105,9 +94,7 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE rhizome_admissions SET sender_nonce = $2::text::numeric WHERE id = $1`,
-			w.id, strconv.FormatUint(nonce, 10))
-		return err
+		return q.AssignSenderNonce(ctx, admission.AssignSenderNonceParams{ID: w.id, Nonce: db.NumericFromUint64(nonce)})
 	})
 	return nonce, err
 }
@@ -122,14 +109,13 @@ func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error 
 	if len(signed.Raw) == 0 {
 		return fmt.Errorf("%w: empty signed transaction", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, false, func(tx pgx.Tx, w lockedWork) error {
-		if w.nonce == nil {
+	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+		if !w.SenderNonce.Valid {
 			return fmt.Errorf("%w: cannot sign before assigning a sender nonce", ErrInvalid)
 		}
-		if w.signedHash != nil {
-			var same bool
-			if err := tx.QueryRow(ctx, `SELECT signed_hash = $2 AND signed_bytes = $3 FROM rhizome_admissions WHERE id = $1`,
-				w.id, hash, signed.Raw).Scan(&same); err != nil {
+		if w.SignedHash.Valid {
+			same, err := q.SignedMatches(ctx, admission.SignedMatchesParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+			if err != nil {
 				return err
 			}
 			if !same {
@@ -137,9 +123,7 @@ func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error 
 			}
 			return nil
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET signed_hash = $2, signed_bytes = $3, state = 'signed'
-			WHERE id = $1`, w.id, hash, signed.Raw)
-		return err
+		return q.SaveSigned(ctx, admission.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw})
 	})
 }
 
@@ -147,28 +131,23 @@ func (s *Store) Renew(ctx context.Context, c Claim, lease time.Duration) error {
 	if lease < time.Microsecond {
 		return fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, false, func(tx pgx.Tx, w lockedWork) error {
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = clock_timestamp() + ($2::bigint * interval '1 microsecond')
-			WHERE id = $1`, w.id, lease.Microseconds())
-		return err
+	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+		return q.Renew(ctx, admission.RenewParams{ID: w.id, LeaseUs: lease.Microseconds()})
 	})
 }
 
 func (s *Store) Retry(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(tx pgx.Tx, w lockedWork) error {
-		return finish(ctx, tx, w.id, delay)
+	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+		return q.Finish(ctx, admission.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
 func (s *Store) MarkSubmitted(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(tx pgx.Tx, w lockedWork) error {
-		if w.signedHash == nil || w.receiptHash != nil {
+	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+		if !w.SignedHash.Valid || w.ReceiptBlockHash.Valid {
 			return fmt.Errorf("%w: submission needs signed bytes and no current receipt", ErrInvalid)
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET state = 'submitted', lease_until = NULL,
-			due_at = least(due_at, clock_timestamp() + ($2::bigint * interval '1 microsecond')) WHERE id = $1`,
-			w.id, delay.Microseconds())
-		return err
+		return q.MarkSubmitted(ctx, admission.MarkSubmittedParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
@@ -199,121 +178,97 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 	} else if receipt.DatasetID != "" || len(receipt.PieceIDs) != 0 {
 		return fmt.Errorf("%w: reverted receipt carries successful IDs", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, true, func(tx pgx.Tx, w lockedWork) error {
-		if w.signedHash == nil || (receipt.Success && (len(pieces) != w.entryCount ||
-			(w.routedID != nil && dataset != *w.routedID))) {
+	return s.withClaim(ctx, c, true, func(q *admission.Queries, w lockedWork) error {
+		if !w.SignedHash.Valid || (receipt.Success && (len(pieces) != int(w.EntryCount) ||
+			(w.RoutedDatasetID != "" && dataset != w.RoutedDatasetID))) {
 			return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
 		}
-		number := strconv.FormatUint(receipt.BlockNumber, 10)
+		number := db.NumericFromUint64(receipt.BlockNumber)
 		var inserted bool
-		if w.receiptHash == nil || *w.receiptHash != block {
-			tag, err := tx.Exec(ctx, `INSERT INTO rhizome_receipts
-				(admission_id, block_hash, block_number, success, dataset_id, piece_ids, raw)
-				VALUES ($1, $2, $3::text::numeric, $4, nullif($5, '')::numeric, $6, $7)
-				ON CONFLICT (admission_id, block_hash) DO NOTHING`, w.id, block,
-				number, receipt.Success, dataset, pieces, receipt.Raw)
+		if !w.ReceiptBlockHash.Valid || w.ReceiptBlockHash.String != block {
+			count, err := q.InsertReceipt(ctx, admission.InsertReceiptParams{
+				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
+				DatasetID: dataset, PieceIds: pieces, Raw: receipt.Raw,
+			})
 			if err != nil {
 				return err
 			}
-			inserted = tag.RowsAffected() != 0
+			inserted = count != 0
 		}
 		if !inserted {
-			var match bool
-			if err := tx.QueryRow(ctx, `SELECT block_number = $3::text::numeric AND success = $4
-					AND dataset_id IS NOT DISTINCT FROM nullif($5, '')::numeric AND piece_ids = $6
-				FROM rhizome_receipts WHERE admission_id = $1 AND block_hash = $2`,
-				w.id, block, number, receipt.Success, dataset, pieces).Scan(&match); err != nil {
+			match, err := q.ReceiptMatches(ctx, admission.ReceiptMatchesParams{
+				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
+				DatasetID: dataset, PieceIds: pieces,
+			})
+			if err != nil {
 				return err
 			}
 			if !match {
 				return ErrConflict
 			}
 		}
-		if err := w.lane.Consume(ctx, w.owner(), *w.nonce); err != nil {
+		if err := w.lane.Consume(ctx, w.owner(), w.SenderNonce); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET state = $2, receipt_block_hash = $3,
-			lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($4::bigint * interval '1 microsecond'))
-			WHERE id = $1`, w.id, state, block, recheckAfter.Microseconds())
-		return err
+		return q.ApplyReceipt(ctx, admission.ApplyReceiptParams{
+			ID: w.id, State: string(state), BlockHash: block, DelayUs: recheckAfter.Microseconds(),
+		})
 	})
 }
 
 // ClearReceipt retires an orphaned outcome without losing the signed attempt or
 // its historical receipt. It does not disturb any newer sender reservation.
 func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(tx pgx.Tx, w lockedWork) error {
-		if w.receiptHash == nil {
-			return finish(ctx, tx, w.id, delay)
+	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+		if !w.ReceiptBlockHash.Valid {
+			return q.Finish(ctx, admission.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET state = 'submitted', receipt_block_hash = NULL,
-			lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($2::bigint * interval '1 microsecond'))
-			WHERE id = $1`, w.id, delay.Microseconds())
-		return err
+		return q.ClearReceipt(ctx, admission.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
-func finish(ctx context.Context, tx pgx.Tx, id pgtype.UUID, delay time.Duration) error {
-	_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = NULL,
-		due_at = least(due_at, clock_timestamp() + ($2::bigint * interval '1 microsecond')) WHERE id = $1`,
-		id, delay.Microseconds())
-	return err
-}
-
 type lockedWork struct {
-	id                      pgtype.UUID
-	lane                    *senderlane.Locked
-	nonce                   *string
-	signedHash, receiptHash *string
-	routedID                *string
-	entryCount              int
+	admission.LockClaimRow
+	id   pgtype.UUID
+	lane *senderlane.Locked
 }
 
 func (w lockedWork) owner() senderlane.Owner {
 	return senderlane.Owner{Kind: senderlane.Admission, ID: w.id}
 }
 
-func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(pgx.Tx, lockedWork) error) error {
+func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*admission.Queries, lockedWork) error) error {
 	var w lockedWork
 	if err := w.id.Scan(c.ID); err != nil {
 		return ErrLostClaim
 	}
 	return s.begin(ctx, func(tx pgx.Tx) error {
+		q := s.q.WithTx(tx)
 		if sender {
 			// Sender before admission, including receipt publication. NO KEY UPDATE
 			// permits unrelated admissions to reference an existing sender account.
-			var chainID, address string
-			err := tx.QueryRow(ctx, `SELECT chain_id::text, sender FROM rhizome_admissions WHERE id = $1`,
-				w.id).Scan(&chainID, &address)
+			account, err := q.AdmissionSender(ctx, w.id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrLostClaim
 			}
 			if err != nil {
 				return err
 			}
-			w.lane, err = senderlane.Lock(ctx, tx, chainID, address)
+			w.lane, err = senderlane.Lock(ctx, tx, account.ChainID, account.Sender)
 			if err != nil {
 				return err
 			}
 		}
 		// Read the clock after taking the row lock, not from the statement
 		// snapshot before lock acquisition. Apply holds the lock until commit.
-		err := tx.QueryRow(ctx, `WITH locked AS MATERIALIZED (
-			SELECT sender_nonce, signed_hash, receipt_block_hash,
-				entry_count, routed_dataset_id, generation, lease_until
-			FROM rhizome_admissions WHERE id = $1 FOR UPDATE
-		)
-		SELECT sender_nonce::text, signed_hash, receipt_block_hash,
-			entry_count, routed_dataset_id::text FROM locked
-		WHERE generation = $2 AND lease_until > clock_timestamp()`, w.id, c.Generation).
-			Scan(&w.nonce, &w.signedHash, &w.receiptHash,
-				&w.entryCount, &w.routedID)
+		row, err := q.LockClaim(ctx, admission.LockClaimParams{ID: w.id, Generation: c.Generation})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrLostClaim
 		}
 		if err != nil {
 			return err
 		}
-		return apply(tx, w)
+		w.LockClaimRow = row
+		return apply(q, w)
 	})
 }

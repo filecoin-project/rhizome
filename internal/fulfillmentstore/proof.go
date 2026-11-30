@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/db/fulfillment"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
@@ -32,7 +33,7 @@ type ProofReceipt struct {
 }
 
 func (s *Store) GetProof(ctx context.Context, scope, key string) (Proof, error) {
-	return readProof(ctx, s.pool, `WHERE p.scope = $1 AND p.key = $2`, scope, key)
+	return decodeProof(s.queries.GetProof(ctx, fulfillment.GetProofParams{Scope: scope, Key: key}))
 }
 
 // ReservedProof finds the action holding the shared sender lane, if owned by
@@ -46,14 +47,15 @@ func (s *Store) ReservedProof(ctx context.Context, scope, chainID, sender string
 	if err != nil {
 		return Proof{}, err
 	}
-	return readProof(ctx, s.pool, `WHERE p.scope = $3 AND p.id = (`+senderlane.ProofHolderSQL+`)`, chainID, sender, scope)
+	row, err := s.queries.ReservedProof(ctx, fulfillment.ReservedProofParams{Scope: scope, ChainID: chainID, Sender: sender})
+	return decodeProof(fulfillment.GetProofRow(row), err)
 }
 
 // NextResolvedProof returns the next proof with a current receipt in key order,
 // regardless of transaction status. An empty cursor starts a new sweep.
 func (s *Store) NextResolvedProof(ctx context.Context, scope, afterKey string) (Proof, error) {
-	return readProof(ctx, s.pool, `WHERE p.scope = $1 AND p.key > $2 AND p.receipt_block_hash IS NOT NULL
-		ORDER BY p.key LIMIT 1`, scope, afterKey)
+	row, err := s.queries.NextResolvedProof(ctx, fulfillment.NextResolvedProofParams{Scope: scope, AfterKey: afterKey})
+	return decodeProof(fulfillment.GetProofRow(row), err)
 }
 
 // EarliestUnresolvedProof prioritizes an escaped, orphaned nonce over newer
@@ -67,56 +69,47 @@ func (s *Store) EarliestUnresolvedProof(ctx context.Context, scope, chainID, sen
 	if err != nil {
 		return Proof{}, err
 	}
-	return readProof(ctx, s.pool, `WHERE p.scope = $3 AND p.receipt_block_hash IS NULL AND (
-		p.id = (SELECT id FROM rhizome_fulfillment_proofs
-			WHERE scope = $3 AND chain_id = $1::text::numeric AND sender = $2 AND broadcast AND receipt_block_hash IS NULL
-			ORDER BY sender_nonce LIMIT 1)
-		OR p.id = (`+senderlane.ProofHolderSQL+`)
-	) ORDER BY p.sender_nonce LIMIT 1`, chainID, sender, scope)
+	row, err := s.queries.EarliestUnresolvedProof(ctx, fulfillment.EarliestUnresolvedProofParams{Scope: scope, ChainID: chainID, Sender: sender})
+	return decodeProof(fulfillment.GetProofRow(row), err)
 }
 
-func readProof(ctx context.Context, q querier, predicate string, args ...any) (Proof, error) {
-	var p Proof
-	var gasLimit string
-	var nonce, signedHash, cancellationHash, txHash, blockHash, blockNumber *string
-	var signedBytes, cancellationBytes, raw []byte
-	var success bool
-	err := q.QueryRow(ctx, `SELECT p.key, p.chain_id::text, p.sender, p.target, p.value::text, p.gas_limit::text, p.calldata,
-		p.expected, p.sender_nonce::text,
-		p.signed_hash, p.signed_bytes, p.cancellation_hash, p.cancellation_bytes, p.broadcast, p.canceled,
-		r.tx_hash, r.block_hash, r.block_number::text, coalesce(r.success, false), r.raw
-		FROM rhizome_fulfillment_proofs AS p LEFT JOIN rhizome_fulfillment_proof_receipts AS r
-		ON r.proof_id = p.id AND r.tx_hash = p.receipt_tx_hash AND r.block_hash = p.receipt_block_hash `+predicate, args...).Scan(
-		&p.Key, &p.Call.ChainID, &p.Call.Sender, &p.Call.Target, &p.Call.Value, &gasLimit, &p.Call.Data,
-		&p.Expected, &nonce,
-		&signedHash, &signedBytes, &cancellationHash, &cancellationBytes, &p.Broadcast, &p.Canceled,
-		&txHash, &blockHash, &blockNumber, &success, &raw)
+func decodeProof(row fulfillment.GetProofRow, err error) (Proof, error) {
 	if err != nil {
 		return Proof{}, noRows(err, ErrNotFound)
 	}
-	p.Call.GasLimit, err = strconv.ParseUint(gasLimit, 10, 64)
+	gasLimit, err := db.NumericToUint64(row.GasLimit)
 	if err != nil {
 		return Proof{}, fmt.Errorf("read prepared proof gas limit: %w", err)
 	}
-	if nonce != nil {
-		n, err := strconv.ParseUint(*nonce, 10, 64)
+	p := Proof{
+		Key: row.Key,
+		Call: store.Call{
+			ChainID: row.ChainID, Sender: row.Sender, Target: row.Target,
+			Value: row.Value, GasLimit: gasLimit, Data: row.Calldata,
+		},
+		Expected: row.Expected, Broadcast: row.Broadcast, Canceled: row.Canceled,
+	}
+	if row.SenderNonce.Valid {
+		n, err := db.NumericToUint64(row.SenderNonce)
 		if err != nil {
 			return Proof{}, fmt.Errorf("read assigned proof nonce: %w", err)
 		}
 		p.SenderNonce = &n
 	}
-	if signedHash != nil {
-		p.Signed = &store.SignedTx{Hash: *signedHash, Raw: signedBytes}
+	if row.SignedHash.Valid {
+		p.Signed = &store.SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
-	if cancellationHash != nil {
-		p.Cancellation = &store.SignedTx{Hash: *cancellationHash, Raw: cancellationBytes}
+	if row.CancellationHash.Valid {
+		p.Cancellation = &store.SignedTx{Hash: row.CancellationHash.String, Raw: row.CancellationBytes}
 	}
-	if txHash != nil {
-		n, err := strconv.ParseUint(*blockNumber, 10, 64)
+	if row.TxHash.Valid {
+		n, err := db.NumericToUint64(row.BlockNumber)
 		if err != nil {
 			return Proof{}, fmt.Errorf("read proof receipt block number: %w", err)
 		}
-		p.Receipt = &ProofReceipt{TxHash: *txHash, BlockHash: *blockHash, BlockNumber: n, Success: success, Raw: raw}
+		p.Receipt = &ProofReceipt{
+			TxHash: row.TxHash.String, BlockHash: row.BlockHash.String, BlockNumber: n, Success: row.Success, Raw: row.Raw,
+		}
 	}
 	return p, nil
 }
@@ -141,23 +134,22 @@ func (s *Store) PrepareProof(ctx context.Context, lease Lease, key string, call 
 		return Proof{}, fmt.Errorf("proof target: %w", err)
 	}
 	var saved Proof
-	err = s.withLease(ctx, lease, func(tx pgx.Tx) error {
+	err = s.withLease(ctx, lease, func(tx pgx.Tx, q *fulfillment.Queries) error {
 		if err := senderlane.Ensure(ctx, tx, call.ChainID, call.Sender); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO rhizome_fulfillment_proofs
-			(scope, key, chain_id, sender, target, value, gas_limit, calldata, expected)
-			VALUES ($1, $2, $3::text::numeric, $4, $5, $6::text::numeric, $7::text::numeric, $8, $9)
-			ON CONFLICT (scope, key) DO NOTHING`, lease.Scope, key, call.ChainID, call.Sender, call.Target, call.Value,
-			strconv.FormatUint(call.GasLimit, 10), call.Data, expected)
+		inserted, err := q.InsertProof(ctx, fulfillment.InsertProofParams{
+			Scope: lease.Scope, Key: key, ChainID: call.ChainID, Sender: call.Sender, Target: call.Target,
+			Value: call.Value, GasLimit: db.NumericFromUint64(call.GasLimit), Calldata: call.Data, Expected: expected,
+		})
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() != 0 {
+		if inserted != 0 {
 			saved = Proof{Key: key, Call: call, Expected: expected}
 			return nil
 		}
-		saved, err = readProof(ctx, tx, `WHERE p.scope = $1 AND p.key = $2`, lease.Scope, key)
+		saved, err = decodeProof(q.GetProof(ctx, fulfillment.GetProofParams{Scope: lease.Scope, Key: key}))
 		if err == nil && (!sameCall(saved.Call, call) || !bytes.Equal(saved.Expected, expected)) {
 			return ErrConflict
 		}
@@ -174,31 +166,20 @@ func sameCall(a, b store.Call) bool {
 		a.GasLimit == b.GasLimit && bytes.Equal(a.Data, b.Data)
 }
 
-type proofState struct {
-	id                                  pgtype.UUID
-	chainID, sender                     string
-	nonce, signedHash, cancellationHash *string
-	receiptTx, receiptBlock             *string
-	broadcast, canceled                 bool
-}
+type proofState fulfillment.GetProofStateRow
 
 func (p proofState) owner() senderlane.Owner {
-	return senderlane.Owner{Kind: senderlane.Proof, ID: p.id}
+	return senderlane.Owner{Kind: senderlane.Proof, ID: p.ID}
 }
 
-func (s *Store) withProof(ctx context.Context, lease Lease, key string, apply func(pgx.Tx, proofState) error) error {
-	return s.withLease(ctx, lease, func(tx pgx.Tx) error {
+func (s *Store) withProof(ctx context.Context, lease Lease, key string, apply func(pgx.Tx, *fulfillment.Queries, proofState) error) error {
+	return s.withLease(ctx, lease, func(tx pgx.Tx, q *fulfillment.Queries) error {
 		// The scope fence serializes all application writes to this proof row.
-		var p proofState
-		err := tx.QueryRow(ctx, `SELECT id, chain_id::text, sender, sender_nonce::text,
-			signed_hash, cancellation_hash, receipt_tx_hash, receipt_block_hash, broadcast, canceled
-			FROM rhizome_fulfillment_proofs WHERE scope = $1 AND key = $2`, lease.Scope, key).Scan(
-			&p.id, &p.chainID, &p.sender, &p.nonce,
-			&p.signedHash, &p.cancellationHash, &p.receiptTx, &p.receiptBlock, &p.broadcast, &p.canceled)
+		row, err := q.GetProofState(ctx, fulfillment.GetProofStateParams{Scope: lease.Scope, Key: key})
 		if err != nil {
 			return noRows(err, ErrNotFound)
 		}
-		return apply(tx, p)
+		return apply(tx, q, proofState(row))
 	})
 }
 
@@ -206,16 +187,16 @@ func (s *Store) withProof(ctx context.Context, lease Lease, key string, apply fu
 // Reopened attempts retain their old nonce without disturbing newer reservations.
 func (s *Store) ReserveProofNonce(ctx context.Context, lease Lease, key string, chainNext uint64) (uint64, error) {
 	var nonce uint64
-	err := s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if p.canceled {
+	err := s.withProof(ctx, lease, key, func(tx pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if p.Canceled {
 			return ErrInvalid
 		}
-		if p.nonce != nil {
-			n, err := strconv.ParseUint(*p.nonce, 10, 64)
-			nonce = n
+		if p.SenderNonce.Valid {
+			var err error
+			nonce, err = db.NumericToUint64(p.SenderNonce)
 			return err
 		}
-		lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
+		lane, err := senderlane.Lock(ctx, tx, p.ChainID, p.Sender)
 		if err != nil {
 			return err
 		}
@@ -226,9 +207,7 @@ func (s *Store) ReserveProofNonce(ctx context.Context, lease Lease, key string, 
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET sender_nonce = $2::text::numeric WHERE id = $1`,
-			p.id, strconv.FormatUint(nonce, 10))
-		return err
+		return q.SetProofNonce(ctx, fulfillment.SetProofNonceParams{ID: p.ID, SenderNonce: db.NumericFromUint64(nonce)})
 	})
 	if err != nil {
 		return 0, err
@@ -254,24 +233,26 @@ func (s *Store) saveSigned(ctx context.Context, lease Lease, key string, signed 
 	if len(signed.Raw) == 0 {
 		return fmt.Errorf("%w: empty signed transaction", ErrInvalid)
 	}
-	return s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if p.nonce == nil || p.canceled || (cancellation && (!p.broadcast || hash == *p.signedHash)) {
+	return s.withProof(ctx, lease, key, func(_ pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if !p.SenderNonce.Valid || p.Canceled || (cancellation && (!p.Broadcast || hash == p.SignedHash.String)) {
 			return ErrInvalid
 		}
-		savedHash := p.signedHash
+		savedHash := p.SignedHash
 		if cancellation {
-			savedHash = p.cancellationHash
+			savedHash = p.CancellationHash
 		}
-		if savedHash != nil {
-			if *savedHash != hash {
+		if savedHash.Valid {
+			if savedHash.String != hash {
 				return ErrConflict
 			}
-			query := `SELECT signed_bytes = $2 FROM rhizome_fulfillment_proofs WHERE id = $1`
-			if cancellation {
-				query = `SELECT cancellation_bytes = $2 FROM rhizome_fulfillment_proofs WHERE id = $1`
-			}
 			var same bool
-			if err := tx.QueryRow(ctx, query, p.id, signed.Raw).Scan(&same); err != nil {
+			var err error
+			if cancellation {
+				same, err = q.ProofCancellationMatches(ctx, fulfillment.ProofCancellationMatchesParams{ID: p.ID, CancellationBytes: signed.Raw})
+			} else {
+				same, err = q.ProofSignedMatches(ctx, fulfillment.ProofSignedMatchesParams{ID: p.ID, SignedBytes: signed.Raw})
+			}
+			if err != nil {
 				return err
 			}
 			if !same {
@@ -279,29 +260,27 @@ func (s *Store) saveSigned(ctx context.Context, lease Lease, key string, signed 
 			}
 			return nil
 		}
-		if p.receiptBlock != nil {
+		if p.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
-		query := `UPDATE rhizome_fulfillment_proofs SET signed_hash = $2, signed_bytes = $3 WHERE id = $1`
+		value := pgtype.Text{String: hash, Valid: true}
 		if cancellation {
-			query = `UPDATE rhizome_fulfillment_proofs SET cancellation_hash = $2, cancellation_bytes = $3 WHERE id = $1`
+			return q.SetProofCancellation(ctx, fulfillment.SetProofCancellationParams{ID: p.ID, CancellationHash: value, CancellationBytes: signed.Raw})
 		}
-		_, err := tx.Exec(ctx, query, p.id, hash, signed.Raw)
-		return err
+		return q.SetProofSigned(ctx, fulfillment.SetProofSignedParams{ID: p.ID, SignedHash: value, SignedBytes: signed.Raw})
 	})
 }
 
 // MarkProofBroadcast records that the original may escape before the first RPC.
 func (s *Store) MarkProofBroadcast(ctx context.Context, lease Lease, key string) error {
-	return s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if p.signedHash == nil || p.canceled || p.receiptBlock != nil {
+	return s.withProof(ctx, lease, key, func(_ pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if !p.SignedHash.Valid || p.Canceled || p.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
-		if p.broadcast {
+		if p.Broadcast {
 			return nil
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET broadcast = true WHERE id = $1`, p.id)
-		return err
+		return q.SetProofBroadcast(ctx, p.ID)
 	})
 }
 
@@ -316,48 +295,47 @@ func (s *Store) RecordProofReceipt(ctx context.Context, lease Lease, key string,
 	if err != nil {
 		return err
 	}
-	return s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if !p.broadcast || (*p.signedHash != hash && (p.cancellationHash == nil || *p.cancellationHash != hash)) {
+	return s.withProof(ctx, lease, key, func(tx pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if !p.Broadcast || (p.SignedHash.String != hash && (!p.CancellationHash.Valid || p.CancellationHash.String != hash)) {
 			return ErrInvalid
 		}
-		number := strconv.FormatUint(receipt.BlockNumber, 10)
+		number := db.NumericFromUint64(receipt.BlockNumber)
 		var inserted bool
-		if p.receiptBlock == nil {
-			tag, err := tx.Exec(ctx, `INSERT INTO rhizome_fulfillment_proof_receipts
-				(proof_id, tx_hash, block_hash, block_number, success, raw)
-				VALUES ($1, $2, $3, $4::text::numeric, $5, $6) ON CONFLICT (proof_id, tx_hash, block_hash) DO NOTHING`,
-				p.id, hash, block, number, receipt.Success, receipt.Raw)
+		if !p.ReceiptBlockHash.Valid {
+			count, err := q.InsertProofReceipt(ctx, fulfillment.InsertProofReceiptParams{
+				ProofID: p.ID, TxHash: hash, BlockHash: block, BlockNumber: number, Success: receipt.Success, Raw: receipt.Raw,
+			})
 			if err != nil {
 				return err
 			}
-			inserted = tag.RowsAffected() != 0
-		} else if *p.receiptBlock != block || *p.receiptTx != hash {
+			inserted = count != 0
+		} else if p.ReceiptBlockHash.String != block || p.ReceiptTxHash.String != hash {
 			return ErrConflict
 		}
 		if !inserted {
-			var match bool
-			if err := tx.QueryRow(ctx, `SELECT block_number = $4::text::numeric AND success = $5
-				FROM rhizome_fulfillment_proof_receipts WHERE proof_id = $1 AND tx_hash = $2 AND block_hash = $3`,
-				p.id, hash, block, number, receipt.Success).Scan(&match); err != nil {
+			match, err := q.ProofReceiptMatches(ctx, fulfillment.ProofReceiptMatchesParams{
+				ProofID: p.ID, TxHash: hash, BlockHash: block, BlockNumber: number, Success: receipt.Success,
+			})
+			if err != nil {
 				return err
 			}
 			if !match {
 				return ErrConflict
 			}
 		}
-		if p.receiptBlock != nil {
+		if p.ReceiptBlockHash.Valid {
 			return nil
 		}
-		lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
+		lane, err := senderlane.Lock(ctx, tx, p.ChainID, p.Sender)
 		if err != nil {
 			return err
 		}
-		if err := lane.Consume(ctx, p.owner(), *p.nonce); err != nil {
+		if err := lane.Consume(ctx, p.owner(), p.SenderNonce); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET receipt_tx_hash = $2, receipt_block_hash = $3
-			WHERE id = $1`, p.id, hash, block)
-		return err
+		return q.SetProofReceipt(ctx, fulfillment.SetProofReceiptParams{
+			ID: p.ID, ReceiptTxHash: pgtype.Text{String: hash, Valid: true}, ReceiptBlockHash: pgtype.Text{String: block, Valid: true},
+		})
 	})
 }
 
@@ -368,11 +346,10 @@ func (s *Store) ClearProofReceipt(ctx context.Context, lease Lease, key, blockHa
 	if err != nil {
 		return err
 	}
-	return s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if p.receiptBlock == nil {
-			var known bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rhizome_fulfillment_proof_receipts
-				WHERE proof_id = $1 AND block_hash = $2)`, p.id, block).Scan(&known); err != nil {
+	return s.withProof(ctx, lease, key, func(_ pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if !p.ReceiptBlockHash.Valid {
+			known, err := q.HasProofReceiptBlock(ctx, fulfillment.HasProofReceiptBlockParams{ProofID: p.ID, BlockHash: block})
+			if err != nil {
 				return err
 			}
 			if known {
@@ -380,27 +357,25 @@ func (s *Store) ClearProofReceipt(ctx context.Context, lease Lease, key, blockHa
 			}
 			return ErrConflict
 		}
-		if *p.receiptBlock != block {
+		if p.ReceiptBlockHash.String != block {
 			return ErrConflict
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET receipt_tx_hash = NULL, receipt_block_hash = NULL
-			WHERE id = $1`, p.id)
-		return err
+		return q.ClearProofReceipt(ctx, p.ID)
 	})
 }
 
 // CancelProof drops only a definitely unescaped action without advancing the
 // shared nonce floor. Signed bytes, if any, are retained but may not be issued.
 func (s *Store) CancelProof(ctx context.Context, lease Lease, key string) error {
-	return s.withProof(ctx, lease, key, func(tx pgx.Tx, p proofState) error {
-		if p.broadcast {
+	return s.withProof(ctx, lease, key, func(tx pgx.Tx, q *fulfillment.Queries, p proofState) error {
+		if p.Broadcast {
 			return ErrInvalid
 		}
-		if p.canceled {
+		if p.Canceled {
 			return nil
 		}
-		if p.nonce != nil {
-			lane, err := senderlane.Lock(ctx, tx, p.chainID, p.sender)
+		if p.SenderNonce.Valid {
+			lane, err := senderlane.Lock(ctx, tx, p.ChainID, p.Sender)
 			if err != nil {
 				return err
 			}
@@ -408,8 +383,7 @@ func (s *Store) CancelProof(ctx context.Context, lease Lease, key string) error 
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET canceled = true WHERE id = $1`, p.id)
-		return err
+		return q.SetProofCanceled(ctx, p.ID)
 	})
 }
 

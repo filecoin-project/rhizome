@@ -5,8 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 
+	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/db/admission"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -70,10 +71,9 @@ func (s *Store) FindByNonce(ctx context.Context, key NonceKey) (Admission, error
 }
 
 func (s *Store) findByNonce(ctx context.Context, key NonceKey) (Admission, error) {
-	return readAdmission(ctx, s.pool, `WHERE a.id = (
-		SELECT admission_id FROM rhizome_fwss_nonce_claims
-		WHERE chain_id = $1::text::numeric AND fwss = $2 AND payer = $3 AND nonce = $4::text::numeric
-	)`, key.ChainID, key.FWSS, key.Payer, key.Nonce)
+	return readAdmission(ctx, s.q, admission.ReadAdmissionParams{
+		ChainID: key.ChainID, Fwss: key.FWSS, Payer: key.Payer, Nonce: key.Nonce,
+	})
 }
 
 func (s *Store) LookupAcceptance(ctx context.Context, a Acceptance) (Admission, error) {
@@ -125,8 +125,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	if a.Call.GasLimit == 0 || len(a.Call.Data) == 0 {
 		return Admission{}, fmt.Errorf("%w: accepted intent requires gas limit and calldata", ErrInvalid)
 	}
-	var id pgtype.UUID
-	var admissionID string
+	var admissionID pgtype.UUID
 	uploads := make([]pgtype.UUID, len(a.Entries))
 	pieces := make([]string, len(a.Entries))
 	for i, entry := range a.Entries {
@@ -139,24 +138,23 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 		if err := senderlane.Ensure(ctx, tx, a.Call.ChainID, a.Call.Sender); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO rhizome_admissions
-			(client, client_dataset_id, routed_dataset_id, binding, entry_count, chain_id, sender, target,
-			 value, gas_limit, calldata, preflight_block_hash, preflight_block_number)
-			VALUES ($1, $2::text::numeric, nullif($3, '')::numeric, $4, $5, $6::text::numeric, $7, $8,
-			        $9::text::numeric, $10::text::numeric, $11, $12, $13::text::numeric)
-			RETURNING id, id::text`, a.Client, a.ClientDatasetID, a.RoutedDatasetID, a.Binding, len(a.Entries), a.Call.ChainID,
-			a.Call.Sender, a.Call.Target, a.Call.Value, strconv.FormatUint(a.Call.GasLimit, 10), a.Call.Data,
-			a.PreflightBlockHash, strconv.FormatUint(a.PreflightBlockNumber, 10)).Scan(&id, &admissionID); err != nil {
+		q := s.q.WithTx(tx)
+		id, err := q.CreateAdmission(ctx, admission.CreateAdmissionParams{
+			Client: a.Client, ClientDatasetID: a.ClientDatasetID, RoutedDatasetID: a.RoutedDatasetID, Binding: a.Binding,
+			EntryCount: int32(len(a.Entries)), ChainID: a.Call.ChainID, Sender: a.Call.Sender, Target: a.Call.Target,
+			Value: a.Call.Value, GasLimit: db.NumericFromUint64(a.Call.GasLimit), Calldata: a.Call.Data,
+			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: db.NumericFromUint64(a.PreflightBlockNumber),
+		})
+		if err != nil {
 			return err
 		}
-		if err := claimNonces(ctx, tx, id, a.AddNonce, a.CreateNonce); err != nil {
+		admissionID = id
+		if err := claimNonces(ctx, q, id, a.AddNonce, a.CreateNonce); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO rhizome_entries (admission_id, client, entry_index, upload_id, piece_cid)
-			SELECT $1, $2, n - 1, upload_id, piece_cid
-			FROM unnest($3::uuid[], $4::text[]) WITH ORDINALITY AS e(upload_id, piece_cid, n)`, id, a.Client, uploads, pieces)
+		err = q.CreateEntries(ctx, admission.CreateEntriesParams{AdmissionID: id, Client: a.Client, UploadIds: uploads, PieceCids: pieces})
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.ConstraintName == "rhizome_entries_upload_fk" {
+		if errors.As(err, &pgErr) && pgErr.ConstraintName == "entries_upload_fk" {
 			return ErrNotFound
 		}
 		return err
@@ -173,10 +171,10 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	if err != nil {
 		return Admission{}, err
 	}
-	return Admission{ID: admissionID, Acceptance: a, State: StateAccepted}, nil
+	return Admission{ID: admissionID.String(), Acceptance: a, State: StateAccepted}, nil
 }
 
-func claimNonces(ctx context.Context, tx pgx.Tx, id pgtype.UUID, add NonceKey, create *NonceKey) error {
+func claimNonces(ctx context.Context, q *admission.Queries, id pgtype.UUID, add NonceKey, create *NonceKey) error {
 	var createNonce string
 	expected := int64(1)
 	if create != nil {
@@ -185,12 +183,10 @@ func claimNonces(ctx context.Context, tx pgx.Tx, id pgtype.UUID, add NonceKey, c
 	}
 	// One INSERT, ordered by nonce within the shared chain/FWSS/payer scope.
 	// The ordering prevents deadlocks with a concurrent overlapping pair.
-	tag, err := tx.Exec(ctx, `INSERT INTO rhizome_fwss_nonce_claims (chain_id, fwss, payer, nonce, admission_id, role)
-		SELECT $1::text::numeric, $2, $3, nonce, $4, role
-		FROM (VALUES ($5::text::numeric, 'add'), (nullif($6, '')::numeric, 'create')) AS n(nonce, role)
-		WHERE nonce IS NOT NULL ORDER BY nonce ON CONFLICT (chain_id, fwss, payer, nonce) DO NOTHING`,
-		add.ChainID, add.FWSS, add.Payer, id, add.Nonce, createNonce)
-	if err == nil && tag.RowsAffected() != expected {
+	count, err := q.ClaimNonces(ctx, admission.ClaimNoncesParams{
+		ChainID: add.ChainID, Fwss: add.FWSS, Payer: add.Payer, AdmissionID: id, AddNonce: add.Nonce, CreateNonce: createNonce,
+	})
+	if err == nil && count != expected {
 		return ErrConflict
 	}
 	return err
@@ -202,8 +198,7 @@ func (s *Store) FirstHash(ctx context.Context, id string) (string, error) {
 	if err := uid.Scan(id); err != nil {
 		return "", ErrNotFound
 	}
-	var hash string
-	err := s.pool.QueryRow(ctx, `SELECT coalesce(signed_hash, '') FROM rhizome_admissions WHERE id = $1`, uid).Scan(&hash)
+	hash, err := s.q.FirstHash(ctx, uid)
 	return hash, notFound(err)
 }
 
@@ -212,7 +207,7 @@ func (s *Store) GetAdmission(ctx context.Context, id string) (Admission, error) 
 	if err := uid.Scan(id); err != nil {
 		return Admission{}, ErrNotFound
 	}
-	return readAdmission(ctx, s.pool, `WHERE a.id = $1`, uid)
+	return readAdmission(ctx, s.q, admission.ReadAdmissionParams{ID: uid})
 }
 
 // AdmissionStatus is the public status projection of a signed admission.
@@ -233,103 +228,64 @@ func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus,
 	if err != nil {
 		return AdmissionStatus{}, ErrNotFound
 	}
-	var status AdmissionStatus
-	err = s.pool.QueryRow(ctx, `SELECT a.client, a.signed_hash, c.admission_id IS NOT NULL,
-		coalesce(a.routed_dataset_id::text, ''), a.entry_count,
-		r.success, coalesce(r.dataset_id::text, ''), r.piece_ids
-		FROM rhizome_admissions AS a
-		LEFT JOIN rhizome_fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
-		LEFT JOIN rhizome_receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-		WHERE a.signed_hash = $1`, hash).Scan(
-		&status.Client, &status.Hash, &status.Create, &status.RoutedDatasetID, &status.PieceCount,
-		&status.Success, &status.DatasetID, &status.PieceIDs)
+	row, err := s.q.StatusByHash(ctx, hash)
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
+	}
+	status := AdmissionStatus{
+		Client: row.Client, Hash: row.SignedHash.String, Create: row.IsCreate,
+		RoutedDatasetID: row.RoutedDatasetID, PieceCount: int(row.EntryCount),
+		DatasetID: row.DatasetID, PieceIDs: row.PieceIds,
+	}
+	if row.Success.Valid {
+		success := row.Success.Bool
+		status.Success = &success
 	}
 	return status, nil
 }
 
-type querier interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}
-
 // The joined columns form one snapshot of current mutable state. Entries and
 // nonce claims are immutable after acceptance, so fetching entries separately is safe.
-func readAdmission(ctx context.Context, db querier, predicate string, args ...any) (Admission, error) {
-	var a Admission
-	var signed SignedTx
-	var receipt Receipt
-	var signedHash, blockHash, blockNumber, datasetID, createNonce *string
-	var success *bool
-	var id pgtype.UUID
-	var count int
-	var gasLimit, preflightBlockNumber string
-	err := db.QueryRow(ctx, `SELECT
-		a.id, a.id::text, a.client, a.client_dataset_id::text, coalesce(a.routed_dataset_id::text, ''), a.binding, a.entry_count,
-		a.chain_id::text, a.sender, a.target, a.value::text, a.gas_limit::text, a.calldata,
-		a.preflight_block_hash, a.preflight_block_number::text, a.state,
-		a.signed_hash, a.signed_bytes,
-		n.fwss, n.payer, n.nonce::text, c.nonce::text,
-		r.block_hash, r.block_number::text, r.success, r.dataset_id::text, r.piece_ids, r.raw
-		FROM rhizome_admissions AS a
-		JOIN rhizome_fwss_nonce_claims AS n ON n.admission_id = a.id AND n.role = 'add'
-		LEFT JOIN rhizome_fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
-		LEFT JOIN rhizome_receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-		`+predicate, args...).Scan(
-		&id, &a.ID, &a.Client, &a.ClientDatasetID, &a.RoutedDatasetID, &a.Binding, &count,
-		&a.Call.ChainID, &a.Call.Sender, &a.Call.Target, &a.Call.Value, &gasLimit, &a.Call.Data,
-		&a.PreflightBlockHash, &preflightBlockNumber, &a.State,
-		&signedHash, &signed.Raw,
-		&a.AddNonce.FWSS, &a.AddNonce.Payer, &a.AddNonce.Nonce, &createNonce,
-		&blockHash, &blockNumber, &success, &datasetID, &receipt.PieceIDs, &receipt.Raw)
+func readAdmission(ctx context.Context, q *admission.Queries, params admission.ReadAdmissionParams) (Admission, error) {
+	row, err := q.ReadAdmission(ctx, params)
 	if err != nil {
 		return Admission{}, notFound(err)
 	}
-	if a.Call.GasLimit, err = strconv.ParseUint(gasLimit, 10, 64); err != nil {
+	a := Admission{ID: row.ID.String(), State: State(row.State), Acceptance: Acceptance{
+		Client: row.Client, ClientDatasetID: row.ClientDatasetID, RoutedDatasetID: row.RoutedDatasetID, Binding: row.Binding,
+		Call:               Call{ChainID: row.ChainID, Sender: row.Sender, Target: row.Target, Value: row.Value, Data: row.Calldata},
+		PreflightBlockHash: row.PreflightBlockHash,
+		AddNonce:           NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
+	}}
+	if a.Call.GasLimit, err = db.NumericToUint64(row.GasLimit); err != nil {
 		return Admission{}, fmt.Errorf("read gas limit: %w", err)
 	}
-	if a.PreflightBlockNumber, err = strconv.ParseUint(preflightBlockNumber, 10, 64); err != nil {
+	if a.PreflightBlockNumber, err = db.NumericToUint64(row.PreflightBlockNumber); err != nil {
 		return Admission{}, fmt.Errorf("read preflight block number: %w", err)
 	}
-	a.AddNonce.ChainID = a.Call.ChainID
-	if createNonce != nil {
+	if row.CreateNonce != "" {
 		key := a.AddNonce
-		key.Nonce = *createNonce
+		key.Nonce = row.CreateNonce
 		a.CreateNonce = &key
 	}
-	if signedHash != nil {
-		signed.Hash = *signedHash
-		a.Signed = &signed
+	if row.SignedHash.Valid {
+		a.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
-	if blockHash != nil {
-		receipt.BlockHash = *blockHash
-		receipt.BlockNumber, err = strconv.ParseUint(*blockNumber, 10, 64)
+	if row.BlockHash.Valid {
+		number, err := db.NumericToUint64(row.BlockNumber)
 		if err != nil {
 			return Admission{}, fmt.Errorf("read receipt block number: %w", err)
 		}
-		receipt.Success = *success
-		if datasetID != nil {
-			receipt.DatasetID = *datasetID
-		}
-		a.Receipt = &receipt
+		a.Receipt = &Receipt{BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
+			DatasetID: row.DatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
 	}
-	rows, err := db.Query(ctx, `SELECT upload_id::text, piece_cid FROM rhizome_entries
-		WHERE admission_id = $1 ORDER BY entry_index`, id)
+	entries, err := q.AdmissionEntries(ctx, row.ID)
 	if err != nil {
 		return Admission{}, err
 	}
-	defer rows.Close()
-	a.Entries = make([]Entry, 0, count)
-	for rows.Next() {
-		var entry Entry
-		if err := rows.Scan(&entry.UploadID, &entry.PieceCID); err != nil {
-			return Admission{}, err
-		}
-		a.Entries = append(a.Entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return Admission{}, err
+	a.Entries = make([]Entry, len(entries))
+	for i, entry := range entries {
+		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid}
 	}
 	return a, nil
 }

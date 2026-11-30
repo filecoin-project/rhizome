@@ -3,11 +3,12 @@ package store
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
+	"github.com/filecoin-project/rhizome/internal/db/admission"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -22,53 +23,15 @@ var (
 	ErrInvalid    = errors.New("store: invalid input or transition")
 )
 
-//go:embed schema.sql
-var schema string
-
 type Store struct {
 	pool *pgxpool.Pool
+	q    *admission.Queries
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
-
-// Ready checks that the runtime schema is installed without requiring migration
-// privileges. Migration installs all tables atomically.
-func (s *Store) Ready(ctx context.Context) error {
-	var installed bool
-	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('rhizome_admissions') IS NOT NULL`).Scan(&installed); err != nil {
-		return err
-	}
-	if !installed {
-		return errors.New("store: database schema is not installed")
-	}
-	return nil
-}
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, q: admission.New(pool)} }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
-}
-
-// Migrate serializes schema installation across processes using this database.
-func (s *Store) Migrate(ctx context.Context) error {
-	return s.begin(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7194287461841165529)`); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS rhizome_schema_migrations (version integer PRIMARY KEY)`); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `INSERT INTO rhizome_schema_migrations VALUES (1) ON CONFLICT DO NOTHING`)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		if err := senderlane.Install(ctx, tx); err != nil {
-			return fmt.Errorf("install sender lane: %w", err)
-		}
-		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
-			return fmt.Errorf("install schema version 1: %w", err)
-		}
-		return nil
-	})
 }
 
 type UploadConstraints struct {
@@ -93,26 +56,28 @@ type Upload struct {
 	Constraints                UploadConstraints
 }
 
-const uploadColumns = `id::text, client, coalesce(idempotency_key, ''), provider_id, service_url, retrieval_url,
-	coalesce(piece_cid, ''), piece_size`
-
 func (s *Store) CreateUpload(ctx context.Context, client, idempotencyKey string, providerID ProviderID, route ProviderRoute, constraints UploadConstraints) (Upload, error) {
 	if client == "" || providerID == "" || route.ServiceURL == "" || route.RetrievalURL == "" {
 		return Upload{}, fmt.Errorf("%w: client, provider and route are required", ErrInvalid)
 	}
-	upload, err := scanUpload(s.pool.QueryRow(ctx, `
-		INSERT INTO rhizome_uploads (client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size)
-		VALUES ($1, nullif($2, ''), $3, $4, $5, nullif($6, ''), $7)
-		ON CONFLICT (client, idempotency_key) DO NOTHING
-		RETURNING `+uploadColumns,
-		client, idempotencyKey, providerID, route.ServiceURL, route.RetrievalURL, constraints.PieceCID, constraints.Size))
+	var size pgtype.Int8
+	if constraints.Size != nil {
+		if *constraints.Size > math.MaxInt64 {
+			return Upload{}, fmt.Errorf("upload piece size %d exceeds PostgreSQL bigint", *constraints.Size)
+		}
+		size = pgtype.Int8{Int64: int64(*constraints.Size), Valid: true}
+	}
+	upload, err := readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
+		Client: client, IdempotencyKey: idempotencyKey, ProviderID: string(providerID),
+		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL,
+		PieceCid: constraints.PieceCID, PieceSize: size,
+	}))
 	if !errors.Is(err, ErrNotFound) {
 		return upload, err
 	}
 
 	// Use a new statement snapshot after a concurrent winner commits.
-	upload, err = scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadColumns+`
-		FROM rhizome_uploads WHERE client = $1 AND idempotency_key = $2`, client, idempotencyKey))
+	upload, err = readUpload(s.q.UploadByKey(ctx, admission.UploadByKeyParams{Client: client, IdempotencyKey: idempotencyKey}))
 	if err == nil && !upload.Constraints.equal(constraints) {
 		return Upload{}, ErrConflict
 	}
@@ -124,15 +89,24 @@ func (s *Store) GetUpload(ctx context.Context, client, id string) (Upload, error
 	if err := uid.Scan(id); err != nil {
 		return Upload{}, ErrNotFound
 	}
-	return scanUpload(s.pool.QueryRow(ctx, `SELECT `+uploadColumns+`
-		FROM rhizome_uploads WHERE client = $1 AND id = $2`, client, uid))
+	return readUpload(s.q.UploadByID(ctx, admission.UploadByIDParams{Client: client, ID: uid}))
 }
 
-func scanUpload(row pgx.Row) (Upload, error) {
-	var upload Upload
-	err := row.Scan(&upload.ID, &upload.Client, &upload.IdempotencyKey, &upload.ProviderID,
-		&upload.Route.ServiceURL, &upload.Route.RetrievalURL, &upload.Constraints.PieceCID, &upload.Constraints.Size)
-	return upload, notFound(err)
+func readUpload(row admission.Upload, err error) (Upload, error) {
+	if err != nil {
+		return Upload{}, notFound(err)
+	}
+	upload := Upload{
+		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
+		IdempotencyKey: row.IdempotencyKey.String,
+		Route:          ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl},
+		Constraints:    UploadConstraints{PieceCID: row.PieceCid.String},
+	}
+	if row.PieceSize.Valid {
+		size := uint64(row.PieceSize.Int64)
+		upload.Constraints.Size = &size
+	}
+	return upload, nil
 }
 
 func notFound(err error) error {

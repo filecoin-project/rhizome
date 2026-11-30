@@ -3,9 +3,10 @@ package store
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 
+	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/db/admission"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -32,37 +33,28 @@ type Membership struct {
 }
 
 func (s *Store) Membership(ctx context.Context, dataset, piece uint64) (Membership, error) {
-	var m Membership
-	err := s.pool.QueryRow(ctx, `SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url
-		FROM rhizome_admissions a
-		JOIN rhizome_receipts r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-		JOIN rhizome_entries e ON e.admission_id = a.id
-		JOIN rhizome_uploads u ON u.id = e.upload_id
-		WHERE r.success AND r.dataset_id = $1::text::numeric AND r.piece_ids[e.entry_index + 1] = $2
-		ORDER BY a.id LIMIT 1`, strconv.FormatUint(dataset, 10), strconv.FormatUint(piece, 10)).
-		Scan(&m.PieceCID, &m.ProviderID, &m.Route.ServiceURL, &m.Route.RetrievalURL)
-	return m, notFound(err)
+	row, err := s.q.Membership(ctx, admission.MembershipParams{
+		Dataset: db.NumericFromUint64(dataset), Piece: db.NumericFromUint64(piece),
+	})
+	return Membership{
+		PieceCID: row.PieceCid, ProviderID: ProviderID(row.ProviderID),
+		Route: ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl},
+	}, notFound(err)
 }
 
 // NextProvingDataset discovers current datasets in bounded, cyclic key order.
 // The cursor is only a scan hint; every dataset remains discoverable on takeover.
 func (s *Store) NextProvingDataset(ctx context.Context, providerID ProviderID, after uint64) (uint64, error) {
-	const next = `SELECT r.dataset_id::text
-		FROM rhizome_admissions a
-		JOIN rhizome_receipts r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-		WHERE r.success AND r.dataset_id > $1::text::numeric
-		  AND EXISTS (SELECT 1 FROM rhizome_entries e JOIN rhizome_uploads u ON u.id = e.upload_id
-		              WHERE e.admission_id = a.id AND u.provider_id = $2)
-		ORDER BY r.dataset_id LIMIT 1`
-	var id string
-	err := s.pool.QueryRow(ctx, next, strconv.FormatUint(after, 10), providerID).Scan(&id)
+	params := admission.NextProvingDatasetParams{AfterDataset: db.NumericFromUint64(after), ProviderID: string(providerID)}
+	id, err := s.q.NextProvingDataset(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) && after != 0 {
-		err = s.pool.QueryRow(ctx, next, "0", providerID).Scan(&id)
+		params.AfterDataset = db.NumericFromUint64(0)
+		id, err = s.q.NextProvingDataset(ctx, params)
 	}
 	if err != nil {
 		return 0, notFound(err)
 	}
-	return strconv.ParseUint(id, 10, 64)
+	return db.NumericToUint64(id)
 }
 
 // NextSourcePiece finds the next distinct accepted piece attributed to this
@@ -70,15 +62,11 @@ func (s *Store) NextProvingDataset(ctx context.Context, providerID ProviderID, a
 // accepted intent stays discoverable across restarts. A conclusive revert is
 // not new backend work. Already-issued operations reconcile independently.
 func (s *Store) NextSourcePiece(ctx context.Context, providerID ProviderID, after string) (string, error) {
-	const next = `SELECT e.piece_cid FROM rhizome_entries e
-		JOIN rhizome_uploads u ON u.id = e.upload_id
-		JOIN rhizome_admissions a ON a.id = e.admission_id
-		WHERE u.provider_id = $1 AND e.piece_cid > $2 AND a.state <> 'reverted'
-		ORDER BY e.piece_cid LIMIT 1`
-	var cid string
-	err := s.pool.QueryRow(ctx, next, providerID, after).Scan(&cid)
+	params := admission.NextSourcePieceParams{ProviderID: string(providerID), AfterPiece: after}
+	cid, err := s.q.NextSourcePiece(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) && after != "" {
-		err = s.pool.QueryRow(ctx, next, providerID, "").Scan(&cid)
+		params.AfterPiece = ""
+		cid, err = s.q.NextSourcePiece(ctx, params)
 	}
 	return cid, notFound(err)
 }

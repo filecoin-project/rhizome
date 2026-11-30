@@ -12,20 +12,17 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/backend"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
-	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/testdb"
 )
 
 func TestPostgresPlacementEvidence(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
-	if err := store.New(pools[0]).Migrate(ctx); err != nil {
+	if err := db.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	saved := fulfillmentstore.New(pools[0])
-	if err := saved.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
 
 	rpcServer := rpc.NewServer()
 	t.Cleanup(rpcServer.Stop)

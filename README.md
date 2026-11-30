@@ -18,9 +18,11 @@ Run the normal smoke first. `bash dev/smoke.sh RUN_DIR --reorg` then rewinds the
 
 For the fast loop, run `go test ./cmd/... ./internal/...`; set `TEST_DATABASE_URL` to a scratch PostgreSQL database to include the durable-work tests.
 
-The Kubernetes manifests in [`deploy/`](deploy/) run migrations separately from two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
+The Kubernetes manifests in [`deploy/`](deploy/) install the PostgreSQL baseline separately from the two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 
-If reusing an external PostgreSQL instance from an earlier spike revision, point Rhizome at a fresh dev database before running `rhizome migrate`. The spike does not upgrade existing databases in place.
+Rhizome installs one PostgreSQL baseline in the configured schema. If reusing an external PostgreSQL instance from an earlier spike revision, point Rhizome at a fresh dev database before running `rhizome migrate`; the spike does not upgrade existing databases in place.
+
+After changing the schema or named SQL queries under `internal/db`, run `go generate ./internal/db` and check in the generated Go files. The command runs a pinned sqlc version via Go.
 
 This profile is for public test fixtures of at most 64 KiB per piece. Rhizome fetches a full piece, verifies its PieceCID, and builds Merkle witnesses locally instead of using a Curio witness endpoint. The SDK still returns at client-facing inclusion; `/devnet/fulfillment` on the private admin port reports backend placements and Rhizome proof receipts separately. One Curio backend does not meet the production protection target. See the [production integration contracts](docs/design/execution-and-integrations.md).
 

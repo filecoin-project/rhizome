@@ -230,8 +230,8 @@ async function storedReceipt(hash) {
     'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'curio', '-d', 'rhizome', '-c', `
       SELECT json_build_object('id', id, 'state', state, 'nonce', sender_nonce::text,
           'blockHash', receipt_block_hash, 'history', (
-              SELECT count(*) FROM rhizome_receipts r WHERE r.admission_id = a.id))
-      FROM rhizome_admissions a WHERE lower(signed_hash) = '${hash.toLowerCase()}'`,
+              SELECT count(*) FROM receipts r WHERE r.admission_id = a.id))
+      FROM admissions a WHERE lower(signed_hash) = '${hash.toLowerCase()}'`,
   ], { timeout: 5000 })
   return stdout.trim() ? JSON.parse(stdout) : null
 }

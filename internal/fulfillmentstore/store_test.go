@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,8 +20,7 @@ func postgres(t *testing.T) (context.Context, *pgxpool.Pool, *Store, *store.Stor
 	ctx, pools := testdb.Postgres(t, 1)
 	pool := pools[0]
 	legacy, workflow := store.New(pool), New(pool)
-	checkError(t, legacy.Migrate(ctx), nil)
-	checkError(t, workflow.Migrate(ctx), nil)
+	checkError(t, db.Migrate(ctx, pool), nil)
 	return ctx, pool, workflow, legacy
 }
 
@@ -48,7 +48,7 @@ func TestPostgresLeaseTakeoverFencesStaleOwner(t *testing.T) {
 
 	record := must(first.Save(ctx, a, "backend/a", 0, []byte("creating")))(t)
 	// Expire via the database clock without sleeping or depending on scheduling.
-	_, err = pool.Exec(ctx, `UPDATE rhizome_fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, a.Scope)
+	_, err = pool.Exec(ctx, `UPDATE fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, a.Scope)
 	checkError(t, err, nil)
 	_, err = first.Save(ctx, a, "backend/a", record.Revision, []byte("expired phase"))
 	checkError(t, err, ErrLostLease)
@@ -84,7 +84,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	lease := must(db.Acquire(ctx, "devnet", time.Minute))(t)
 	call := store.Call{
 		ChainID: "314159", Sender: word("c", 40), Target: word("d", 40), Value: "0",
-		GasLimit: 100_000, Data: []byte{1, 2, 3},
+		GasLimit: math.MaxUint64, Data: []byte{1, 2, 3},
 	}
 	route := store.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public"}
 	upload := must(admissions.CreateUpload(ctx, "alice", "upload", "curio", route, store.UploadConstraints{}))(t)
@@ -128,7 +128,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 		t.Fatalf("reservation did not preserve exact proof preparation: %+v", pending)
 	}
 	differentGas := call
-	differentGas.GasLimit++
+	differentGas.GasLimit--
 	_, err = db.PrepareProof(ctx, lease, key, differentGas, expected)
 	checkError(t, err, ErrConflict)
 
@@ -138,7 +138,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 
 	// A replacement coordinator inherits the proof reservation. A stale
 	// coordinator must not be able to cancel it and unblock the admission.
-	_, err = pool.Exec(ctx, `UPDATE rhizome_fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, lease.Scope)
+	_, err = pool.Exec(ctx, `UPDATE fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, lease.Scope)
 	checkError(t, err, nil)
 	takeover := must(db.Acquire(ctx, lease.Scope, time.Minute))(t)
 	checkError(t, db.CancelProof(ctx, lease, key), ErrLostLease)
@@ -150,7 +150,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	checkError(t, err, store.ErrSenderBusy)
 
 	// Re-including a historical admission may not release the active proof.
-	_, err = pool.Exec(ctx, `UPDATE rhizome_admissions SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, first.ID)
+	_, err = pool.Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, first.ID)
 	checkError(t, err, nil)
 	recheck := must(admissions.ClaimDue(ctx, time.Hour))(t)
 	if recheck.ID != first.ID {
@@ -175,13 +175,17 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	wrongCancel := cancel
 	wrongCancel.Raw = []byte("different tx")
 	checkError(t, db.SaveProofCancellation(ctx, lease, key, wrongCancel), ErrConflict)
-	cancellationReceipt := ProofReceipt{TxHash: cancel.Hash, BlockHash: word("5", 64), BlockNumber: 111, Success: true, Raw: []byte("receipt")}
+	cancellationReceipt := ProofReceipt{TxHash: cancel.Hash, BlockHash: word("5", 64), BlockNumber: math.MaxUint64, Success: true, Raw: []byte("receipt")}
 	unmatched := cancellationReceipt
 	unmatched.TxHash = word("6", 64)
 	checkError(t, db.RecordProofReceipt(ctx, lease, key, unmatched), ErrInvalid)
 	checkError(t, db.RecordProofReceipt(ctx, lease, key, cancellationReceipt), nil)
+	wrongNumber := cancellationReceipt
+	wrongNumber.BlockNumber--
+	checkError(t, db.RecordProofReceipt(ctx, lease, key, wrongNumber), ErrConflict)
 	resolved := must(db.GetProof(ctx, lease.Scope, key))(t)
-	if resolved.Receipt == nil || resolved.Receipt.TxHash != cancel.Hash || !bytes.Equal(resolved.Receipt.Raw, cancellationReceipt.Raw) ||
+	if resolved.Receipt == nil || resolved.Receipt.TxHash != cancel.Hash || resolved.Receipt.BlockNumber != cancellationReceipt.BlockNumber ||
+		!bytes.Equal(resolved.Receipt.Raw, cancellationReceipt.Raw) ||
 		resolved.Signed == nil || !bytes.Equal(resolved.Signed.Raw, signed.Raw) ||
 		resolved.Cancellation == nil || !bytes.Equal(resolved.Cancellation.Raw, cancel.Raw) {
 		t.Fatalf("retained attempts or receipt changed after cancellation: %+v", resolved)
@@ -229,6 +233,19 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	must(db.PrepareProof(ctx, lease, finalKey, call, []byte("challenge=21")))(t)
 	if n := must(db.ReserveProofNonce(ctx, lease, finalKey, 10))(t); n != 13 {
 		t.Fatalf("reused nonce = %d; want 13 after unescaped action was dropped", n)
+	}
+	checkError(t, db.CancelProof(ctx, lease, finalKey), nil)
+	boundaryKey := "dataset/21/prove/22"
+	must(db.PrepareProof(ctx, lease, boundaryKey, call, expected))(t)
+	const lastNonce = math.MaxUint64 - 1
+	if n := must(db.ReserveProofNonce(ctx, lease, boundaryKey, lastNonce))(t); n != lastNonce {
+		t.Fatalf("boundary proof nonce = %d; want %d", n, uint64(lastNonce))
+	}
+	if n := must(db.ReserveProofNonce(ctx, lease, boundaryKey, 0))(t); n != lastNonce {
+		t.Fatalf("retained boundary proof nonce = %d; want %d", n, uint64(lastNonce))
+	}
+	if proof := must(db.GetProof(ctx, lease.Scope, boundaryKey))(t); proof.SenderNonce == nil || *proof.SenderNonce != lastNonce {
+		t.Fatalf("boundary proof nonce did not round-trip: %+v", proof)
 	}
 }
 
