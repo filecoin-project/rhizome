@@ -1,0 +1,3 @@
+# Share backend protection across client-facing deployments
+
+Rhizome can serve client datasets on multiple chains or FWSS deployments, but each Rhizome database is bound to [one backend deployment](../design/storage-model.md#reuse-compatibility). Clients on different deployments can share suitable placements for the same PieceCID instead of Rhizome buying a separate set of replicas per deployment, while their dataset memberships, proofs, and payment obligations stay separate. The trade-off is a shared dependency: a backend chain outage can delay new backend commitments and repair completion even for clients whose own chain is healthy.
