@@ -1,0 +1,225 @@
+// Package signerrpc serves the signing protocol for the disposable devnet.
+package signerrpc
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"mime"
+	"net/http"
+	"strings"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/filecoin-project/rhizome/internal/signerwire"
+)
+
+const (
+	DevnetChainID = 31415926
+	maxBodyBytes  = 1 << 20
+)
+
+var addPiecesSelector = crypto.Keccak256([]byte("addPieces(uint256,address,(bytes)[],bytes)"))[:4]
+
+type Config struct {
+	Sender, Verifier, FWSS common.Address
+	CleanupDepositWei      string // decimal attoFIL
+}
+
+// New returns an HTTP signer restricted to PDP AddPieces on the disposable
+// devnet. The configured sender must be the account of privateKey.
+func New(privateKey string, cfg Config) (http.Handler, error) {
+	key, err := crypto.HexToECDSA(strings.TrimPrefix(privateKey, "0x"))
+	if err != nil {
+		return nil, errors.New("invalid devnet signing key")
+	}
+	if cfg.Sender == (common.Address{}) || crypto.PubkeyToAddress(key.PublicKey) != cfg.Sender {
+		return nil, errors.New("devnet signing key does not match configured sender")
+	}
+	if cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) {
+		return nil, errors.New("devnet PDP and FWSS addresses must not be zero")
+	}
+	deposit, ok := new(big.Int).SetString(cfg.CleanupDepositWei, 10)
+	if !ok || deposit.Sign() <= 0 || deposit.BitLen() > 256 {
+		return nil, errors.New("RHIZOME_SIGNER_CLEANUP_DEPOSIT_WEI must be a positive decimal uint256")
+	}
+	return &handler{
+		key:            key,
+		signer:         types.NewLondonSigner(big.NewInt(DevnetChainID)),
+		verifier:       cfg.Verifier,
+		fwssWord:       common.BytesToHash(cfg.FWSS[:]),
+		cleanupDeposit: deposit,
+		scope:          signerwire.Scope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS},
+	}, nil
+}
+
+type handler struct {
+	key            *ecdsa.PrivateKey
+	signer         types.Signer
+	verifier       common.Address
+	fwssWord       common.Hash
+	scope          signerwire.Scope
+	cleanupDeposit *big.Int
+}
+
+type request struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type response struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		http.Error(w, "application/json required", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request body exceeds limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "could not read request body", http.StatusBadRequest)
+		return
+	}
+
+	res := response{Version: "2.0", ID: json.RawMessage("null")}
+	var req request
+	switch err := json.Unmarshal(body, &req); {
+	case err != nil:
+		var typeError *json.UnmarshalTypeError
+		if errors.As(err, &typeError) {
+			res.Error = &rpcError{-32600, "invalid request"}
+		} else {
+			res.Error = &rpcError{-32700, "parse error"}
+		}
+	case req.Version != "2.0" || req.Method == "" || !validID(req.ID):
+		res.Error = &rpcError{-32600, "invalid request"}
+	case len(req.ID) == 0:
+		// A notification cannot return a signature. Do not sign it.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		res.ID = req.ID
+		switch req.Method {
+		case signerwire.SignMethod:
+			if signed, failure := h.sign(req.Params); failure == nil {
+				res.Result = signed
+			} else {
+				res.Error = failure
+			}
+		case signerwire.InfoMethod:
+			var params []json.RawMessage
+			if len(req.Params) != 0 && (json.Unmarshal(req.Params, &params) != nil || len(params) != 0) {
+				res.Error = &rpcError{-32602, "expected no parameters"}
+			} else {
+				res.Result = h.scope
+			}
+		default:
+			res.Error = &rpcError{-32601, "method not found"}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func validID(id json.RawMessage) bool {
+	if len(id) == 0 {
+		return true
+	}
+	// Unmarshal already verified the JSON syntax. Only scalar IDs are allowed.
+	c := id[0]
+	return c == '"' || c == 'n' || c == '-' || ('0' <= c && c <= '9')
+}
+
+func (h *handler) sign(params json.RawMessage) (string, *rpcError) {
+	var args []string
+	if err := json.Unmarshal(params, &args); err != nil || len(args) != 2 {
+		return "", &rpcError{-32602, "expected unsigned transaction hex and chain ID hex"}
+	}
+	if chainID, err := hexutil.DecodeUint64(args[1]); err != nil || chainID != DevnetChainID {
+		return "", &rpcError{-32602, "chain ID is not the disposable devnet"}
+	}
+	raw, err := hexutil.Decode(args[0])
+	if err != nil {
+		return "", &rpcError{-32602, "invalid transaction hex"}
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(raw); err != nil || tx.Type() != types.DynamicFeeTxType {
+		return "", &rpcError{-32602, "expected an EIP-1559 transaction"}
+	}
+	if tx.ChainId().Cmp(h.signer.ChainID()) != 0 {
+		return "", &rpcError{-32602, "transaction chain ID is not the disposable devnet"}
+	}
+	if len(tx.AccessList()) != 0 {
+		return "", &rpcError{-32602, "transaction must have an empty access list"}
+	}
+	if tx.GasTipCapIntCmp(tx.GasFeeCap()) > 0 {
+		return "", &rpcError{-32602, "transaction tip must not exceed its fee cap"}
+	}
+	v, r, s := tx.RawSignatureValues()
+	if v.Sign() != 0 || r.Sign() != 0 || s.Sign() != 0 {
+		return "", &rpcError{-32602, "transaction must be unsigned"}
+	}
+	if to := tx.To(); to == nil || *to != h.verifier {
+		return "", &rpcError{-32602, "transaction must target the configured PDP verifier"}
+	}
+	if !h.permitsAddPieces(&tx) {
+		return "", &rpcError{-32602, "transaction does not match the permitted AddPieces call and value"}
+	}
+	signed, err := types.SignTx(&tx, h.signer, h.key)
+	if err != nil {
+		return "", &rpcError{-32603, "could not sign transaction"}
+	}
+	raw, err = signed.MarshalBinary()
+	if err != nil {
+		return "", &rpcError{-32603, "could not encode signed transaction"}
+	}
+	return hexutil.Encode(raw), nil
+}
+
+func (h *handler) permitsAddPieces(tx *types.Transaction) bool {
+	data := tx.Data()
+	const staticHeadBytes = 4 + 4*32
+	if len(data) < staticHeadBytes || !bytes.Equal(data[:4], addPiecesSelector) {
+		return false
+	}
+	// Only the static words govern payment and the choice of listener.
+	dataSetID := common.Hash(data[4:36])
+	listener := common.Hash(data[36:68])
+	if dataSetID == (common.Hash{}) {
+		return listener == h.fwssWord && tx.Value().Cmp(h.cleanupDeposit) == 0
+	}
+	return listener == (common.Hash{}) && tx.Value().Sign() == 0
+}

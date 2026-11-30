@@ -1,0 +1,59 @@
+# Before updating the Deployment, set the release digest here and in service.yaml.
+# The migration must be compatible with any replicas still serving. Provision
+# Secret rhizome-migration (key RHIZOME_DATABASE_URL) with a migration role for
+# the same external PostgreSQL database as the service, in the same namespace.
+# Both roles must use the same schema/search path. Grant the runtime role
+# schema usage and the table privileges needed by the service, not DDL.
+# Use kubectl in the workload namespace; create a new Job rather than applying
+# over a completed Job. Do not roll out if the migration fails.
+# Validate with: kubectl create --dry-run=server -f deploy/migrate.yaml
+# job=$(kubectl create -f deploy/migrate.yaml -o name) &&
+#   kubectl wait --for=condition=complete --timeout=4m "$job" &&
+#   kubectl apply -f deploy/service.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: rhizome-migrate-
+  labels:
+    app.kubernetes.io/name: rhizome
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rhizome
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: rhizome:devnet
+          args: [migrate]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: RHIZOME_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-migration
+                  key: RHIZOME_DATABASE_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

@@ -1,0 +1,311 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func postgres(t *testing.T) (context.Context, *Store, *Store) {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	t.Cleanup(cancel)
+	admin := must(pgxpool.New(ctx, url))(t)
+	t.Cleanup(admin.Close)
+	name := pgx.Identifier{"rhizome_test_" + strings.ToLower(rand.Text())}.Sanitize()
+	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(ctx, `DROP SCHEMA `+name+` CASCADE`); err != nil {
+			t.Error(err)
+		}
+	})
+	config := must(pgxpool.ParseConfig(url))(t)
+	config.ConnConfig.RuntimeParams["search_path"] = name
+	first := must(pgxpool.NewWithConfig(ctx, config.Copy()))(t)
+	t.Cleanup(first.Close)
+	second := must(pgxpool.NewWithConfig(ctx, config.Copy()))(t)
+	t.Cleanup(second.Close)
+	s1, s2 := New(first), New(second)
+	if err := s1.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, s1, s2
+}
+
+func must[T any](value T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+}
+
+func requireError(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("error = %v; want %v", got, want)
+	}
+}
+
+func TestPostgresUploadIdempotency(t *testing.T) {
+	ctx, one, two := postgres(t)
+	binding := []byte("size=128&cid=piece")
+	start := make(chan struct{})
+	type result struct {
+		upload Upload
+		err    error
+	}
+	results := make(chan result, 2)
+	for store, provider := range map[*Store]string{one: "provider-A", two: "provider-B"} {
+		go func() {
+			<-start
+			u, err := store.CreateUpload(ctx, "alice", "key", provider, binding)
+			results <- result{u, err}
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.upload.ID != b.upload.ID || a.upload.Provider != b.upload.Provider {
+		t.Fatalf("uploads do not replay one retained route: %+v, %+v", a, b)
+	}
+	_, err := two.CreateUpload(ctx, "alice", "key", "provider-C", []byte("size=129&cid=piece"))
+	requireError(t, err, ErrConflict)
+	_, err = two.GetUpload(ctx, "bob", a.upload.ID)
+	requireError(t, err, ErrNotFound)
+	bob := must(two.CreateUpload(ctx, "bob", "key", "provider-C", binding))(t)
+	if bob.ID == a.upload.ID || bob.Provider != "provider-C" {
+		t.Fatalf("client-scoped key returned another client's route: %+v", bob)
+	}
+	u := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	v := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	if u.ID == v.ID {
+		t.Fatal("independent requests without an idempotency key reused an upload ID")
+	}
+}
+
+func acceptance(upload Upload, nonce string) Acceptance {
+	return Acceptance{
+		Client:               upload.Client,
+		ClientDatasetID:      "54",
+		RoutedDatasetID:      "21",
+		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
+		PreflightBlockNumber: 98,
+		AddNonce: NonceKey{
+			ChainID: "314159",
+			FWSS:    "0x" + strings.Repeat("a", 40),
+			Payer:   "0x" + strings.Repeat("b", 40),
+			Nonce:   nonce,
+		},
+		Binding: []byte("authorized meaning for nonce " + nonce),
+		Entries: []Entry{{UploadID: upload.ID, PieceCID: "piece-a"}, {UploadID: upload.ID, PieceCID: "piece-b"}, {UploadID: upload.ID, PieceCID: "piece-a"}},
+		Call: Call{
+			ChainID:  "314159",
+			Sender:   "0x" + strings.Repeat("c", 40),
+			Target:   "0x" + strings.Repeat("d", 40),
+			Value:    "0",
+			GasLimit: 100_000,
+			Data:     []byte{1, 2, 3, 4},
+		},
+	}
+}
+
+func withCreate(a Acceptance, nonce string) Acceptance {
+	key := a.AddNonce
+	key.Nonce = nonce
+	a.CreateNonce = &key
+	a.ClientDatasetID = nonce
+	a.RoutedDatasetID = ""
+	return a
+}
+
+func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
+	ctx, one, two := postgres(t)
+	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	a := withCreate(acceptance(upload, "11"), "10")
+	b := withCreate(acceptance(upload, "10"), "11")
+	start := make(chan struct{})
+	type result struct {
+		admission Admission
+		err       error
+	}
+	results := make(chan result, 2)
+	for store, input := range map[*Store]Acceptance{one: a, two: b} {
+		go func() {
+			<-start
+			accepted, err := store.Accept(ctx, input)
+			results <- result{accepted, err}
+		}()
+	}
+	close(start)
+	winner, loser := <-results, <-results
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	requireError(t, winner.err, nil)
+	requireError(t, loser.err, ErrConflict)
+	accepted := winner.admission
+	created := must(two.FindByNonce(ctx, *accepted.CreateNonce))(t)
+	added := must(two.FindByNonce(ctx, accepted.AddNonce))(t)
+	if created.ID != accepted.ID || added.ID != accepted.ID {
+		t.Fatalf("add and create claims have different owners: %q and %q", added.ID, created.ID)
+	}
+
+	// Equivalent authorization transport must never replace the first exact call
+	// or reuse one entry for the repeated PieceCID.
+	alternative := must(two.CreateUpload(ctx, "alice", "", "provider-B", nil))(t)
+	retry := accepted.Acceptance
+	retry.Call.Data = []byte{9, 8, 7, 6}
+	retry.Call.GasLimit++
+	retry.PreflightBlockNumber++
+	retry.PreflightBlockHash = "0x" + strings.Repeat("d", 64)
+	retry.Entries = append([]Entry(nil), retry.Entries...)
+	for i := range retry.Entries {
+		retry.Entries[i].UploadID = alternative.ID
+	}
+	replayed := must(two.Accept(ctx, retry))(t)
+	if replayed.ID != accepted.ID || !bytes.Equal(replayed.Call.Data, a.Call.Data) ||
+		replayed.Call.GasLimit != a.Call.GasLimit || replayed.PreflightBlockHash != a.PreflightBlockHash ||
+		replayed.PreflightBlockNumber != a.PreflightBlockNumber || !reflect.DeepEqual(replayed.Entries, a.Entries) {
+		t.Fatalf("replay changed the accepted call, view, or ordered entries: %+v", replayed)
+	}
+	retry.Entries[0], retry.Entries[1] = retry.Entries[1], retry.Entries[0]
+	_, err := two.LookupAcceptance(ctx, retry)
+	requireError(t, err, ErrConflict)
+
+	// The loser of a later create nonce collision must not consume its free add nonce.
+	collision := withCreate(acceptance(upload, "9"), accepted.CreateNonce.Nonce)
+	_, err = two.Accept(ctx, collision)
+	requireError(t, err, ErrConflict)
+	_, err = two.FindByNonce(ctx, collision.AddNonce)
+	requireError(t, err, ErrNotFound)
+
+	bob := must(two.CreateUpload(ctx, "bob", "", "provider-A", nil))(t)
+	wrongSource := withCreate(acceptance(upload, "13"), "14")
+	wrongSource.Entries[1].UploadID = bob.ID
+	_, err = one.Accept(ctx, wrongSource)
+	requireError(t, err, ErrNotFound)
+	wrongSource.Entries[1].UploadID = upload.ID
+	must(two.Accept(ctx, wrongSource))(t)
+}
+
+func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
+	ctx, one, two := postgres(t)
+	upload := must(one.CreateUpload(ctx, "alice", "", "provider-A", nil))(t)
+	a := must(one.Accept(ctx, acceptance(upload, "81")))(t)
+	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
+		t.Fatalf("unpublished admission returned hash %q", hash)
+	}
+	first := must(one.ClaimDue(ctx, time.Minute))(t)
+	nonce := must(one.ReserveNonce(ctx, first, 7))(t)
+	if first.ID != a.ID || nonce != 7 {
+		t.Fatalf("unexpected first reservation: claim %q nonce %d", first.ID, nonce)
+	}
+	signed := SignedTx{Hash: "0x" + strings.Repeat("e", 64), Raw: []byte{0xfa, 0xce}}
+	requireError(t, one.SaveSigned(ctx, first, signed), nil)
+	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != signed.Hash {
+		t.Fatalf("retained first hash = %q, want %q", hash, signed.Hash)
+	}
+	byHash := must(two.GetByHash(ctx, signed.Hash))(t)
+	if byHash.State != StateSigned || !reflect.DeepEqual(byHash.Signed, &signed) {
+		t.Fatalf("signed response alias not recoverable before broadcast: %+v", byHash)
+	}
+	_, err := one.pool.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
+	requireError(t, err, nil)
+	requireError(t, one.MarkSubmitted(ctx, first, 0), ErrLostClaim)
+	takeover := must(two.ClaimDue(ctx, time.Minute))(t)
+	if takeover.ID != a.ID || takeover.Generation <= first.Generation || !reflect.DeepEqual(takeover.Signed, &signed) ||
+		takeover.SenderNonce == nil || *takeover.SenderNonce != nonce {
+		t.Fatalf("takeover lost durable assignment or bytes: %+v", takeover)
+	}
+	requireError(t, one.SaveSigned(ctx, first, signed), ErrLostClaim)
+	requireError(t, two.SaveSigned(ctx, takeover, SignedTx{Hash: signed.Hash, Raw: []byte{0xff}}), ErrConflict)
+
+	b := must(one.Accept(ctx, acceptance(upload, "82")))(t)
+	second := must(one.ClaimDue(ctx, time.Minute))(t)
+	if second.ID != b.ID {
+		t.Fatalf("claim = %q, want independent work %q", second.ID, b.ID)
+	}
+	_, err = one.ReserveNonce(ctx, second, 8)
+	requireError(t, err, ErrSenderBusy)
+	requireError(t, one.Retry(ctx, second, 0), nil)
+
+	receipt := Receipt{BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
+		DatasetID: "21", PieceIDs: []string{"500", "501", "502"}, Raw: []byte("attributed receipt")}
+	wrongRoute := receipt
+	wrongRoute.DatasetID = "22"
+	requireError(t, two.RecordReceipt(ctx, takeover, wrongRoute, time.Hour), ErrInvalid)
+	requireError(t, two.RecordReceipt(ctx, takeover, receipt, time.Hour), nil)
+	confirmed := must(one.GetByHash(ctx, signed.Hash))(t)
+	if confirmed.State != StateConfirmed || !reflect.DeepEqual(confirmed.Receipt, &receipt) {
+		t.Fatalf("status lost the receipt or ordered piece IDs: %+v", confirmed)
+	}
+	second = must(one.ClaimDue(ctx, time.Minute))(t)
+	if next := must(one.ReserveNonce(ctx, second, 7))(t); second.ID != b.ID || next != 8 {
+		t.Fatalf("stale chain read reused an earlier nonce: claim %q nonce %d", second.ID, next)
+	}
+
+	_, err = one.pool.Exec(ctx, `UPDATE rhizome_admissions SET due_at = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
+	requireError(t, err, nil)
+	if age := must(two.OldestDue(ctx))(t); age != 0 {
+		t.Fatalf("oldest unresolved work includes settled receipt rechecks: age = %s", age)
+	}
+	old := must(two.ClaimDue(ctx, time.Minute))(t)
+	conflicting := receipt
+	conflicting.PieceIDs = []string{"501", "502", "503"}
+	requireError(t, two.RecordReceipt(ctx, old, conflicting, time.Hour), ErrConflict)
+	requireError(t, two.ClearReceipt(ctx, old, 0), nil)
+	old = must(two.ClaimDue(ctx, time.Minute))(t)
+	if old.ID != a.ID || old.Receipt != nil || old.State != StateSubmitted || !reflect.DeepEqual(old.Signed, &signed) {
+		t.Fatalf("orphaned outcome lost original replay identity: %+v", old)
+	}
+	if replayNonce := must(two.ReserveNonce(ctx, old, 8))(t); replayNonce != nonce {
+		t.Fatalf("orphaned transaction was assigned nonce %d, want original %d", replayNonce, nonce)
+	}
+	reincluded := receipt
+	reincluded.BlockHash = "0x" + strings.Repeat("2", 64)
+	reincluded.BlockNumber++
+	requireError(t, two.RecordReceipt(ctx, old, reincluded, time.Hour), nil)
+	c := must(two.Accept(ctx, acceptance(upload, "83")))(t)
+	third := must(two.ClaimDue(ctx, time.Minute))(t)
+	if third.ID != c.ID {
+		t.Fatalf("claim = %q, want third admission %q", third.ID, c.ID)
+	}
+	_, err = two.ReserveNonce(ctx, third, 9)
+	requireError(t, err, ErrSenderBusy)
+
+	signedB := SignedTx{Hash: "0x" + strings.Repeat("f", 64), Raw: []byte{0xfa, 0xcf}}
+	requireError(t, one.SaveSigned(ctx, second, signedB), nil)
+	requireError(t, one.MarkSubmitted(ctx, second, 0), nil)
+	second = must(two.ClaimDue(ctx, time.Minute))(t)
+	if second.ID != b.ID || second.State != StateSubmitted {
+		t.Fatalf("submitted transaction did not remain due for reconciliation: %+v", second)
+	}
+	reverted := Receipt{BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
+	requireError(t, two.RecordReceipt(ctx, second, reverted, time.Hour), nil)
+	failed := must(one.GetByHash(ctx, signedB.Hash))(t)
+	if failed.State != StateReverted || failed.Receipt == nil || failed.Receipt.Success || failed.Receipt.BlockHash != reverted.BlockHash {
+		t.Fatalf("reverted receipt was not retained: %+v", failed)
+	}
+	if next := must(two.ReserveNonce(ctx, third, 8))(t); next != 9 {
+		t.Fatalf("reverted transaction did not consume sender nonce: got %d, want 9", next)
+	}
+}

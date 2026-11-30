@@ -1,0 +1,197 @@
+# Disposable devnet only. Use a namespace with NetworkPolicy enforcement.
+# Set image to the same release digest as migrate.yaml and run that Job first.
+# Provision ConfigMap rhizome-devnet and Secrets rhizome-runtime and rhizome-signer
+# in the workload namespace, using the keys below. None are generated here.
+# When changing ConfigMap or Secret values, restart the Deployment to reload them.
+# For a schema-only check without a cluster:
+# go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict deploy/migrate.yaml deploy/service.yaml
+# Validate with: kubectl apply --dry-run=server -f deploy/service.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rhizome
+  labels:
+    app.kubernetes.io/name: rhizome
+    app.kubernetes.io/component: service
+spec:
+  replicas: 2
+  minReadySeconds: 5
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rhizome
+      app.kubernetes.io/component: service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rhizome
+        app.kubernetes.io/component: service
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rhizome
+              app.kubernetes.io/component: service
+      containers:
+        - name: rhizome
+          image: rhizome:devnet
+          args: [serve]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: api
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          env:
+            - name: RHIZOME_MODE
+              value: devnet
+            - name: RHIZOME_CHAIN_ID
+              value: "31415926"
+            - name: RHIZOME_HTTP_ADDR
+              value: ":8080"
+            - name: RHIZOME_ADMIN_ADDR
+              value: ":9090"
+            - name: RHIZOME_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-runtime
+                  key: RHIZOME_DATABASE_URL
+            - name: RHIZOME_RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-runtime
+                  key: RHIZOME_RPC_URL
+            - name: RHIZOME_CLIENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-runtime
+                  key: RHIZOME_CLIENT_TOKEN
+            - name: RHIZOME_SIGNER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-signer
+                  key: RHIZOME_SIGNER_URL
+            - name: RHIZOME_FWSS_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_FWSS_ADDRESS
+            - name: RHIZOME_PDP_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_PDP_ADDRESS
+            - name: RHIZOME_SENDER_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_SENDER_ADDRESS
+            - name: RHIZOME_PAYEE_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_PAYEE_ADDRESS
+            - name: RHIZOME_CLIENT_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_CLIENT_ADDRESS
+            - name: RHIZOME_CURIO_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_CURIO_SERVICE_URL
+            - name: RHIZOME_CURIO_RETRIEVAL_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_CURIO_RETRIEVAL_URL
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: admin
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 3
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rhizome
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rhizome
+    app.kubernetes.io/component: service
+  ports:
+    - name: api
+      port: 8080
+      targetPort: api
+---
+# Do not publish admin through a Service or ingress. Configure the private
+# scraper to discover these Pods and scrape port admin at /metrics. Customize
+# the trusted namespace below if the scraper is not in namespace monitoring.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rhizome-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rhizome
+      app.kubernetes.io/component: service
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: api
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: admin
+          protocol: TCP
