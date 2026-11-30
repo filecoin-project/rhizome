@@ -170,7 +170,8 @@ func (a *Adapter) AuthorizeReplay(req Request, retainedClientDataSetID *big.Int)
 	auth.ClientDataSetID = new(big.Int).Set(clientID)
 	// The two typed hashes commit to ordered contents and the exact metadata
 	// shape. Add the unsigned routing/authentication facts and an explicit version.
-	setWord := uintWord(setID)
+	var setWord [32]byte
+	setID.FillBytes(setWord[:])
 	auth.Binding = crypto.Keccak256([]byte("rhizome:legacy-fwss-commit:v1"), a.domain[:], a.cfg.Verifier[:], a.cfg.Sender[:], a.cfg.Payee[:], req.Payer[:], setWord[:], createHash[:], addHash[:])
 	return auth, nil
 }

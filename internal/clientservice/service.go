@@ -311,11 +311,11 @@ func (a *service) waitHash(ctx context.Context, op store.Admission) (string, err
 	}
 }
 
-func (a *service) status(ctx context.Context, token, hash string) (store.Admission, error) {
+func (a *service) status(ctx context.Context, token, hash string) (store.AdmissionStatus, error) {
 	if err := a.authenticate(token); err != nil {
-		return store.Admission{}, err
+		return store.AdmissionStatus{}, err
 	}
-	op, err := a.db.GetByHash(ctx, hash)
+	op, err := a.db.StatusByHash(ctx, hash)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && op.Client != a.client) {
 		return op, apiError(http.StatusNotFound, "operation not found")
 	}
@@ -330,19 +330,16 @@ func (a *service) CreateStatus(ctx context.Context, token, hash string) (pdphttp
 	if err != nil {
 		return pdphttp.CreateStatus{}, err
 	}
-	if op.CreateNonce == nil {
+	if !op.Create {
 		return pdphttp.CreateStatus{}, apiError(http.StatusNotFound, "operation not found")
 	}
-	out := pdphttp.CreateStatus{CreateMessageHash: op.Signed.Hash, Service: "rhizome", TxStatus: statusName(op)}
-	if receipt := op.Receipt; receipt != nil {
-		out.OK = &receipt.Success
-		if receipt.Success {
-			id, pieces, err := includedIDs(receipt)
-			if err != nil {
-				return out, err
-			}
-			out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, &id, pieces, op.Signed.Hash
+	out := pdphttp.CreateStatus{CreateMessageHash: op.Hash, Service: "rhizome", TxStatus: statusName(op.Success), OK: op.Success}
+	if op.Success != nil && *op.Success {
+		id, pieces, err := includedIDs(op.DatasetID, op.PieceIDs)
+		if err != nil {
+			return out, err
 		}
+		out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, &id, pieces, op.Hash
 	}
 	return out, nil
 }
@@ -352,30 +349,27 @@ func (a *service) AddStatus(ctx context.Context, token string, dataset uint64, h
 	if err != nil {
 		return pdphttp.AddStatus{}, err
 	}
-	if op.CreateNonce != nil || op.RoutedDatasetID != strconv.FormatUint(dataset, 10) {
+	if op.Create || op.RoutedDatasetID != strconv.FormatUint(dataset, 10) {
 		return pdphttp.AddStatus{}, apiError(http.StatusNotFound, "operation not found")
 	}
-	out := pdphttp.AddStatus{TxHash: op.Signed.Hash, DataSetID: dataset, PieceCount: len(op.Entries), TxStatus: statusName(op)}
-	if receipt := op.Receipt; receipt != nil {
-		out.AddMessageOK = &receipt.Success
-		if receipt.Success {
-			_, pieces, err := includedIDs(receipt)
-			if err != nil {
-				return out, err
-			}
-			out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, pieces, op.Signed.Hash
+	out := pdphttp.AddStatus{TxHash: op.Hash, DataSetID: dataset, PieceCount: op.PieceCount, TxStatus: statusName(op.Success), AddMessageOK: op.Success}
+	if op.Success != nil && *op.Success {
+		_, pieces, err := includedIDs(op.DatasetID, op.PieceIDs)
+		if err != nil {
+			return out, err
 		}
+		out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, pieces, op.Hash
 	}
 	return out, nil
 }
 
-func includedIDs(receipt *store.Receipt) (uint64, []uint64, error) {
-	id, err := strconv.ParseUint(receipt.DatasetID, 10, 64)
+func includedIDs(datasetID string, pieceIDs []string) (uint64, []uint64, error) {
+	id, err := strconv.ParseUint(datasetID, 10, 64)
 	if err != nil {
 		return 0, nil, err
 	}
-	pieces := make([]uint64, len(receipt.PieceIDs))
-	for i, value := range receipt.PieceIDs {
+	pieces := make([]uint64, len(pieceIDs))
+	for i, value := range pieceIDs {
 		pieces[i], err = strconv.ParseUint(value, 10, 64)
 		if err != nil {
 			return 0, nil, err
@@ -384,9 +378,9 @@ func includedIDs(receipt *store.Receipt) (uint64, []uint64, error) {
 	return id, pieces, nil
 }
 
-func statusName(op store.Admission) string {
-	if op.Receipt != nil {
-		if op.Receipt.Success {
+func statusName(success *bool) string {
+	if success != nil {
+		if *success {
 			return "confirmed"
 		}
 		return "failed"

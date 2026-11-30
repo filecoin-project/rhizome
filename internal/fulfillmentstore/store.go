@@ -2,7 +2,6 @@
 package fulfillmentstore
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"errors"
@@ -213,85 +212,8 @@ func (s *Store) Save(ctx context.Context, lease Lease, key string, expectedRevis
 	return Record{Revision: revision, Value: value}, nil
 }
 
-type Action struct {
-	Key, Kind       string
-	Request, Result []byte
-}
-
 type querier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func readAction(ctx context.Context, q querier, scope, key string) (Action, error) {
-	a := Action{Key: key}
-	err := q.QueryRow(ctx, `SELECT kind, request, result FROM rhizome_fulfillment_actions WHERE scope = $1 AND key = $2`,
-		scope, key).Scan(&a.Kind, &a.Request, &a.Result)
-	if err != nil {
-		return Action{}, noRows(err, ErrNotFound)
-	}
-	return a, nil
-}
-
-func (s *Store) GetAction(ctx context.Context, scope, key string) (Action, error) {
-	return readAction(ctx, s.pool, scope, key)
-}
-
-// PrepareAction saves the immutable outbound request before it may be issued.
-func (s *Store) PrepareAction(ctx context.Context, lease Lease, key, kind string, request []byte) (Action, error) {
-	if key == "" || kind == "" || request == nil {
-		return Action{}, ErrInvalid
-	}
-	var saved Action
-	err := s.withLease(ctx, lease, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO rhizome_fulfillment_actions (scope, key, kind, request)
-			VALUES ($1, $2, $3, $4) ON CONFLICT (scope, key) DO NOTHING`, lease.Scope, key, kind, request)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 0 {
-			saved = Action{Key: key, Kind: kind, Request: request}
-			return nil
-		}
-		saved, err = readAction(ctx, tx, lease.Scope, key)
-		if err == nil && (saved.Kind != kind || !bytes.Equal(saved.Request, request)) {
-			return ErrConflict
-		}
-		return err
-	})
-	if err != nil {
-		return Action{}, err
-	}
-	return saved, nil
-}
-
-// CompleteAction matches the exact durable request and checkpoints its first result.
-func (s *Store) CompleteAction(ctx context.Context, lease Lease, key string, request, result []byte) (Action, error) {
-	if key == "" || request == nil || result == nil {
-		return Action{}, ErrInvalid
-	}
-	var saved Action
-	err := s.withLease(ctx, lease, func(tx pgx.Tx) error {
-		var kind string
-		err := tx.QueryRow(ctx, `UPDATE rhizome_fulfillment_actions SET result = $4
-			WHERE scope = $1 AND key = $2 AND request = $3 AND result IS NULL RETURNING kind`,
-			lease.Scope, key, request, result).Scan(&kind)
-		if err == nil {
-			saved = Action{Key: key, Kind: kind, Request: request, Result: result}
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		saved, err = readAction(ctx, tx, lease.Scope, key)
-		if err == nil && (!bytes.Equal(saved.Request, request) || !bytes.Equal(saved.Result, result)) {
-			return ErrConflict
-		}
-		return err
-	})
-	if err != nil {
-		return Action{}, err
-	}
-	return saved, nil
 }
 
 func noRows(err, substitute error) error {

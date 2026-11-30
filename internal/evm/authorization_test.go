@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 )
 
 const (
@@ -56,7 +57,7 @@ func sdkAppend(t *testing.T, cfg Config) Request {
 
 func TestSynapseLegacyAuthorizations(t *testing.T) {
 	cfg := fixtureConfig()
-	a := &Adapter{cfg: cfg, domain: hashDomain(cfg.ChainID, cfg.FWSS)}
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
 	auth, err := a.AuthorizeReplay(combined, nil)
 	if err != nil {

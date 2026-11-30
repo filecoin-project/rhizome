@@ -41,43 +41,23 @@ func checkError(t *testing.T, got, want error) {
 	}
 }
 
-func TestPostgresLeaseTakeoverKeepsExactProviderRequest(t *testing.T) {
+func TestPostgresLeaseTakeoverFencesStaleOwner(t *testing.T) {
 	ctx, pool, first, _ := postgres(t)
 	second := New(pool)
 	a := must(first.Acquire(ctx, "devnet", time.Minute))(t)
 	_, err := second.Acquire(ctx, a.Scope, time.Minute)
 	checkError(t, err, ErrLeaseHeld)
 
-	request := []byte(`{"clientRequestID":"stable-create", "piece":"piece-a"}`)
-	key := "backend/a/create"
-	must(first.PrepareAction(ctx, a, key, "create", request))(t)
 	record := must(first.Save(ctx, a, "backend/a", 0, []byte("creating")))(t)
 	// Expire via the database clock without sleeping or depending on scheduling.
 	_, err = pool.Exec(ctx, `UPDATE rhizome_fulfillment_leases SET lease_until = clock_timestamp() WHERE scope = $1`, a.Scope)
 	checkError(t, err, nil)
-	_, err = first.CompleteAction(ctx, a, key, request, []byte("stale result"))
+	_, err = first.Save(ctx, a, "backend/a", record.Revision, []byte("expired phase"))
 	checkError(t, err, ErrLostLease)
 	b := must(second.Acquire(ctx, a.Scope, time.Minute))(t)
 	_, err = first.Save(ctx, a, "backend/a", record.Revision, []byte("stale phase"))
 	checkError(t, err, ErrLostLease)
 	checkError(t, first.Release(ctx, a), ErrLostLease)
-
-	saved := must(second.GetAction(ctx, b.Scope, key))(t)
-	if !bytes.Equal(saved.Request, request) || saved.Result != nil {
-		t.Fatalf("pending request changed across lease acquisition: %+v", saved)
-	}
-	changed := []byte(`{"clientRequestID":"stable-create", "piece":"piece-b"}`)
-	_, err = second.PrepareAction(ctx, b, key, "create", changed)
-	checkError(t, err, ErrConflict)
-	_, err = second.CompleteAction(ctx, b, key, changed, []byte("wrong action"))
-	checkError(t, err, ErrConflict)
-	result := []byte(`{"curioDataSetId":15}`)
-	must(second.CompleteAction(ctx, b, key, request, result))(t)
-	_, err = second.CompleteAction(ctx, b, key, request, []byte("other outcome"))
-	checkError(t, err, ErrConflict)
-	if saved := must(second.GetAction(ctx, b.Scope, key))(t); !bytes.Equal(saved.Result, result) {
-		t.Fatalf("committed result = %s; want %s", saved.Result, result)
-	}
 
 	must(second.Save(ctx, b, "backend/a", record.Revision, []byte("created")))(t)
 	_, err = second.Save(ctx, b, "backend/a", record.Revision, []byte("lost update"))

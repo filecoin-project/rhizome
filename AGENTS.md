@@ -1,5 +1,6 @@
 # Working on Rhizome
 
+- Rhizome is not deployed anywhere yet. Backward compatibility is not required: change APIs, schemas, and durable formats in place, update all callers, and recreate disposable dev databases rather than adding upgrade migrations or compatibility shims. This does not relax recovery guarantees within the current version.
 - Start with the [architecture](docs/architecture.md), [design index](docs/design/README.md), and [glossary](GLOSSARY.md). Use **Rhizome** for the project and **MSP** for the provider role.
 - Use the bundled [domain modeling skill](.agents/skills/domain-modeling/SKILL.md) when defining domain terms, editing the glossary, or recording architecture decisions.
 - Keep each contract in its owning document under `docs/design/`. Link to that contract instead of copying it. Distinguish agreed direction, unresolved design, and behavior verified against an upstream dependency. Keep source citations pinned to the revision reviewed.

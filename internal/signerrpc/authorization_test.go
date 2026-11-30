@@ -63,6 +63,34 @@ func TestSignBackendAuthorization(t *testing.T) {
 	requireFWSSSignature(t, cfg, "AddPieces", addMessage, addSig)
 }
 
+func TestAddHashUsesExplicitMetadataIndices(t *testing.T) {
+	// Scope validation rejects non-positional indices, but the typed hash must
+	// commit to the supplied indices, in array order, without imposing policy.
+	const wideIndex = 1<<32 + 3
+	clientID := new(big.Int).Lsh(big.NewInt(1), 255)
+	piece := testPiece(0x11)
+	req := signerwire.AddPieces{
+		ClientDataSetID: (*hexutil.Big)(clientID), Nonce: testID(92),
+		PieceData:     []hexutil.Bytes{piece},
+		PieceMetadata: []signerwire.PieceMetadata{{PieceIndex: wideIndex}, {PieceIndex: 1}},
+	}
+	typed := fwssTypedData(Config{}, "AddPieces", apitypes.TypedDataMessage{
+		"clientDataSetId": clientID, "nonce": big.NewInt(92),
+		"pieceData": []apitypes.TypedDataMessage{{"data": []byte(piece)}},
+		"pieceMetadata": []apitypes.TypedDataMessage{
+			{"pieceIndex": big.NewInt(wideIndex), "metadata": []apitypes.TypedDataMessage{}},
+			{"pieceIndex": big.NewInt(1), "metadata": []apitypes.TypedDataMessage{}},
+		},
+	})
+	want, err := typed.HashStruct(typed.PrimaryType, typed.Message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := addHash(req); got != common.BytesToHash(want) {
+		t.Fatalf("AddPieces struct hash = %s, want %x", got, want)
+	}
+}
+
 func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 	h, cfg := newTestSigner(t)
 	signer := dialTestSigner(t, h)
@@ -148,8 +176,7 @@ func testPiece(root byte) hexutil.Bytes {
 	return piece
 }
 
-func requireFWSSSignature(t *testing.T, cfg Config, primary string, message apitypes.TypedDataMessage, signature []byte) {
-	t.Helper()
+func fwssTypedData(cfg Config, primary string, message apitypes.TypedDataMessage) apitypes.TypedData {
 	domain := apitypes.TypedDataDomain{
 		Name: "FilecoinWarmStorageService", Version: "1", ChainId: math.NewHexOrDecimal256(31415926),
 		VerifyingContract: cfg.FWSS.Hex(),
@@ -162,7 +189,12 @@ func requireFWSSSignature(t *testing.T, cfg Config, primary string, message apit
 		"CreateDataSet": {{Name: "clientDataSetId", Type: "uint256"}, {Name: "payee", Type: "address"}, {Name: "metadata", Type: "MetadataEntry[]"}},
 		"AddPieces":     {{Name: "clientDataSetId", Type: "uint256"}, {Name: "nonce", Type: "uint256"}, {Name: "pieceData", Type: "Cid[]"}, {Name: "pieceMetadata", Type: "PieceMetadata[]"}},
 	}
-	digest, _, err := apitypes.TypedDataAndHash(apitypes.TypedData{Types: schema, PrimaryType: primary, Domain: domain, Message: message})
+	return apitypes.TypedData{Types: schema, PrimaryType: primary, Domain: domain, Message: message}
+}
+
+func requireFWSSSignature(t *testing.T, cfg Config, primary string, message apitypes.TypedDataMessage, signature []byte) {
+	t.Helper()
+	digest, _, err := apitypes.TypedDataAndHash(fwssTypedData(cfg, primary, message))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 )
 
 var (
@@ -55,7 +56,7 @@ func New(cfg Config, client RPC, signer Signer) (*Adapter, error) {
 		return nil, errors.New("EVM client and transaction signer are required")
 	}
 	cfg.ChainID = new(big.Int).Set(cfg.ChainID)
-	return &Adapter{cfg: cfg, domain: hashDomain(cfg.ChainID, cfg.FWSS), client: client, signer: signer}, nil
+	return &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS), client: client, signer: signer}, nil
 }
 
 func Dial(ctx context.Context, url string, cfg Config, signer Signer) (*Adapter, error) {

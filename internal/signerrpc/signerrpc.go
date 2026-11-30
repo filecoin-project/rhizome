@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
 
@@ -59,11 +60,12 @@ func New(privateKey string, cfg Config) (http.Handler, error) {
 	if !ok || maxProofFee.Sign() <= 0 || maxProofFee.BitLen() > 256 {
 		return nil, errors.New("RHIZOME_SIGNER_MAX_PROOF_FEE_WEI must be a positive decimal uint256")
 	}
+	chainID := big.NewInt(DevnetChainID)
 	return &handler{
 		key:            key,
-		signer:         types.NewLondonSigner(big.NewInt(DevnetChainID)),
+		signer:         types.NewLondonSigner(chainID),
 		chain:          cfg.Chain,
-		domain:         hashDomain(cfg.FWSS),
+		domain:         fwsshash.Domain(chainID, cfg.FWSS),
 		fwssWord:       common.BytesToHash(cfg.FWSS[:]),
 		cleanupDeposit: deposit,
 		maxProofFee:    maxProofFee,

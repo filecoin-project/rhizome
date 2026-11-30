@@ -3,13 +3,13 @@ package signerrpc
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
 
@@ -18,78 +18,24 @@ const (
 	maxMetadataEntries = 10 // Pinned FWSS MAX_KEYS_PER_DATASET.
 	maxPieceEntries    = 3  // Pinned FWSS MAX_KEYS_PER_PIECE.
 	maxMetadataBytes   = 32 << 10
-	metadataType       = "MetadataEntry(string key,string value)"
-	cidType            = "Cid(bytes data)"
-	pieceMetadataType  = "PieceMetadata(uint256 pieceIndex,MetadataEntry[] metadata)"
 )
-
-var (
-	domainTypeHash        = hashText("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
-	nameHash              = hashText("FilecoinWarmStorageService")
-	versionHash           = hashText("1")
-	createTypeHash        = hashText("CreateDataSet(uint256 clientDataSetId,address payee,MetadataEntry[] metadata)" + metadataType)
-	addTypeHash           = hashText("AddPieces(uint256 clientDataSetId,uint256 nonce,Cid[] pieceData,PieceMetadata[] pieceMetadata)" + cidType + metadataType + pieceMetadataType)
-	metadataTypeHash      = hashText(metadataType)
-	pieceMetadataTypeHash = hashText(pieceMetadataType + metadataType)
-	cidTypeHash           = hashText(cidType)
-	emptyHash             = crypto.Keccak256Hash(nil)
-)
-
-func hashText(s string) common.Hash { return crypto.Keccak256Hash([]byte(s)) }
-
-func uintWord(n uint64) (word common.Hash) {
-	binary.BigEndian.PutUint64(word[24:], n)
-	return word
-}
-
-func hexWord(n *hexutil.Big) (word common.Hash) {
-	n.ToInt().FillBytes(word[:])
-	return word
-}
-
-func hashDomain(fwss common.Address) common.Hash {
-	chain, address := uintWord(DevnetChainID), common.BytesToHash(fwss[:])
-	return crypto.Keccak256Hash(domainTypeHash[:], nameHash[:], versionHash[:], chain[:], address[:])
-}
 
 func createHash(req signerwire.CreateDataSet) common.Hash {
-	id, payee := hexWord(req.ClientDataSetID), common.BytesToHash(req.Payee[:])
-	metadata := hashMetadata(req.Metadata)
-	return crypto.Keccak256Hash(createTypeHash[:], id[:], payee[:], metadata[:])
+	return fwsshash.CreateDataSet(req.ClientDataSetID.ToInt(), req.Payee, hashMetadata(req.Metadata))
 }
 
 func addHash(req signerwire.AddPieces) common.Hash {
-	id, nonce := hexWord(req.ClientDataSetID), hexWord(req.Nonce)
-	var encoded [32 * maxPieces]byte
-	for i, piece := range req.PieceData {
-		data := crypto.Keccak256Hash(piece)
-		digest := crypto.Keccak256Hash(cidTypeHash[:], data[:])
-		copy(encoded[32*i:], digest[:])
-	}
-	pieces := crypto.Keccak256Hash(encoded[:32*len(req.PieceData)])
-	metadata := emptyHash
-	if len(req.PieceMetadata) > 0 {
-		for i, entry := range req.PieceMetadata {
-			index, entries := uintWord(uint64(entry.PieceIndex)), hashMetadata(entry.Metadata)
-			digest := crypto.Keccak256Hash(pieceMetadataTypeHash[:], index[:], entries[:])
-			copy(encoded[32*i:], digest[:])
-		}
-		metadata = crypto.Keccak256Hash(encoded[:32*len(req.PieceMetadata)])
-	}
-	return crypto.Keccak256Hash(addTypeHash[:], id[:], nonce[:], pieces[:], metadata[:])
+	return fwsshash.AddPieces(req.ClientDataSetID.ToInt(), req.Nonce.ToInt(),
+		len(req.PieceData), func(i int) []byte { return req.PieceData[i] },
+		len(req.PieceMetadata), func(i int) (uint64, common.Hash) {
+			entry := req.PieceMetadata[i]
+			return uint64(entry.PieceIndex), hashMetadata(entry.Metadata)
+		},
+	)
 }
 
 func hashMetadata(entries []signerwire.MetadataEntry) common.Hash {
-	if len(entries) == 0 {
-		return emptyHash
-	}
-	var encoded [32 * maxMetadataEntries]byte
-	for i, entry := range entries {
-		key, value := hashText(entry.Key), hashText(entry.Value)
-		digest := crypto.Keccak256Hash(metadataTypeHash[:], key[:], value[:])
-		copy(encoded[32*i:], digest[:])
-	}
-	return crypto.Keccak256Hash(encoded[:32*len(entries)])
+	return fwsshash.Metadata(len(entries), func(i int) (string, string) { return entries[i].Key, entries[i].Value })
 }
 
 func (h *handler) signAuthorization(ctx context.Context, method string, params json.RawMessage) (string, *rpcError) {
@@ -116,7 +62,7 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 	default:
 		return "", &rpcError{-32601, "method not found"}
 	}
-	digest := crypto.Keccak256Hash([]byte{0x19, 0x01}, h.domain[:], structure[:])
+	digest := fwsshash.Digest(h.domain, structure)
 	signature, err := crypto.Sign(digest[:], h.key)
 	if err != nil {
 		return "", &rpcError{-32603, "could not sign FWSS authorization"}
@@ -170,7 +116,7 @@ func validMetadata(entries []signerwire.MetadataEntry, maxEntries int, budget *i
 			return false
 		}
 		// Each key/value also needs an ABI offset, length and word padding.
-		*budget -= 4*32 + ((len(entry.Key)+31)&^31) + ((len(entry.Value)+31)&^31)
+		*budget -= 4*32 + ((len(entry.Key) + 31) &^ 31) + ((len(entry.Value) + 31) &^ 31)
 		if *budget < 0 {
 			return false
 		}

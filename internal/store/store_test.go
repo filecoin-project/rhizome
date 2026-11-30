@@ -200,7 +200,12 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != signed.Hash {
 		t.Fatalf("retained first hash = %q, want %q", hash, signed.Hash)
 	}
-	byHash := must(two.GetByHash(ctx, signed.Hash))(t)
+	status := must(two.StatusByHash(ctx, strings.ToUpper(signed.Hash)))(t)
+	if status.Hash != signed.Hash || status.Client != a.Client || status.Create ||
+		status.RoutedDatasetID != a.RoutedDatasetID || status.PieceCount != len(a.Entries) || status.Success != nil {
+		t.Fatalf("unexpected pending append status: %+v", status)
+	}
+	byHash := must(two.GetAdmission(ctx, a.ID))(t)
 	if byHash.State != StateSigned || !reflect.DeepEqual(byHash.Signed, &signed) {
 		t.Fatalf("signed response alias not recoverable before broadcast: %+v", byHash)
 	}
@@ -230,7 +235,12 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	wrongRoute.DatasetID = "22"
 	requireError(t, two.RecordReceipt(ctx, takeover, wrongRoute, time.Hour), ErrInvalid)
 	requireError(t, two.RecordReceipt(ctx, takeover, receipt, time.Hour), nil)
-	confirmed := must(one.GetByHash(ctx, signed.Hash))(t)
+	status = must(one.StatusByHash(ctx, signed.Hash))(t)
+	if status.Success == nil || !*status.Success || status.DatasetID != receipt.DatasetID ||
+		!reflect.DeepEqual(status.PieceIDs, receipt.PieceIDs) {
+		t.Fatalf("status lost the current receipt's dataset or ordered piece IDs: %+v", status)
+	}
+	confirmed := must(one.GetAdmission(ctx, a.ID))(t)
 	if confirmed.State != StateConfirmed || !reflect.DeepEqual(confirmed.Receipt, &receipt) {
 		t.Fatalf("status lost the receipt or ordered piece IDs: %+v", confirmed)
 	}
@@ -249,6 +259,10 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	conflicting.PieceIDs = []string{"501", "502", "503"}
 	requireError(t, two.RecordReceipt(ctx, old, conflicting, time.Hour), ErrConflict)
 	requireError(t, two.ClearReceipt(ctx, old, 0), nil)
+	status = must(one.StatusByHash(ctx, signed.Hash))(t)
+	if status.Success != nil || status.DatasetID != "" || len(status.PieceIDs) != 0 {
+		t.Fatalf("status still includes the orphaned receipt: %+v", status)
+	}
 	old = must(two.ClaimDue(ctx, time.Minute))(t)
 	if old.ID != a.ID || old.Receipt != nil || old.State != StateSubmitted || !reflect.DeepEqual(old.Signed, &signed) {
 		t.Fatalf("orphaned outcome lost original replay identity: %+v", old)
@@ -277,7 +291,11 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	}
 	reverted := Receipt{BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
 	requireError(t, two.RecordReceipt(ctx, second, reverted, time.Hour), nil)
-	failed := must(one.GetByHash(ctx, signedB.Hash))(t)
+	status = must(one.StatusByHash(ctx, signedB.Hash))(t)
+	if status.Success == nil || *status.Success {
+		t.Fatalf("status did not report the reverted receipt: %+v", status)
+	}
+	failed := must(one.GetAdmission(ctx, b.ID))(t)
 	if failed.State != StateReverted || failed.Receipt == nil || failed.Receipt.Success || failed.Receipt.BlockHash != reverted.BlockHash {
 		t.Fatalf("reverted receipt was not retained: %+v", failed)
 	}

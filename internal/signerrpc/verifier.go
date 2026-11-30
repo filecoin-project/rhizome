@@ -91,6 +91,11 @@ func canonicalProofs(data []byte) bool {
 	return tail == len(array)
 }
 
+func uintWord(value uint64) (word common.Hash) {
+	binary.BigEndian.PutUint64(word[24:], value)
+	return word
+}
+
 func wordUint64(word []byte) (uint64, bool) {
 	return binary.BigEndian.Uint64(word[24:32]), [24]byte(word[:24]) == [24]byte{}
 }

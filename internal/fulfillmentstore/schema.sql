@@ -12,15 +12,6 @@ CREATE TABLE rhizome_fulfillment_records (
     PRIMARY KEY (scope, key)
 );
 
-CREATE TABLE rhizome_fulfillment_actions (
-    scope text NOT NULL REFERENCES rhizome_fulfillment_leases (scope),
-    key text NOT NULL CHECK (key <> ''),
-    kind text NOT NULL CHECK (kind <> ''),
-    request bytea NOT NULL,
-    result bytea,
-    PRIMARY KEY (scope, key)
-);
-
 CREATE TABLE rhizome_fulfillment_proofs (
     id uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
     scope text NOT NULL REFERENCES rhizome_fulfillment_leases (scope),

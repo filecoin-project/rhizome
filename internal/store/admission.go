@@ -215,12 +215,38 @@ func (s *Store) GetAdmission(ctx context.Context, id string) (Admission, error) 
 	return readAdmission(ctx, s.pool, `WHERE a.id = $1`, uid)
 }
 
-func (s *Store) GetByHash(ctx context.Context, hash string) (Admission, error) {
+// AdmissionStatus is the public status projection of a signed admission.
+// Success is nil until a current receipt is recorded.
+type AdmissionStatus struct {
+	Client          string
+	Hash            string
+	Create          bool
+	RoutedDatasetID string
+	PieceCount      int
+	Success         *bool
+	DatasetID       string
+	PieceIDs        []string
+}
+
+func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus, error) {
 	hash, err := hexWord(hash, 64)
 	if err != nil {
-		return Admission{}, ErrNotFound
+		return AdmissionStatus{}, ErrNotFound
 	}
-	return readAdmission(ctx, s.pool, `WHERE a.signed_hash = $1`, hash)
+	var status AdmissionStatus
+	err = s.pool.QueryRow(ctx, `SELECT a.client, a.signed_hash, c.admission_id IS NOT NULL,
+		coalesce(a.routed_dataset_id::text, ''), a.entry_count,
+		r.success, coalesce(r.dataset_id::text, ''), r.piece_ids
+		FROM rhizome_admissions AS a
+		LEFT JOIN rhizome_fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
+		LEFT JOIN rhizome_receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
+		WHERE a.signed_hash = $1`, hash).Scan(
+		&status.Client, &status.Hash, &status.Create, &status.RoutedDatasetID, &status.PieceCount,
+		&status.Success, &status.DatasetID, &status.PieceIDs)
+	if err != nil {
+		return AdmissionStatus{}, notFound(err)
+	}
+	return status, nil
 }
 
 type querier interface {
