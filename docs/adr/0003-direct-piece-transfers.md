@@ -1,0 +1,3 @@
+# Keep bulk piece transfers off the MSP
+
+Rhizome chooses upload and repair destinations and resolves retrieval locations, but clients upload to and retrieve from SPs directly, and destination SPs [pull repair copies](../design/execution-and-integrations.md#provider-pulls) directly from source SPs. This keeps Rhizome from becoming a bandwidth bottleneck for either client traffic or repairs. In exchange, clients and destination SPs must be able to reach the provider endpoints they are given, and the Upload SP must keep the [state needed to resume interrupted uploads](../design/execution-and-integrations.md#upload-preflight-and-destination-handoff).
