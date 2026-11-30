@@ -21,15 +21,23 @@ const (
 	recheckAfter = 5 * time.Second
 )
 
+type transactionChain interface {
+	Canonical(ctx context.Context, blockNumber uint64, blockHash common.Hash) (bool, error)
+	SenderNonce(ctx context.Context) (uint64, error)
+	Sign(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64) (evm.Signed, error)
+	Broadcast(ctx context.Context, raw []byte) error
+	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value *big.Int) (*evm.Inclusion, error)
+}
+
 type Worker struct {
 	db     *Store
-	chain  *evm.Adapter
+	chain  transactionChain
 	scope  evm.Config
 	obs    *telemetry.Instruments
 	logger *slog.Logger
 }
 
-func New(db *Store, chain *evm.Adapter, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
+func New(db *Store, chain transactionChain, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
 	return &Worker{db: db, chain: chain, scope: scope, obs: obs, logger: logger}
 }
 
@@ -52,9 +60,7 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 				a.obs.OldestDue(age)
 			}
 		case <-scan.C:
-			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
-			claim, err := a.db.ClaimDue(ctx, workLease)
-			cancel()
+			err := a.ReconcileOne(claimCtx, drainCtx)
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
@@ -68,9 +74,21 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 				}
 				continue
 			}
-			a.advanceClaim(drainCtx, claim)
 		}
 	}
+}
+
+// ReconcileOne claims and advances at most one due transaction. It returns
+// claim errors (including ErrNotFound); the worker handles execution retries.
+func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
+	ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+	claim, err := a.db.ClaimDue(ctx, workLease)
+	cancel()
+	if err != nil {
+		return err
+	}
+	a.advanceClaim(drainCtx, claim)
+	return nil
 }
 
 func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {

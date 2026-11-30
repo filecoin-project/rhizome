@@ -1,0 +1,180 @@
+package txmanager_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/testdb"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
+)
+
+func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, db.Migrate(ctx, pools[0]), nil)
+	one, two := store.New(pools[0]), store.New(pools[1])
+	upload := must(one.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
+		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
+	}, store.UploadConstraints{}))(t)
+	input := acceptance(upload, "81")
+	input.Call.Value = "7"
+	admission := must(one.Accept(ctx, input))(t)
+	scope := evm.Config{
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+
+	const nonce = uint64(42)
+	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
+	inclusion := evm.Inclusion{
+		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
+		Success: true, DataSetID: big.NewInt(21), PieceIDs: []*big.Int{big.NewInt(502), big.NewInt(500), big.NewInt(501)},
+		Raw: []byte("attributed receipt"),
+	}
+
+	assertSaved := func(ctx context.Context) int64 {
+		t.Helper()
+		saved := must(two.GetAdmission(ctx, admission.ID))(t)
+		if saved.State != store.StateSigned || saved.Receipt != nil || saved.Signed == nil ||
+			saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) {
+			t.Fatalf("admission %s not durably signed and unresolved: state=%s signed=%+v receipt=%+v", admission.ID, saved.State, saved.Signed, saved.Receipt)
+		}
+		var assigned string
+		var generation int64
+		requireError(t, pools[1].QueryRow(ctx, `SELECT sender_nonce::text, generation FROM admissions WHERE id = $1::text::uuid`, admission.ID).
+			Scan(&assigned, &generation), nil)
+		if assigned != strconv.FormatUint(nonce, 10) {
+			t.Fatalf("admission %s persisted sender nonce %q, want %d", admission.ID, assigned, nonce)
+		}
+		return generation
+	}
+	assertCall := func(stage string, data []byte, value *big.Int) {
+		t.Helper()
+		if !bytes.Equal(data, input.Call.Data) || value == nil || value.String() != input.Call.Value {
+			t.Fatalf("%s call: calldata=%x value=%v, want calldata=%x value=%s", stage, data, value, input.Call.Data, input.Call.Value)
+		}
+	}
+
+	drainA, stopA := context.WithCancel(ctx)
+	defer stopA()
+	var mined *evm.Inclusion
+	var generationA int64
+	chain := &takeoverChain{
+		t: t, want: []string{"sender nonce", "sign", "broadcast"}, nonce: nonce,
+		sign: func(assigned uint64, data []byte, value *big.Int, gas uint64) evm.Signed {
+			assertCall("sign", data, value)
+			if assigned != nonce || gas != input.Call.GasLimit {
+				t.Fatalf("sign nonce=%d gas=%d, want nonce=%d gas=%d", assigned, gas, nonce, input.Call.GasLimit)
+			}
+			return signed
+		},
+		broadcast: func(ctx context.Context, raw []byte) error {
+			generationA = assertSaved(ctx)
+			if !bytes.Equal(raw, signed.Raw) {
+				t.Fatalf("broadcast bytes = %x, want %x", raw, signed.Raw)
+			}
+			mined = &inclusion
+			stopA() // The chain accepted the bytes, but A cannot reschedule the claim.
+			return errors.New("broadcast response lost")
+		},
+		receipt: func(ctx context.Context, hash common.Hash, data []byte, value *big.Int) *evm.Inclusion {
+			assertCall("takeover receipt", data, value)
+			if hash != signed.Hash || mined == nil {
+				t.Fatalf("takeover receipt lookup for %s (chain recorded inclusion=%t), want %s", hash, mined != nil, signed.Hash)
+			}
+			if generationB := assertSaved(ctx); generationB <= generationA {
+				t.Fatalf("takeover generation = %d, want newer than %d", generationB, generationA)
+			}
+			return mined
+		},
+	}
+
+	a := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger)
+	b := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	if err := a.ReconcileOne(ctx, drainA); err != nil {
+		t.Fatalf("worker A reconcile: %v", err)
+	}
+	chain.requireDone()
+
+	expired := must(pools[0].Exec(ctx, `UPDATE admissions SET lease_until = clock_timestamp() - interval '1 second'
+		WHERE id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
+	if expired.RowsAffected() != 1 {
+		t.Fatalf("worker A did not leave its lease on admission %s (generation %d)", admission.ID, generationA)
+	}
+
+	chain.want = []string{"receipt"}
+	if err := b.ReconcileOne(ctx, ctx); err != nil {
+		t.Fatalf("worker B reconcile: %v", err)
+	}
+	chain.requireDone()
+
+	status := must(one.StatusByHash(ctx, signed.Hash.Hex()))(t)
+	wantIDs := []string{"502", "500", "501"}
+	if status.Hash != signed.Hash.Hex() || status.Success == nil || !*status.Success ||
+		status.DatasetID != input.DatasetID || !slices.Equal(status.PieceIDs, wantIDs) {
+		t.Fatalf("status after takeover = %+v, want successful transaction %s for dataset %s with ordered pieces %v", status, signed.Hash, input.DatasetID, wantIDs)
+	}
+}
+
+type takeoverChain struct {
+	t         *testing.T
+	want      []string
+	nonce     uint64
+	sign      func(uint64, []byte, *big.Int, uint64) evm.Signed
+	broadcast func(context.Context, []byte) error
+	receipt   func(context.Context, common.Hash, []byte, *big.Int) *evm.Inclusion
+}
+
+func (c *takeoverChain) step(name string) {
+	c.t.Helper()
+	if len(c.want) == 0 || c.want[0] != name {
+		c.t.Fatalf("unexpected chain call %q; remaining calls: %v", name, c.want)
+	}
+	c.want = c.want[1:]
+}
+
+func (c *takeoverChain) requireDone() {
+	c.t.Helper()
+	if len(c.want) != 0 {
+		c.t.Fatalf("worker omitted chain calls: %v", c.want)
+	}
+}
+
+func (c *takeoverChain) Canonical(context.Context, uint64, common.Hash) (bool, error) {
+	c.step("canonical")
+	return false, nil
+}
+
+func (c *takeoverChain) SenderNonce(context.Context) (uint64, error) {
+	c.step("sender nonce")
+	return c.nonce, nil
+}
+
+func (c *takeoverChain) Sign(_ context.Context, nonce uint64, data []byte, value *big.Int, gas uint64) (evm.Signed, error) {
+	c.step("sign")
+	return c.sign(nonce, data, value, gas), nil
+}
+
+func (c *takeoverChain) Broadcast(ctx context.Context, raw []byte) error {
+	c.step("broadcast")
+	return c.broadcast(ctx, raw)
+}
+
+func (c *takeoverChain) Receipt(ctx context.Context, hash common.Hash, data []byte, value *big.Int) (*evm.Inclusion, error) {
+	c.step("receipt")
+	return c.receipt(ctx, hash, data, value), nil
+}
