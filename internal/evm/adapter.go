@@ -189,6 +189,23 @@ type Signed struct {
 // Sign builds and verifies one EIP-1559 attempt using the accepted gas limit.
 // It never broadcasts; callers must make the returned hash and bytes durable.
 func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64) (Signed, error) {
+	return a.signWithFees(ctx, nonce, calldata, value, gas, nil)
+}
+
+// SignReplacement builds a replacement in the same sender lane. The caller
+// owns the decision to replace the original, and persists both attempt hashes.
+func (a *Adapter) SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (Signed, error) {
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(original); err != nil {
+		return Signed{}, fmt.Errorf("decode original transaction: %w", err)
+	}
+	if err := a.checkTransaction(&tx, tx.Data(), tx.Value()); err != nil {
+		return Signed{}, err
+	}
+	return a.signWithFees(ctx, tx.Nonce(), calldata, new(big.Int), gas, &tx)
+}
+
+func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64, prior *types.Transaction) (Signed, error) {
 	if !validUint256(value) || gas == 0 || gas > maxFEVMGas {
 		return Signed{}, errors.New("invalid verifier transaction value or gas limit")
 	}
@@ -205,10 +222,15 @@ func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value
 	}
 	// Leave headroom for a changing base fee while the durable attempt is sent.
 	cap := new(big.Int).Lsh(price, 1)
+	if prior != nil {
+		// This devnet has a price bump rule; leave headroom over its 10% floor.
+		tip = largerFee(tip, prior.GasTipCap())
+		cap = largerFee(cap, prior.GasFeeCap())
+	}
 	if cap.Cmp(tip) < 0 {
 		cap.Set(tip)
 	}
-	if !validUint256(cap) {
+	if !validUint256(cap) || !validUint256(tip) {
 		return Signed{}, errors.New("gas fee cap exceeds uint256")
 	}
 	unsigned := types.NewTx(&types.DynamicFeeTx{
@@ -230,6 +252,15 @@ func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value
 		return Signed{}, fmt.Errorf("encode signed transaction: %w", err)
 	}
 	return Signed{Hash: tx.Hash(), Raw: raw}, nil
+}
+
+func largerFee(current, previous *big.Int) *big.Int {
+	bump := new(big.Int).Rsh(previous, 2)
+	bump.Add(bump, previous).Add(bump, big.NewInt(1))
+	if current.Cmp(bump) > 0 {
+		return current
+	}
+	return bump
 }
 
 func (a *Adapter) checkTransaction(tx *types.Transaction, calldata []byte, value *big.Int) error {

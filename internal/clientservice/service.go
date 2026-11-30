@@ -19,14 +19,8 @@ import (
 	"github.com/filecoin-project/rhizome/internal/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/witness"
 )
-
-const maxPieceSize = 64 << 20
-
-type providerRoute struct {
-	ServiceURL   string
-	RetrievalURL string
-}
 
 type Config struct {
 	Chain                                           evm.Config
@@ -47,15 +41,12 @@ type service struct {
 }
 
 func New(cfg Config, db *store.Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
-	provider, err := json.Marshal(providerRoute{cfg.ProviderServiceURL, cfg.ProviderRetrievalURL})
-	if err != nil {
-		return nil, err
-	}
+	provider := (store.ProviderRoute{ServiceURL: cfg.ProviderServiceURL, RetrievalURL: cfg.ProviderRetrievalURL}).Key()
 	pieceSource, err := pdphttp.NewPieceSource(cfg.ProviderRetrievalURL, 2*time.Second)
 	if err != nil {
 		return nil, errors.New("invalid Curio retrieval endpoint")
 	}
-	a := &service{chainConfig: cfg.Chain, client: cfg.Client.Hex(), payer: cfg.Client, tokenDigest: sha256.Sum256([]byte(cfg.Token)), provider: string(provider), pieceSource: pieceSource, db: db, chain: chain, obs: obs}
+	a := &service{chainConfig: cfg.Chain, client: cfg.Client.Hex(), payer: cfg.Client, tokenDigest: sha256.Sum256([]byte(cfg.Token)), provider: provider, pieceSource: pieceSource, db: db, chain: chain, obs: obs}
 	return pdphttp.NewHandler(a), nil
 }
 
@@ -88,7 +79,7 @@ func (a *service) Preflight(ctx context.Context, token, key string, req pdphttp.
 		req.PieceCID = piece.CID
 		req.Size = &size
 	}
-	if req.Size != nil && (*req.Size < 127 || *req.Size > maxPieceSize) {
+	if req.Size != nil && (*req.Size < 127 || *req.Size > witness.MaxRawSize) {
 		return response, apiError(http.StatusBadRequest, "piece size outside devnet bounds")
 	}
 	binding, err := json.Marshal(req)
@@ -102,7 +93,7 @@ func (a *service) Preflight(ctx context.Context, token, key string, req pdphttp.
 	if err != nil {
 		return response, unavailable()
 	}
-	var route providerRoute
+	var route store.ProviderRoute
 	if err := json.Unmarshal([]byte(upload.Provider), &route); err != nil {
 		return response, err
 	}
@@ -203,7 +194,7 @@ func (a *service) checkSources(ctx context.Context, pieces []evm.Piece, ids []st
 	entries := make([]store.Entry, len(pieces))
 	checked := make(map[string]struct{}, len(pieces))
 	for i, piece := range pieces {
-		if piece.RawSize < 127 || piece.RawSize > maxPieceSize {
+		if piece.RawSize < 127 || piece.RawSize > witness.MaxRawSize {
 			return nil, apiError(http.StatusBadRequest, "piece size outside devnet bounds")
 		}
 		if len(ids[i]) != 36 {
@@ -230,7 +221,7 @@ func (a *service) checkSources(ctx context.Context, pieces []evm.Piece, ids []st
 		}
 		source := a.pieceSource
 		if upload.Provider != a.provider {
-			var route providerRoute
+			var route store.ProviderRoute
 			if err := json.Unmarshal([]byte(upload.Provider), &route); err != nil {
 				return nil, err
 			}

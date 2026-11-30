@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/filecoin-project/rhizome/internal/signerrpc"
 )
@@ -45,6 +48,15 @@ func run(ctx context.Context) error {
 	if !common.IsHexAddress(fwss) {
 		return errors.New("RHIZOME_FWSS_ADDRESS must be an EVM address")
 	}
+	curioPayee := os.Getenv("RHIZOME_CURIO_PAYEE_ADDRESS")
+	if !common.IsHexAddress(curioPayee) {
+		return errors.New("RHIZOME_CURIO_PAYEE_ADDRESS must be an EVM address")
+	}
+	chain, err := openChain(ctx, os.Getenv("RHIZOME_RPC_URL"))
+	if err != nil {
+		return err
+	}
+	defer chain.Close()
 	deposit := os.Getenv("RHIZOME_SIGNER_CLEANUP_DEPOSIT_WEI")
 	if deposit == "" {
 		deposit = "100000000000000000" // Pinned PDP Fees.sol deposit: 0.1 FIL.
@@ -53,7 +65,10 @@ func run(ctx context.Context) error {
 		Sender:            common.HexToAddress(sender),
 		Verifier:          common.HexToAddress(verifier),
 		FWSS:              common.HexToAddress(fwss),
+		CurioPayee:        common.HexToAddress(curioPayee),
 		CleanupDepositWei: deposit,
+		MaxProofFeeWei:    os.Getenv("RHIZOME_SIGNER_MAX_PROOF_FEE_WEI"),
+		Chain:             chain,
 	})
 	if err != nil {
 		return err
@@ -82,6 +97,26 @@ func run(ctx context.Context) error {
 		defer cancel()
 		return server.Shutdown(shutdownCtx)
 	}
+}
+
+func openChain(ctx context.Context, endpoint string) (*rpc.Client, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("RHIZOME_RPC_URL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	chain, err := rpc.DialContext(ctx, endpoint)
+	if err != nil {
+		return nil, errors.New("could not open devnet RPC")
+	}
+	var chainID hexutil.Uint64
+	if err := chain.CallContext(ctx, &chainID, "eth_chainId"); err != nil || chainID != signerrpc.DevnetChainID {
+		chain.Close()
+		return nil, errors.New("RPC must report the disposable devnet chain ID")
+	}
+	return chain, nil
 }
 
 func listenAddress(addr string) (string, error) {

@@ -14,17 +14,19 @@ import (
 )
 
 type config struct {
-	databaseURL string
-	httpAddr    string
-	adminAddr   string
-	rpcURL      string
-	signerURL   string
-	curioPDP    string
-	curioRead   string
-	client      common.Address
-	token       string
-	chain       evm.Config
-	exportTrace bool
+	databaseURL  string
+	httpAddr     string
+	adminAddr    string
+	rpcURL       string
+	signerURL    string
+	curioPDP     string
+	curioRead    string
+	curioPayee   common.Address
+	backendDepth uint64
+	client       common.Address
+	token        string
+	chain        evm.Config
+	exportTrace  bool
 }
 
 func loadConfig(serve bool) (config, error) {
@@ -64,6 +66,19 @@ func loadConfig(serve bool) (config, error) {
 	c.chain.FWSS = address("RHIZOME_FWSS_ADDRESS")
 	c.chain.Sender = address("RHIZOME_SENDER_ADDRESS")
 	c.chain.Payee = address("RHIZOME_PAYEE_ADDRESS")
+	c.curioPayee = address("RHIZOME_CURIO_PAYEE_ADDRESS")
+	if c.curioPayee == c.chain.Sender {
+		errs = append(errs, errors.New("the backend SP payee must differ from the MSP worker"))
+	}
+	c.backendDepth = 2
+	if value := os.Getenv("RHIZOME_BACKEND_CONFIRMATIONS"); value != "" {
+		depth, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || depth == 0 {
+			errs = append(errs, errors.New("RHIZOME_BACKEND_CONFIRMATIONS must be a positive integer"))
+		} else {
+			c.backendDepth = depth
+		}
+	}
 	c.client = address("RHIZOME_CLIENT_ADDRESS")
 	c.token = required("RHIZOME_CLIENT_TOKEN")
 	if len(c.token) < 16 || strings.ContainsAny(c.token, " \r\n\t") {

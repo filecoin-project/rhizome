@@ -4,7 +4,7 @@ Rhizome is a managed service provider (MSP) for Filecoin Onchain Cloud. Clients 
 
 ## Run the devnet spike
 
-The starter service creates a client-facing dataset with its first piece and appends a second piece through Synapse. Curio receives the bytes directly. Rhizome signs through a separate process, persists transaction work in PostgreSQL, and submits to a disposable fvm-anvil chain.
+Synapse creates a client-facing dataset and appends a second piece. Curio receives the bytes directly. Rhizome submits the client-facing transactions, creates a separate backend dataset through Curio, waits for its configured confirmation depth, and commits the staged pieces. Rhizome and Curio submit real PDP proofs for their respective datasets.
 
 ```sh
 python3 dev/start.py
@@ -14,13 +14,15 @@ bash dev/smoke.sh /path/to/run-directory
 
 The launcher provisions the pinned local chain, writable Skiff, and databases. First-time setup needs Docker Compose, Go, Rust, Foundry, and native build tools; the Synapse smoke uses Node 26 and pnpm. Stop the launcher with Ctrl-C to release the disposable stack. Its run directory contains development keys and signed requests; do not share it. Use `bash dev/smoke.sh RUN_DIR --replay EVIDENCE_DIR` to recover the original hashes without resubmitting new signed requests.
 
-Use `bash dev/smoke.sh RUN_DIR --reorg` to exercise append recovery on a disposable chain. For the fast loop, run `go test ./cmd/... ./internal/...`; set `TEST_DATABASE_URL` to a scratch PostgreSQL database to include the durable-work tests.
+Run the normal smoke first. `bash dev/smoke.sh RUN_DIR --reorg` then rewinds the disposable chain to test Rhizome’s client-facing append and proof recovery. The rewind can orphan concurrent transactions from the pinned Curio sender and leave Curio with nonce gaps; this mode does not verify Curio-side reorg recovery.
+
+For the fast loop, run `go test ./cmd/... ./internal/...`; set `TEST_DATABASE_URL` to a scratch PostgreSQL database to include the durable-work tests.
 
 The Kubernetes manifests in [`deploy/`](deploy/) run migrations separately from two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 
-This profile is for public test fixtures only. It uses the legacy streaming protocol and creation authorization; a successful SDK call means client-facing inclusion, not a backend storage commitment or verified protection. The [production integration contracts](docs/design/execution-and-integrations.md) own those requirements.
+This profile is for public test fixtures of at most 64 KiB per piece. Rhizome fetches a full piece, verifies its PieceCID, and builds Merkle witnesses locally instead of using a Curio witness endpoint. The SDK still returns at client-facing inclusion; `/devnet/fulfillment` on the private admin port reports backend placements and Rhizome proof receipts separately. One Curio backend does not meet the production protection target. See the [production integration contracts](docs/design/execution-and-integrations.md).
 
-Use a dedicated on-chain sender for this database. The spike retains and retries the first signed transaction; it does not replace fees. An unmineable transaction therefore holds the sender lane in this profile.
+Use a dedicated MSP sender for this database. An ambiguous Curio submission is reconciled against the original FWSS authorization; a chain success without matching Curio tracking is not reported as a placement. An obsolete, possibly sent proof is resolved through its original nonce. Ordinary AddPieces transactions do not have fee replacement in this profile.
 
 ## Design
 

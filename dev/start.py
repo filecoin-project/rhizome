@@ -112,7 +112,7 @@ def setup_chain(Authorization, manifest, keys, addresses):
     receipts = {}
     for role, auth, url, minimum, maximum in (
         ('worker', worker, CURIO, 128, 32 << 30),
-        ('msp', msp, RHIZOME, 127, 64 << 20),
+        ('msp', msp, RHIZOME, 127, 64 << 10),
     ):
         capabilities = {
             'serviceURL': '0x' + url.encode().hex(),
@@ -136,18 +136,19 @@ def setup_chain(Authorization, manifest, keys, addresses):
         if auth.call(fwss, 'isProviderApproved(uint256)(bool)', str(provider_id)) != 'true':
             raise RuntimeError(f'{role} was not approved')
 
-    # Use the recipe's real wrapped FIL, including a real payer deposit and
-    # operator approval. Neither worker nor MSP signs the client's commitments.
+    # Fund both FilecoinPay payers with the recipe's real wrapped FIL: the
+    # client pays the MSP, and the MSP pays Curio for its own replica.
     amount = str(10 * 10**18)
-    receipts['fundPayer'] = worker.send(token, 'transfer(address,uint256)', payer.signer, amount)
-    receipts['approvePaymentToken'] = payer.send(token, 'approve(address,uint256)', payments, amount)
-    receipts['deposit'] = payer.send(payments, 'deposit(address,address,uint256)', token, payer.signer, amount)
-    receipts['approvePaymentOperator'] = payer.send(
-        payments, 'setOperatorApproval(address,address,bool,uint256,uint256,uint256)',
-        token, fwss, 'true', amount, amount, '31536000',
-    )
-    if int(payer.words(payments, 'accounts(address,address)', token, payer.signer)[0], 16) != int(amount):
-        raise RuntimeError('FilecoinPay did not credit the payer deposit')
+    for role, auth in (('Client', payer), ('Backend', msp)):
+        receipts['fund' + role] = worker.send(token, 'transfer(address,uint256)', auth.signer, amount)
+        receipts['approve' + role + 'PaymentToken'] = auth.send(token, 'approve(address,uint256)', payments, amount)
+        receipts['deposit' + role] = auth.send(payments, 'deposit(address,address,uint256)', token, auth.signer, amount)
+        receipts['approve' + role + 'PaymentOperator'] = auth.send(
+            payments, 'setOperatorApproval(address,address,bool,uint256,uint256,uint256)',
+            token, fwss, 'true', amount, amount, '31536000',
+        )
+        if int(auth.words(payments, 'accounts(address,address)', token, auth.signer)[0], 16) != int(amount):
+            raise RuntimeError(f'FilecoinPay did not credit the {role.lower()} deposit')
     return receipts
 
 
@@ -206,7 +207,10 @@ def start(a):
         }
         with (work / 'deploy.log').open('w') as log:
             try:
+                # Keep real canary proofs quick without making Skiff's proving
+                # window too narrow for its watcher and task scheduler.
                 run(sys.executable, recipe / 'deploy_fwss.py', '--rpc-url', RPC, '--source', fwss_source,
+                    '--max-proving-period', '30', '--challenge-window-size', '16',
                     '--output', manifest_file, env=deploy_env, stdout=log, stderr=log)
             except subprocess.CalledProcessError as err:
                 raise RuntimeError(f'Contract deployment failed; see {log.name}') from err
@@ -270,13 +274,16 @@ COMMIT;
             'RHIZOME_MODE': 'devnet', 'RHIZOME_DATABASE_URL': DB, 'RHIZOME_RPC_URL': RPC,
             'RHIZOME_CHAIN_ID': str(CHAIN_ID), 'RHIZOME_PDP_ADDRESS': c['pdp'],
             'RHIZOME_FWSS_ADDRESS': c['fwss'], 'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_PAYEE_ADDRESS': msp,
+            'RHIZOME_CURIO_PAYEE_ADDRESS': worker,
+            'RHIZOME_BACKEND_CONFIRMATIONS': '2',
             'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
             'RHIZOME_CLIENT_TOKEN': secrets.token_urlsafe(32), 'RHIZOME_CURIO_SERVICE_URL': CURIO,
             'RHIZOME_CURIO_RETRIEVAL_URL': CURIO + '/public/',
             'RHIZOME_HTTP_ADDR': '127.0.0.1:8080', 'RHIZOME_ADMIN_ADDR': '127.0.0.1:9090',
         }
         signer_env = {key: rhizome_env[key] for key in ('RHIZOME_MODE', 'RHIZOME_CHAIN_ID',
-                      'RHIZOME_PDP_ADDRESS', 'RHIZOME_FWSS_ADDRESS', 'RHIZOME_SENDER_ADDRESS')}
+                      'RHIZOME_PDP_ADDRESS', 'RHIZOME_FWSS_ADDRESS', 'RHIZOME_SENDER_ADDRESS',
+                      'RHIZOME_CURIO_PAYEE_ADDRESS', 'RHIZOME_RPC_URL')}
         signer_env.update(RHIZOME_SIGNER_ADDR='127.0.0.1:9091', RHIZOME_SIGNER_PRIVATE_KEY=keys[1])
         write_env(work / 'rhizome.env', rhizome_env)
         write_env(work / 'signer.env', signer_env)

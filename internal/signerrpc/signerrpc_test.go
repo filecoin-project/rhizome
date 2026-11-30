@@ -122,11 +122,14 @@ func TestSignerClientRejectsMisconfiguredScope(t *testing.T) {
 	}
 	defer signer.Close()
 	cfg := evm.Config{ChainID: big.NewInt(DevnetChainID), Sender: allowed.Sender, Verifier: allowed.Verifier, FWSS: allowed.FWSS}
-	if err := signer.CheckScope(t.Context(), cfg); err != nil {
+	if err := signer.CheckScope(t.Context(), cfg, allowed.CurioPayee); err != nil {
 		t.Fatal(err)
 	}
+	if err := signer.CheckScope(t.Context(), cfg, allowed.Sender); err == nil {
+		t.Fatal("service would start with a signer configured for another Curio payee")
+	}
 	cfg.Verifier = common.HexToAddress("0x1235")
-	if err := signer.CheckScope(t.Context(), cfg); err == nil {
+	if err := signer.CheckScope(t.Context(), cfg, allowed.CurioPayee); err == nil {
 		t.Fatal("service would start with a signer configured for another verifier")
 	}
 }
@@ -153,8 +156,11 @@ func newTestSigner(t *testing.T) (http.Handler, Config) {
 		Sender:            common.HexToAddress("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"),
 		Verifier:          common.HexToAddress("0x1234"),
 		FWSS:              common.HexToAddress("0x9abc"),
+		CurioPayee:        common.HexToAddress("0xcafe"),
 		CleanupDepositWei: "100000000000000000",
+		MaxProofFeeWei:    "5000",
 	}
+	cfg.Chain = testChain(t, cfg)
 	h, err := New("0x"+testKey, cfg)
 	if err != nil {
 		t.Fatal(err)

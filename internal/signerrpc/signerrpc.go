@@ -2,7 +2,7 @@
 package signerrpc
 
 import (
-	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
@@ -25,15 +26,16 @@ const (
 	maxBodyBytes  = 1 << 20
 )
 
-var addPiecesSelector = crypto.Keccak256([]byte("addPieces(uint256,address,(bytes)[],bytes)"))[:4]
+var addPiecesSelector = methodSelector("addPieces(uint256,address,(bytes)[],bytes)")
 
 type Config struct {
-	Sender, Verifier, FWSS common.Address
-	CleanupDepositWei      string // decimal attoFIL
+	Sender, Verifier, FWSS, CurioPayee common.Address
+	CleanupDepositWei, MaxProofFeeWei string // decimal attoFIL
+	Chain                             *rpc.Client
 }
 
-// New returns an HTTP signer restricted to PDP AddPieces on the disposable
-// devnet. The configured sender must be the account of privateKey.
+// New returns a disposable devnet signer restricted to the configured verifier
+// operations and FWSS backend authorizations. Sender must own privateKey.
 func New(privateKey string, cfg Config) (http.Handler, error) {
 	key, err := crypto.HexToECDSA(strings.TrimPrefix(privateKey, "0x"))
 	if err != nil {
@@ -45,27 +47,41 @@ func New(privateKey string, cfg Config) (http.Handler, error) {
 	if cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) {
 		return nil, errors.New("devnet PDP and FWSS addresses must not be zero")
 	}
+	if cfg.CurioPayee == (common.Address{}) || cfg.Chain == nil {
+		return nil, errors.New("devnet Curio payee and chain RPC are required")
+	}
 	deposit, ok := new(big.Int).SetString(cfg.CleanupDepositWei, 10)
 	if !ok || deposit.Sign() <= 0 || deposit.BitLen() > 256 {
 		return nil, errors.New("RHIZOME_SIGNER_CLEANUP_DEPOSIT_WEI must be a positive decimal uint256")
 	}
+	if cfg.MaxProofFeeWei == "" {
+		cfg.MaxProofFeeWei = "10000000000000000" // 0.01 FIL.
+	}
+	maxProofFee, ok := new(big.Int).SetString(cfg.MaxProofFeeWei, 10)
+	if !ok || maxProofFee.Sign() <= 0 || maxProofFee.BitLen() > 256 {
+		return nil, errors.New("RHIZOME_SIGNER_MAX_PROOF_FEE_WEI must be a positive decimal uint256")
+	}
 	return &handler{
 		key:            key,
 		signer:         types.NewLondonSigner(big.NewInt(DevnetChainID)),
-		verifier:       cfg.Verifier,
+		chain:          cfg.Chain,
+		domain:         hashDomain(cfg.FWSS),
 		fwssWord:       common.BytesToHash(cfg.FWSS[:]),
 		cleanupDeposit: deposit,
-		scope:          signerwire.Scope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS},
+		maxProofFee:    maxProofFee,
+		scope:          signerwire.Scope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: cfg.CurioPayee},
 	}, nil
 }
 
 type handler struct {
 	key            *ecdsa.PrivateKey
 	signer         types.Signer
-	verifier       common.Address
+	chain          *rpc.Client
+	domain         common.Hash
 	fwssWord       common.Hash
 	scope          signerwire.Scope
 	cleanupDeposit *big.Int
+	maxProofFee    *big.Int
 }
 
 type request struct {
@@ -133,11 +149,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		res.ID = req.ID
 		switch req.Method {
-		case signerwire.SignMethod:
-			if signed, failure := h.sign(req.Params); failure == nil {
-				res.Result = signed
+		case signerwire.SignMethod, signerwire.SignCreateDataSetMethod, signerwire.SignAddPiecesMethod:
+			var signed string
+			if req.Method == signerwire.SignMethod {
+				signed, res.Error = h.sign(r.Context(), req.Params)
 			} else {
-				res.Error = failure
+				signed, res.Error = h.signAuthorization(r.Context(), req.Method, req.Params)
+			}
+			if res.Error == nil {
+				res.Result = signed
 			}
 		case signerwire.InfoMethod:
 			var params []json.RawMessage
@@ -163,7 +183,7 @@ func validID(id json.RawMessage) bool {
 	return c == '"' || c == 'n' || c == '-' || ('0' <= c && c <= '9')
 }
 
-func (h *handler) sign(params json.RawMessage) (string, *rpcError) {
+func (h *handler) sign(ctx context.Context, params json.RawMessage) (string, *rpcError) {
 	var args []string
 	if err := json.Unmarshal(params, &args); err != nil || len(args) != 2 {
 		return "", &rpcError{-32602, "expected unsigned transaction hex and chain ID hex"}
@@ -188,15 +208,18 @@ func (h *handler) sign(params json.RawMessage) (string, *rpcError) {
 	if tx.GasTipCapIntCmp(tx.GasFeeCap()) > 0 {
 		return "", &rpcError{-32602, "transaction tip must not exceed its fee cap"}
 	}
+	if tx.Gas() == 0 || tx.Gas() > 10_000_000_000 { // Filecoin block gas limit.
+		return "", &rpcError{-32602, "transaction gas outside permitted bounds"}
+	}
 	v, r, s := tx.RawSignatureValues()
 	if v.Sign() != 0 || r.Sign() != 0 || s.Sign() != 0 {
 		return "", &rpcError{-32602, "transaction must be unsigned"}
 	}
-	if to := tx.To(); to == nil || *to != h.verifier {
+	if to := tx.To(); to == nil || *to != h.scope.Verifier {
 		return "", &rpcError{-32602, "transaction must target the configured PDP verifier"}
 	}
-	if !h.permitsAddPieces(&tx) {
-		return "", &rpcError{-32602, "transaction does not match the permitted AddPieces call and value"}
+	if err := h.checkTransactionCall(ctx, &tx); err != nil {
+		return "", err
 	}
 	signed, err := types.SignTx(&tx, h.signer, h.key)
 	if err != nil {
@@ -212,7 +235,7 @@ func (h *handler) sign(params json.RawMessage) (string, *rpcError) {
 func (h *handler) permitsAddPieces(tx *types.Transaction) bool {
 	data := tx.Data()
 	const staticHeadBytes = 4 + 4*32
-	if len(data) < staticHeadBytes || !bytes.Equal(data[:4], addPiecesSelector) {
+	if len(data) < staticHeadBytes {
 		return false
 	}
 	// Only the static words govern payment and the choice of listener.

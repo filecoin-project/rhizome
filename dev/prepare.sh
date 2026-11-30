@@ -15,7 +15,7 @@ synapse_base=82833c2257aec923857107c50a0850e59c2821da
 
 case ${1:-stack} in
   stack) tools=(git flock cargo go cc make forge cast jq python3 docker) ;;
-  synapse) tools=(git flock node pnpm) ;;
+  synapse) tools=(git flock node pnpm docker) ;;
   *) printf 'usage: bash dev/prepare.sh [stack|synapse]\n' >&2; exit 2 ;;
 esac
 missing=()

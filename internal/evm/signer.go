@@ -60,15 +60,17 @@ func DialSigner(ctx context.Context, url string) (*RPCSigner, error) {
 
 func (s *RPCSigner) Close() { s.client.Close() }
 
-// CheckScope verifies a signer is reachable and configured for this sender
-// and deployment without requesting a signature.
-func (s *RPCSigner) CheckScope(ctx context.Context, cfg Config) error {
+// CheckScope verifies a signer is reachable and configured for this sender,
+// deployment and backend payee without requesting a signature.
+func (s *RPCSigner) CheckScope(ctx context.Context, cfg Config, curioPayee common.Address) error {
 	var actual signerwire.Scope
 	if err := s.client.CallContext(ctx, &actual, signerwire.InfoMethod); err != nil {
 		return fmt.Errorf("read signer scope: %w", err)
 	}
-	if actual.ChainID != hexutil.Uint64(cfg.ChainID.Uint64()) || actual.Sender != cfg.Sender || actual.Verifier != cfg.Verifier || actual.FWSS != cfg.FWSS {
-		return errors.New("signer scope does not match configured chain, sender, verifier, and FWSS")
+	if cfg.ChainID == nil || !cfg.ChainID.IsUint64() ||
+		actual.ChainID != hexutil.Uint64(cfg.ChainID.Uint64()) || actual.Sender != cfg.Sender ||
+		actual.Verifier != cfg.Verifier || actual.FWSS != cfg.FWSS || actual.CurioPayee != curioPayee {
+		return errors.New("signer scope does not match configured chain, sender, verifier, FWSS, and Curio payee")
 	}
 	return nil
 }
@@ -87,4 +89,23 @@ func (s *RPCSigner) SignTransaction(ctx context.Context, tx *types.Transaction, 
 		return nil, fmt.Errorf("decode signer result: %w", err)
 	}
 	return &signed, nil
+}
+
+func (s *RPCSigner) SignCreateDataSet(ctx context.Context, request signerwire.CreateDataSet) ([]byte, error) {
+	return s.signAuthorization(ctx, signerwire.SignCreateDataSetMethod, request)
+}
+
+func (s *RPCSigner) SignAddPieces(ctx context.Context, request signerwire.AddPieces) ([]byte, error) {
+	return s.signAuthorization(ctx, signerwire.SignAddPiecesMethod, request)
+}
+
+func (s *RPCSigner) signAuthorization(ctx context.Context, method string, request any) ([]byte, error) {
+	var signature hexutil.Bytes
+	if err := s.client.CallContext(ctx, &signature, method, request); err != nil {
+		return nil, err
+	}
+	if len(signature) != crypto.SignatureLength || (signature[crypto.RecoveryIDOffset] != 27 && signature[crypto.RecoveryIDOffset] != 28) {
+		return nil, errors.New("invalid FWSS signature returned by signer")
+	}
+	return signature, nil
 }

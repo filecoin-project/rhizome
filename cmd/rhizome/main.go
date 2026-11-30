@@ -13,8 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/backend"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/fulfillment"
+	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
+	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -57,15 +62,19 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	defer pool.Close()
 	db := store.New(pool)
+	workDB := fulfillmentstore.New(pool)
 	if !serve {
 		if err := db.Migrate(ctx); err != nil {
 			return errors.New("PostgreSQL migration failed")
+		}
+		if err := workDB.Migrate(ctx); err != nil {
+			return errors.New("fulfillment migration failed")
 		}
 		return nil
 	}
 	startup, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	if err := db.Ready(startup); err != nil {
+	if db.Ready(startup) != nil || workDB.Ready(startup) != nil {
 		return errors.New("PostgreSQL unavailable or migrations not applied")
 	}
 	signer, err := evm.DialSigner(startup, cfg.signerURL)
@@ -73,7 +82,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return errors.New("could not initialize signer connection")
 	}
 	defer signer.Close()
-	if err := signer.CheckScope(startup, cfg.chain); err != nil {
+	if err := signer.CheckScope(startup, cfg.chain, cfg.curioPayee); err != nil {
 		return errors.New("signer unavailable or its transaction scope does not match configuration")
 	}
 	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, signer)
@@ -81,6 +90,23 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return errors.New("could not verify configured devnet chain")
 	}
 	defer chain.Close()
+	curio, err := backend.Open(startup, backend.Config{
+		RPCURL: cfg.rpcURL, ServiceURL: cfg.curioPDP, ChainID: cfg.chain.ChainID,
+		Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Payer: cfg.chain.Sender, Payee: cfg.curioPayee, Depth: cfg.backendDepth,
+	}, signer)
+	if err != nil {
+		return errors.New("could not initialize the Curio backend adapter")
+	}
+	defer curio.Close()
+	proofRPC, err := rpc.DialContext(startup, cfg.rpcURL)
+	if err != nil {
+		return errors.New("could not initialize proving chain access")
+	}
+	defer proofRPC.Close()
+	prover, err := proving.New(proving.Config{Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Sender: cfg.chain.Sender}, proofRPC)
+	if err != nil {
+		return errors.New("could not initialize the proving adapter")
+	}
 	obs, flush, err := telemetry.New(startup, logger, cfg.exportTrace)
 	if err != nil {
 		return errors.New("could not initialize telemetry")
@@ -99,23 +125,27 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	return serveHTTP(ctx, cfg, db, api, txmanager.New(db, chain, cfg.chain, obs, logger), obs, logger)
+	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
+	fulfill := fulfillment.New(workDB, db, chain, curio, prover, cfg.chain, route, obs, logger)
+	return serveHTTP(ctx, cfg, db, workDB, api, txmanager.New(db, chain, cfg.chain, obs, logger), fulfill, obs, logger)
 }
 
-func serveHTTP(ctx context.Context, cfg config, db *store.Store, apiHandler http.Handler, worker *txmanager.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
+func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfillmentstore.Store, apiHandler http.Handler,
+	worker *txmanager.Worker, fulfill *fulfillment.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
 	admin.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	admin.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		probe, cancel := context.WithTimeout(r.Context(), 600*time.Millisecond)
 		defer cancel()
-		if draining.Load() || db.Ready(probe) != nil {
+		if draining.Load() || db.Ready(probe) != nil || workDB.Ready(probe) != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
 	admin.Handle("GET /metrics", obs.Metrics())
+	admin.HandleFunc("GET /devnet/fulfillment", fulfill.Status)
 	admit := make(chan struct{}, 64)
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !draining.Load() {
@@ -152,10 +182,16 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, apiHandler http
 	defer stopClaims()
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
-	workerDone := make(chan struct{})
+	wgWorkers := make(chan struct{})
 	go func() {
-		defer close(workerDone)
-		worker.Run(claims, workerCtx)
+		txDone := make(chan struct{})
+		go func() {
+			defer close(txDone)
+			worker.Run(claims, workerCtx)
+		}()
+		fulfill.Run(claims, workerCtx)
+		<-txDone
+		close(wgWorkers)
 	}()
 	logger.Info("rhizome serving disposable devnet", "api", cfg.httpAddr, "admin", cfg.adminAddr)
 	var err error
@@ -174,10 +210,10 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, apiHandler http
 		}
 	}
 	select {
-	case <-workerDone:
+	case <-wgWorkers:
 	case <-drain.Done():
 		cancelWorker()
-		<-workerDone
+		<-wgWorkers
 	}
 	return err
 }
