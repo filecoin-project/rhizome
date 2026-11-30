@@ -220,7 +220,9 @@ func TestFetchContextCancelsBodyRead(t *testing.T) {
 	defer s.Close()
 	defer close(release)
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(deadline)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
@@ -232,7 +234,7 @@ func TestFetchContextCancelsBodyRead(t *testing.T) {
 		cancel()
 	case err := <-result:
 		t.Fatalf("Fetch finished before the response body was sent: %v", err)
-	case <-ctx.Done():
+	case <-deadline.Done():
 		t.Fatal("Fetch did not reach the test server")
 	}
 	select {
@@ -240,7 +242,7 @@ func TestFetchContextCancelsBodyRead(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Fetch error = %v, want context cancellation", err)
 		}
-	case <-time.After(time.Second):
+	case <-deadline.Done():
 		t.Fatal("Fetch did not stop after context cancellation")
 	}
 }

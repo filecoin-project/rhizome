@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -83,15 +82,16 @@ func readProof(ctx context.Context, q querier, predicate string, args ...any) (P
 	var nonce, signedHash, cancellationHash, txHash, blockHash, blockNumber *string
 	var signedBytes, cancellationBytes, raw []byte
 	var success bool
-	err := q.QueryRow(ctx, `SELECT p.key, p.chain_id::text, p.sender, p.target, p.value::text, p.gas_limit::text,
-		p.calldata, p.expected, p.sender_nonce::text, p.signed_hash, p.signed_bytes, p.cancellation_hash,
-		p.cancellation_bytes, p.broadcast, p.canceled, r.tx_hash, r.block_hash, r.block_number::text,
-		coalesce(r.success, false), r.raw
+	err := q.QueryRow(ctx, `SELECT p.key, p.chain_id::text, p.sender, p.target, p.value::text, p.gas_limit::text, p.calldata,
+		p.expected, p.sender_nonce::text,
+		p.signed_hash, p.signed_bytes, p.cancellation_hash, p.cancellation_bytes, p.broadcast, p.canceled,
+		r.tx_hash, r.block_hash, r.block_number::text, coalesce(r.success, false), r.raw
 		FROM rhizome_fulfillment_proofs AS p LEFT JOIN rhizome_fulfillment_proof_receipts AS r
 		ON r.proof_id = p.id AND r.tx_hash = p.receipt_tx_hash AND r.block_hash = p.receipt_block_hash `+predicate, args...).Scan(
-		&p.Key, &p.Call.ChainID, &p.Call.Sender, &p.Call.Target, &p.Call.Value, &gasLimit,
-		&p.Call.Data, &p.Expected, &nonce, &signedHash, &signedBytes, &cancellationHash, &cancellationBytes,
-		&p.Broadcast, &p.Canceled, &txHash, &blockHash, &blockNumber, &success, &raw)
+		&p.Key, &p.Call.ChainID, &p.Call.Sender, &p.Call.Target, &p.Call.Value, &gasLimit, &p.Call.Data,
+		&p.Expected, &nonce,
+		&signedHash, &signedBytes, &cancellationHash, &cancellationBytes, &p.Broadcast, &p.Canceled,
+		&txHash, &blockHash, &blockNumber, &success, &raw)
 	if err != nil {
 		return Proof{}, noRows(err, ErrNotFound)
 	}
@@ -188,11 +188,11 @@ func (s *Store) withProof(ctx context.Context, lease Lease, key string, apply fu
 	return s.withLease(ctx, lease, func(tx pgx.Tx) error {
 		// The scope fence serializes all application writes to this proof row.
 		var p proofState
-		err := tx.QueryRow(ctx, `SELECT id, chain_id::text, sender, sender_nonce::text, signed_hash,
-			cancellation_hash, receipt_tx_hash, receipt_block_hash, broadcast, canceled
+		err := tx.QueryRow(ctx, `SELECT id, chain_id::text, sender, sender_nonce::text,
+			signed_hash, cancellation_hash, receipt_tx_hash, receipt_block_hash, broadcast, canceled
 			FROM rhizome_fulfillment_proofs WHERE scope = $1 AND key = $2`, lease.Scope, key).Scan(
-			&p.id, &p.chainID, &p.sender, &p.nonce, &p.signedHash, &p.cancellationHash, &p.receiptTx, &p.receiptBlock,
-			&p.broadcast, &p.canceled)
+			&p.id, &p.chainID, &p.sender, &p.nonce,
+			&p.signedHash, &p.cancellationHash, &p.receiptTx, &p.receiptBlock, &p.broadcast, &p.canceled)
 		if err != nil {
 			return noRows(err, ErrNotFound)
 		}
@@ -221,32 +221,22 @@ func (s *Store) ReserveProofNonce(ctx context.Context, lease Lease, key string, 
 		if reservation != nil {
 			return ErrSenderBusy
 		}
-		// Use a fresh statement snapshot after taking the lock: an admission
-		// may have published its reservation while this transaction waited.
-		var busy bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rhizome_admissions
-			WHERE chain_id = $1::text::numeric AND sender = $2 AND reserved)`, p.chainID, p.sender).Scan(&busy); err != nil {
+		if err := store.CheckAdmissionReservation(ctx, tx, p.chainID, p.sender); err != nil {
 			return err
 		}
-		if busy {
-			return ErrSenderBusy
+		var err error
+		nonce, err = store.NextSenderNonce(chainNext, floor)
+		if err == store.ErrSenderNonceExhausted {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
-		nonce = chainNext
-		if floor != nil {
-			n, err := strconv.ParseUint(*floor, 10, 64)
-			if err != nil {
-				return fmt.Errorf("read sender nonce floor: %w", err)
-			}
-			nonce = max(nonce, n)
-		}
-		if nonce == math.MaxUint64 {
-			return fmt.Errorf("%w: sender nonce exhausted", ErrInvalid)
+		if err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE rhizome_senders SET proof_reservation = $3::uuid::text
 			WHERE chain_id = $1::text::numeric AND sender = $2`, p.chainID, p.sender, p.id); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET sender_nonce = $2::text::numeric WHERE id = $1`,
+		_, err = tx.Exec(ctx, `UPDATE rhizome_fulfillment_proofs SET sender_nonce = $2::text::numeric WHERE id = $1`,
 			p.id, strconv.FormatUint(nonce, 10))
 		return err
 	})

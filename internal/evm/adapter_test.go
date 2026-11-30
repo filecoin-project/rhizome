@@ -14,10 +14,11 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 )
 
 type testChain struct {
-	block       *blockEvidence
+	block       *chainevidence.Block
 	cfg         Config
 	calldata    []byte
 	value       *big.Int
@@ -48,12 +49,12 @@ func newTestAdapter(t *testing.T, stub *testChain) *Adapter {
 	return a
 }
 
-func fixtureBlock() *blockEvidence {
+func fixtureBlock() *chainevidence.Block {
 	number := hexutil.Uint64(37)
-	return &blockEvidence{Hash: common.HexToHash("0x173d"), Number: &number}
+	return &chainevidence.Block{Hash: common.HexToHash("0x173d"), Number: &number}
 }
 
-func (s *testChain) GetBlockByNumber(_ context.Context, at string, full bool) (*blockEvidence, error) {
+func (s *testChain) GetBlockByNumber(_ context.Context, at string, full bool) (*chainevidence.Block, error) {
 	if full || at != "latest" && at != "0x25" {
 		return nil, errors.New("unexpected block query")
 	}
@@ -220,7 +221,7 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 		if data == nil {
 			data = []byte{}
 		}
-		logs = append(logs, &types.Log{Address: address, Data: data, Topics: topics, BlockHash: stub.block.Hash, BlockNumber: 37, TxHash: signed.Hash, Index: uint(len(logs))})
+		logs = append(logs, &types.Log{Address: address, Data: data, Topics: topics, BlockHash: stub.block.Hash, BlockNumber: 37, TxHash: signed.Hash, Index: 5 + uint(len(logs))})
 	}
 
 	created := fwssABI.Events["DataSetCreated"]
@@ -255,6 +256,13 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if _, err := a.Receipt(ctx, signed.Hash, auth.Calldata, new(big.Int)); err == nil {
 		t.Fatal("accepted a receipt for a different value")
 	}
+	index := logs[1].Index
+	logs[1].Index = logs[0].Index
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+		t.Fatalf("accepted duplicate block-wide log index: %+v, %v", out, err)
+	}
+	logs[1].Index = index
 	wrong := logs[4].Topics[2]
 	logs[4].Topics[2] = common.BigToHash(big.NewInt(7)) // CID and event count still agree.
 	loadReceipt()

@@ -1,23 +1,22 @@
 package proving
 
 import (
-	"bytes"
 	"context"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
 // The pinned PDPVerifier and FWSS dispatcher/view contract signatures.
-var contract = mustABI(`[
+var contract = chainevidence.MustABI(`[
 {"type":"function","name":"dataSetLive","inputs":[{"type":"uint256"}],"outputs":[{"type":"bool"}]},
 {"type":"function","name":"getDataSetListener","inputs":[{"type":"uint256"}],"outputs":[{"type":"address"}]},
 {"type":"function","name":"getDataSetLeafCount","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
@@ -44,14 +43,6 @@ var contract = mustABI(`[
 {"type":"event","name":"FaultRecord","inputs":[{"type":"uint256","indexed":true},{"type":"uint256"},{"type":"uint256"}]}
 ]`)
 
-func mustABI(source string) abi.ABI {
-	parsed, err := abi.JSON(strings.NewReader(source))
-	if err != nil {
-		panic(err)
-	}
-	return parsed
-}
-
 func uintArg(v uint64) *big.Int { return new(big.Int).SetUint64(v) }
 
 func uintValue(v any, name string) (uint64, error) {
@@ -62,42 +53,10 @@ func uintValue(v any, name string) (uint64, error) {
 	return n.Uint64(), nil
 }
 
-func unpack(args abi.Arguments, data []byte) ([]any, error) {
-	values, err := args.Unpack(data)
-	if err != nil {
-		return nil, err
-	}
-	canonical, err := args.Pack(values...)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(canonical, data) {
-		return nil, errors.New("noncanonical ABI encoding")
-	}
-	return values, nil
-}
-
-type block struct {
-	Hash         common.Hash
-	Number       *hexutil.Uint64
-	Transactions []common.Hash
-}
-
-func (a *Adapter) block(ctx context.Context, selector any) (*block, error) {
-	var b *block
-	if err := a.client.CallContext(ctx, &b, "eth_getBlockByNumber", selector, false); err != nil {
-		return nil, fmt.Errorf("read canonical block: %w", err)
-	}
-	if b != nil && (b.Hash == (common.Hash{}) || b.Number == nil) {
-		return nil, errors.New("missing canonical block identity")
-	}
-	return b, nil
-}
-
 func (a *Adapter) latest(ctx context.Context) (evm.View, error) {
-	b, err := a.block(ctx, "latest")
+	b, err := chainevidence.ReadBlock(ctx, a.client, "latest")
 	if err != nil {
-		return evm.View{}, err
+		return evm.View{}, fmt.Errorf("read canonical head: %w", err)
 	}
 	if b == nil {
 		return evm.View{}, errors.New("no canonical head")
@@ -149,7 +108,7 @@ func (a *Adapter) readAll(ctx context.Context, view evm.View, reads []readReques
 		if batch[i].Error != nil {
 			return fmt.Errorf("read %s: %w", r.name, batch[i].Error)
 		}
-		values, err := unpack(contract.Methods[r.name].Outputs, raw[i])
+		values, err := chainevidence.UnpackCanonical(contract.Methods[r.name].Outputs, raw[i])
 		if err != nil {
 			return fmt.Errorf("decode %s: %w", r.name, err)
 		}

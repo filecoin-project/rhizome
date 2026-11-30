@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { devnet } from '@filoz/synapse-core/chains'
 import * as Piece from '@filoz/synapse-core/piece'
@@ -13,7 +13,8 @@ import { Synapse } from '@filoz/synapse-sdk'
 import { decodeFunctionData, http, isAddressEqual, parseAbi, parseEventLogs, zeroAddress } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 
-const [run, mode, replayDir] = process.argv.slice(2)
+const [waitModule, run, mode, replayDir] = process.argv.slice(2)
+const { getJSON, waitForEvidence } = await import(pathToFileURL(waitModule).href)
 const reorg = mode === '--reorg'
 const runCommand = promisify(execFile)
 const config = JSON.parse(await readFile(join(run, 'smoke.json'), 'utf8'))
@@ -60,14 +61,8 @@ function fixture(name, size) {
   return createHash('shake256', { outputLength: size }).update(`rhizome dev smoke: ${name}`).digest()
 }
 
-async function httpJSON(base, path) {
-  const response = await fetch(new URL(path, base), { signal: AbortSignal.timeout(5000), redirect: 'error' })
-  assert.equal(response.status, 200, `GET ${path}`)
-  return response.json()
-}
-
 function fulfillment() {
-  return httpJSON(config.adminEndpoint, '/devnet/fulfillment')
+  return getJSON(config.adminEndpoint, '/devnet/fulfillment', { pendingOn503: true })
 }
 
 async function checkBytes(cid, data) {
@@ -98,6 +93,7 @@ async function pdpTransaction(hash, sender, abi = chain.contracts.pdp.abi) {
 async function waitForBackend(uploads) {
   return waitUntil('confirmed Curio dataset and placements', async () => {
     const state = await fulfillment()
+    if (!state) return null
     const placements = uploads.map(({ pieceCid }) => state.placements.find(({ cid }) => cid === pieceCid))
     if (!state.backendDatasetId || placements.some((placement) => !placement)) return null
     return { dataSetId: state.backendDatasetId, placements }
@@ -116,7 +112,7 @@ async function checkBackend(dir, backend, data) {
   const dataset = await getDataSet(client, { dataSetId })
   assert(dataset && isAddressEqual(dataset.payer, config.msp) && isAddressEqual(dataset.payee, config.worker),
     'backend FWSS data set must be paid by the MSP and pay Curio')
-  const tracked = await httpJSON(config.curioServiceURL, `/pdp/data-sets/${dataSetId}`)
+  const tracked = await getJSON(config.curioServiceURL, `/pdp/data-sets/${dataSetId}`)
   assert.equal(BigInt(tracked.id), dataSetId)
 
   const receipts = await Promise.all(backend.placements.map(async ({ cid, pieceId, txHash }, i) => {
@@ -177,6 +173,7 @@ async function waitForClientProof(dataSetId, appendHash) {
   const target = await proofTarget(dataSetId, receipt.blockNumber)
   return waitUntil('Rhizome client-facing provePossession', async () => {
     const state = await fulfillment()
+    if (!state) return null
     const recorded = new Set(state.proofs.filter(({ datasetId }) => BigInt(datasetId) === dataSetId)
       .map(({ txHash }) => txHash.toLowerCase()))
     return recorded.size && checkProof(target, config.msp, recorded)
@@ -221,14 +218,8 @@ async function checkReplays(dir, results) {
   }
 }
 
-async function waitUntil(label, check, timeout = 45_000) {
-  const expires = performance.now() + timeout
-  while (performance.now() < expires) {
-    const found = await check()
-    if (found) return found
-    await sleep(1000)
-  }
-  throw new Error(`Timed out waiting for ${label}`)
+function waitUntil(label, check, timeout = 45_000) {
+  return waitForEvidence(config.rpcUrl, label, check, timeout)
 }
 
 async function storedReceipt(hash) {

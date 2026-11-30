@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 )
 
 var errWrongReceipt = errors.New("backend receipt does not correlate with the frozen operation")
@@ -110,7 +111,7 @@ func (c *Client) Observe(ctx context.Context, op Operation, hash common.Hash) (*
 	return out, nil
 }
 
-func (c *Client) findSuccess(ctx context.Context, view *block, op Operation, expected outcome) (*Inclusion, error) {
+func (c *Client) findSuccess(ctx context.Context, view *chainevidence.Block, op Operation, expected outcome) (*Inclusion, error) {
 	set := common.BigToHash(uintBig(expected.dataset))
 	topics := []common.Hash{fwssABI.Events["DataSetCreated"].ID, set}
 	if op.Kind == Add {
@@ -153,7 +154,7 @@ type minedReceipt struct {
 	Logs        []*types.Log    `json:"logs"`
 }
 
-func (c *Client) receipt(ctx context.Context, view *block, op Operation, hash common.Hash, expected *outcome) (*Inclusion, error) {
+func (c *Client) receipt(ctx context.Context, view *chainevidence.Block, op Operation, hash common.Hash, expected *outcome) (*Inclusion, error) {
 	var r *minedReceipt
 	if err := c.chain.CallContext(ctx, &r, "eth_getTransactionReceipt", hash); err != nil {
 		return nil, fmt.Errorf("read backend receipt: %w", err)
@@ -168,7 +169,7 @@ func (c *Client) receipt(ctx context.Context, view *block, op Operation, hash co
 	if err != nil || canonical == nil {
 		return nil, err
 	}
-	if uint64(*r.Index) >= uint64(len(canonical.Transactions)) || canonical.Transactions[*r.Index] != hash {
+	if !canonical.HasTransaction(uint64(*r.Index), hash) {
 		return nil, fmt.Errorf("%w: transaction is not at the receipt's canonical block index", errWrongReceipt)
 	}
 	var tx *struct {

@@ -102,7 +102,7 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim store.Claim) {
 }
 
 func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
-	op := claim.Admission
+	op := &claim.Admission
 	value, ok := new(big.Int).SetString(op.Call.Value, 10)
 	if !ok || value.Sign() < 0 || !common.IsHexAddress(op.Call.Sender) || common.HexToAddress(op.Call.Sender) != a.scope.Sender ||
 		!common.IsHexAddress(op.Call.Target) || common.HexToAddress(op.Call.Target) != a.scope.Verifier || op.Call.ChainID != a.scope.ChainID.String() {
@@ -118,65 +118,74 @@ func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
 		}
 		return a.db.Retry(ctx, claim, recheckAfter)
 	}
-	signed := op.Signed
-	if signed == nil {
-		signingCtx, done := a.obs.Stage(ctx, "sign_transaction")
-		var assigned uint64
-		if claim.SenderNonce != nil {
-			assigned = *claim.SenderNonce
-		} else {
-			next, err := a.chain.SenderNonce(signingCtx)
-			if err != nil {
-				done(err)
-				return err
-			}
-			assigned, err = a.db.ReserveNonce(signingCtx, claim, next)
-			if err != nil {
-				done(err)
-				return err
-			}
-		}
-		tx, err := a.chain.Sign(signingCtx, assigned, op.Call.Data, value, op.Call.GasLimit)
-		if err != nil {
-			done(err)
-			return err
-		}
-		signed = &store.SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}
-		err = a.db.SaveSigned(signingCtx, claim, *signed)
-		done(err)
+	var raw []byte
+	if op.Signed == nil {
+		var err error
+		raw, err = a.signAndSave(ctx, &claim, value)
 		if err != nil {
 			return err
 		}
 	} else {
-		receiptCtx, done := a.obs.Stage(ctx, "reconcile_receipt")
-		receipt, err := a.chain.Receipt(receiptCtx, common.HexToHash(signed.Hash), op.Call.Data, value)
-		if err != nil {
-			done(err)
+		found, err := a.reconcileReceipt(ctx, &claim, value)
+		if err != nil || found {
 			return err
 		}
-		if receipt != nil {
-			result := store.Receipt{BlockHash: receipt.BlockHash.Hex(), BlockNumber: receipt.BlockNumber, Success: receipt.Success, Raw: receipt.Raw}
-			if receipt.Success {
-				result.DatasetID = receipt.DataSetID.String()
-				result.PieceIDs = make([]string, len(receipt.PieceIDs))
-				for i, id := range receipt.PieceIDs {
-					result.PieceIDs[i] = id.String()
-				}
-			}
-			err := a.db.RecordReceipt(receiptCtx, claim, result, recheckAfter)
-			done(err)
-			if err == nil {
-				a.logger.InfoContext(ctx, "transaction outcome", "operation_id", op.ID, "tx_hash", signed.Hash, "success", result.Success)
-			}
-			return err
-		}
-		done(nil)
+		raw = op.Signed.Raw
 	}
 	broadcastCtx, done := a.obs.Stage(ctx, "broadcast_transaction")
-	err := a.chain.Broadcast(broadcastCtx, signed.Raw)
+	err := a.chain.Broadcast(broadcastCtx, raw)
 	done(err)
 	if err != nil {
 		return err
 	}
 	return a.db.MarkSubmitted(ctx, claim, retryDelay)
+}
+
+func (a *Worker) signAndSave(ctx context.Context, claim *store.Claim, value *big.Int) (_ []byte, err error) {
+	signingCtx, done := a.obs.Stage(ctx, "sign_transaction")
+	defer func() { done(err) }()
+	var assigned uint64
+	if claim.SenderNonce != nil {
+		assigned = *claim.SenderNonce
+	} else {
+		next, err := a.chain.SenderNonce(signingCtx)
+		if err != nil {
+			return nil, err
+		}
+		assigned, err = a.db.ReserveNonce(signingCtx, *claim, next)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx, err := a.chain.Sign(signingCtx, assigned, claim.Call.Data, value, claim.Call.GasLimit)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.db.SaveSigned(signingCtx, *claim, store.SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}); err != nil {
+		return nil, err
+	}
+	return tx.Raw, nil
+}
+
+func (a *Worker) reconcileReceipt(ctx context.Context, claim *store.Claim, value *big.Int) (bool, error) {
+	receiptCtx, done := a.obs.Stage(ctx, "reconcile_receipt")
+	receipt, err := a.chain.Receipt(receiptCtx, common.HexToHash(claim.Signed.Hash), claim.Call.Data, value)
+	if err != nil || receipt == nil {
+		done(err)
+		return false, err
+	}
+	result := store.Receipt{BlockHash: receipt.BlockHash.Hex(), BlockNumber: receipt.BlockNumber, Success: receipt.Success, Raw: receipt.Raw}
+	if receipt.Success {
+		result.DatasetID = receipt.DataSetID.String()
+		result.PieceIDs = make([]string, len(receipt.PieceIDs))
+		for i, id := range receipt.PieceIDs {
+			result.PieceIDs[i] = id.String()
+		}
+	}
+	err = a.db.RecordReceipt(receiptCtx, *claim, result, recheckAfter)
+	done(err)
+	if err == nil {
+		a.logger.InfoContext(ctx, "transaction outcome", "operation_id", claim.ID, "tx_hash", claim.Signed.Hash, "success", result.Success)
+	}
+	return true, err
 }

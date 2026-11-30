@@ -20,6 +20,10 @@ const (
 	providerRetryGap = 8 // epochs; avoid repeated provider sends while a response is uncertain
 )
 
+func datasetPlacementPrefix(id uint64) string {
+	return placementPrefix + strconv.FormatUint(id, 10) + "/"
+}
+
 type backendSlot struct {
 	Operation  backend.Operation
 	Hash       common.Hash
@@ -48,7 +52,7 @@ func (w *Worker) advanceBackend(ctx context.Context, lease fulfillmentstore.Leas
 	if err != nil || created == nil {
 		return err
 	}
-	prefix := placementPrefix + strconv.FormatUint(created.DataSetID, 10) + "/"
+	prefix := datasetPlacementPrefix(created.DataSetID)
 	if w.scanPlacement || cid == "" {
 		w.scanPlacement = false
 		row, err := w.saved.NextRecord(ctx, w.scope, prefix, w.backendCursor)
@@ -78,6 +82,13 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 	if err != nil {
 		return nil, err
 	}
+	checkpoint := func() error {
+		if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+			return err
+		}
+		rev++
+		return nil
+	}
 	if rev == 0 {
 		if prepare == nil {
 			return nil, errors.New("missing persisted Curio operation")
@@ -90,10 +101,9 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 		if err != nil {
 			return nil, err
 		}
-		if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+		if err := checkpoint(); err != nil {
 			return nil, err
 		}
-		rev++
 	}
 	if creation != nil && slot.Operation.CreationBlockHash != creation.BlockHash {
 		if slot.Operation.DataSetID != creation.DataSetID || slot.Operation.ClientDataSetID != creation.ClientDataSetID {
@@ -101,10 +111,9 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 		}
 		// Block reference is mutable evidence, not the signed authorization.
 		slot.Operation.CreationBlockHash, slot.Operation.CreationBlockNumber = creation.BlockHash, creation.BlockNumber
-		if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+		if err := checkpoint(); err != nil {
 			return nil, err
 		}
-		rev++
 	}
 	if slot.Inclusion != nil {
 		canonical, err := w.backend.Canonical(ctx, slot.Inclusion)
@@ -114,21 +123,26 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 		if canonical {
 			if !slot.Inclusion.Success {
 				slot.LastRevert, slot.Inclusion, slot.Hash, slot.Orphaned = slot.Inclusion, nil, common.Hash{}, false
-				if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+				if err := checkpoint(); err != nil {
 					return nil, err
 				}
-				rev++
-			} else if readyBackend(slot.Operation.Kind, slot.Inclusion) {
+			} else if slot.Inclusion.ProviderTracked {
+				if slot.Operation.Kind != backend.Create {
+					return slot.Inclusion, nil
+				}
+				ready, err := w.backend.CreationReady(ctx, slot.Inclusion)
+				if err != nil || !ready {
+					return nil, err
+				}
 				return slot.Inclusion, nil
 			}
 		} else {
 			// Keep the provider's original response alias for a replacement
 			// or re-inclusion until it has been reconciled.
 			slot.Inclusion, slot.LastIssue, slot.Orphaned = nil, &height, true
-			if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+			if err := checkpoint(); err != nil {
 				return nil, err
 			}
-			rev++
 		}
 	}
 	inclusion, err := w.backend.Observe(ctx, slot.Operation, slot.Hash)
@@ -139,7 +153,7 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 		first := slot.Inclusion == nil || slot.Inclusion.BlockHash != inclusion.BlockHash || slot.Inclusion.ProviderTracked != inclusion.ProviderTracked || slot.Inclusion.Finalized != inclusion.Finalized
 		if first {
 			slot.Inclusion, slot.Orphaned = inclusion, false
-			if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+			if err := checkpoint(); err != nil {
 				return nil, err
 			}
 			w.logger.InfoContext(ctx, "backend outcome", "kind", slot.Operation.Kind, "dataset_id", inclusion.DataSetID,
@@ -164,7 +178,7 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 	// Curio. Timeout does not license a fresh authorization. A bounded replay
 	// can only use these same bytes, and only after checking the chain outcome.
 	slot.LastIssue = &height
-	if err := saveRecord(ctx, w.saved, lease, key, rev, slot); err != nil {
+	if err := checkpoint(); err != nil {
 		return nil, err
 	}
 	hash, err := w.backend.Submit(ctx, slot.Operation)
@@ -172,7 +186,7 @@ func (w *Worker) reconcileBackend(ctx context.Context, lease fulfillmentstore.Le
 		return nil, fmt.Errorf("submit retained Curio request: %w", err)
 	}
 	slot.Hash, slot.Orphaned = hash, false
-	return nil, saveRecord(ctx, w.saved, lease, key, rev+1, slot)
+	return nil, checkpoint()
 }
 
 func readyBackend(kind backend.Kind, inclusion *backend.Inclusion) bool {

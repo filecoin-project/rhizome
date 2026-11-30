@@ -239,19 +239,22 @@ func readAdmission(ctx context.Context, db querier, predicate string, args ...an
 	var id pgtype.UUID
 	var count int
 	var gasLimit, preflightBlockNumber string
-	err := db.QueryRow(ctx, `SELECT a.id, a.id::text, a.client, a.client_dataset_id::text,
-		coalesce(a.routed_dataset_id::text, ''), a.binding, a.entry_count,
+	err := db.QueryRow(ctx, `SELECT
+		a.id, a.id::text, a.client, a.client_dataset_id::text, coalesce(a.routed_dataset_id::text, ''), a.binding, a.entry_count,
 		a.chain_id::text, a.sender, a.target, a.value::text, a.gas_limit::text, a.calldata,
-		a.preflight_block_hash, a.preflight_block_number::text, a.state, a.signed_hash, a.signed_bytes,
+		a.preflight_block_hash, a.preflight_block_number::text, a.state,
+		a.signed_hash, a.signed_bytes,
 		n.fwss, n.payer, n.nonce::text, c.nonce::text,
 		r.block_hash, r.block_number::text, r.success, r.dataset_id::text, r.piece_ids, r.raw
 		FROM rhizome_admissions AS a
 		JOIN rhizome_fwss_nonce_claims AS n ON n.admission_id = a.id AND n.role = 'add'
 		LEFT JOIN rhizome_fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
 		LEFT JOIN rhizome_receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-		`+predicate, args...).Scan(&id, &a.ID, &a.Client, &a.ClientDatasetID, &a.RoutedDatasetID, &a.Binding, &count,
+		`+predicate, args...).Scan(
+		&id, &a.ID, &a.Client, &a.ClientDatasetID, &a.RoutedDatasetID, &a.Binding, &count,
 		&a.Call.ChainID, &a.Call.Sender, &a.Call.Target, &a.Call.Value, &gasLimit, &a.Call.Data,
-		&a.PreflightBlockHash, &preflightBlockNumber, &a.State, &signedHash, &signed.Raw,
+		&a.PreflightBlockHash, &preflightBlockNumber, &a.State,
+		&signedHash, &signed.Raw,
 		&a.AddNonce.FWSS, &a.AddNonce.Payer, &a.AddNonce.Nonce, &createNonce,
 		&blockHash, &blockNumber, &success, &datasetID, &receipt.PieceIDs, &receipt.Raw)
 	if err != nil {

@@ -165,24 +165,8 @@ func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease,
 	}
 	action := proving.Action{Kind: plan.Kind, Key: plan.SemanticKey, ExpectedState: plan.ExpectedState,
 		Calldata: op.Call.Data, Value: value, Gas: op.Call.GasLimit}
-	if op.Signed != nil && op.Broadcast {
-		included, err := w.proving.Receipt(ctx, common.HexToHash(op.Signed.Hash), action)
-		if err != nil {
-			return err
-		}
-		if included != nil {
-			return w.recordProofOutcome(ctx, lease, op.Key, op.Signed.Hash, string(plan.Kind), plan.Dataset, included)
-		}
-		if op.Cancellation != nil {
-			included, err := w.proving.ReceiptCancellation(ctx, common.HexToHash(op.Cancellation.Hash), plan.Dataset)
-			if err != nil {
-				return err
-			}
-			if included != nil {
-				return w.recordProofOutcome(ctx, lease, op.Key, op.Cancellation.Hash, "cancel", plan.Dataset, included)
-			}
-			return w.chain.Broadcast(ctx, op.Cancellation.Raw)
-		}
+	if handled, err := w.reconcileProofBroadcast(ctx, lease, op, plan, action); handled || err != nil {
+		return err
 	}
 	valid, err := w.proving.Check(ctx, action)
 	if err != nil {
@@ -192,49 +176,91 @@ func (w *Worker) executeProof(ctx context.Context, lease fulfillmentstore.Lease,
 		if !op.Broadcast {
 			return w.saved.CancelProof(ctx, lease, op.Key)
 		}
-		data, gas, err := w.proving.Cancellation(ctx, plan.Dataset)
-		if err != nil {
-			return err
-		}
-		tx, err := w.chain.SignReplacement(ctx, op.Signed.Raw, data, gas)
-		if err != nil {
-			return err
-		}
-		if err := w.saved.SaveProofCancellation(ctx, lease, op.Key, store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}); err != nil {
-			return err
-		}
-		return w.chain.Broadcast(ctx, tx.Raw)
+		return w.replaceProofWithCancellation(ctx, lease, op, plan.Dataset)
 	}
-	signed := op.Signed
-	if signed == nil {
-		var nonce uint64
-		if op.SenderNonce != nil {
-			nonce = *op.SenderNonce
-		} else {
-			next, err := w.chain.SenderNonce(ctx)
-			if err != nil {
-				return err
-			}
-			nonce, err = w.saved.ReserveProofNonce(ctx, lease, op.Key, next)
-			if err != nil {
-				return err
-			}
-		}
-		tx, err := w.chain.Sign(ctx, nonce, action.Calldata, action.Value, action.Gas)
+	var raw []byte
+	if op.Signed != nil {
+		raw = op.Signed.Raw
+	} else {
+		raw, err = w.signAndCheckpointProof(ctx, lease, op, action)
 		if err != nil {
-			return err
-		}
-		signed = &store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}
-		if err := w.saved.SaveProofSigned(ctx, lease, op.Key, *signed); err != nil {
 			return err
 		}
 	}
+	// Mark the broadcast attempt before sending so recovery checks for receipts.
 	if !op.Broadcast {
 		if err := w.saved.MarkProofBroadcast(ctx, lease, op.Key); err != nil {
 			return err
 		}
 	}
-	return w.chain.Broadcast(ctx, signed.Raw)
+	return w.chain.Broadcast(ctx, raw)
+}
+
+// Reconcile the original transaction first, even when a cancellation is pending.
+// With neither a receipt nor a saved replacement, the caller rechecks the proof.
+func (w *Worker) reconcileProofBroadcast(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, plan proofPlan, action proving.Action) (bool, error) {
+	if op.Signed == nil || !op.Broadcast {
+		return false, nil
+	}
+	included, err := w.proving.Receipt(ctx, common.HexToHash(op.Signed.Hash), action)
+	if err != nil {
+		return false, err
+	}
+	if included != nil {
+		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Signed.Hash, string(plan.Kind), plan.Dataset, included)
+	}
+	if op.Cancellation == nil {
+		return false, nil
+	}
+	included, err = w.proving.ReceiptCancellation(ctx, common.HexToHash(op.Cancellation.Hash), plan.Dataset)
+	if err != nil {
+		return false, err
+	}
+	if included != nil {
+		return true, w.recordProofOutcome(ctx, lease, op.Key, op.Cancellation.Hash, "cancel", plan.Dataset, included)
+	}
+	return true, w.chain.Broadcast(ctx, op.Cancellation.Raw)
+}
+
+func (w *Worker) replaceProofWithCancellation(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, dataset uint64) error {
+	data, gas, err := w.proving.Cancellation(ctx, dataset)
+	if err != nil {
+		return err
+	}
+	tx, err := w.chain.SignReplacement(ctx, op.Signed.Raw, data, gas)
+	if err != nil {
+		return err
+	}
+	// Save the replacement before sending so recovery can check or resend it.
+	if err := w.saved.SaveProofCancellation(ctx, lease, op.Key, store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}); err != nil {
+		return err
+	}
+	return w.chain.Broadcast(ctx, tx.Raw)
+}
+
+func (w *Worker) signAndCheckpointProof(ctx context.Context, lease fulfillmentstore.Lease, op fulfillmentstore.Proof, action proving.Action) ([]byte, error) {
+	var nonce uint64
+	if op.SenderNonce != nil {
+		nonce = *op.SenderNonce
+	} else {
+		next, err := w.chain.SenderNonce(ctx)
+		if err != nil {
+			return nil, err
+		}
+		nonce, err = w.saved.ReserveProofNonce(ctx, lease, op.Key, next)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx, err := w.chain.Sign(ctx, nonce, action.Calldata, action.Value, action.Gas)
+	if err != nil {
+		return nil, err
+	}
+	signed := store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}
+	if err := w.saved.SaveProofSigned(ctx, lease, op.Key, signed); err != nil {
+		return nil, err
+	}
+	return signed.Raw, nil
 }
 
 func (w *Worker) recordProofOutcome(ctx context.Context, lease fulfillmentstore.Lease, key, hash, kind string, dataset uint64, included *evm.Inclusion) error {

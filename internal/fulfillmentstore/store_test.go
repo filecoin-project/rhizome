@@ -3,14 +3,14 @@ package fulfillmentstore
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
-	"os"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,29 +18,8 @@ import (
 
 func postgres(t *testing.T) (context.Context, *pgxpool.Pool, *Store, *store.Store) {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	t.Cleanup(cancel)
-	admin := must(pgxpool.New(ctx, url))(t)
-	t.Cleanup(admin.Close)
-	name := pgx.Identifier{"rhizome_fulfillment_test_" + strings.ToLower(rand.Text())}.Sanitize()
-	_, err := admin.Exec(ctx, `CREATE SCHEMA `+name)
-	checkError(t, err, nil)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, err := admin.Exec(ctx, `DROP SCHEMA `+name+` CASCADE`)
-		if err != nil {
-			t.Error(err)
-		}
-	})
-	config := must(pgxpool.ParseConfig(url))(t)
-	config.ConnConfig.RuntimeParams["search_path"] = name
-	pool := must(pgxpool.NewWithConfig(ctx, config))(t)
-	t.Cleanup(pool.Close)
+	ctx, pools := testdb.Postgres(t, 1)
+	pool := pools[0]
 	legacy, workflow := store.New(pool), New(pool)
 	checkError(t, legacy.Migrate(ctx), nil)
 	checkError(t, workflow.Migrate(ctx), nil)
@@ -123,7 +102,7 @@ func TestPostgresLeaseTakeoverKeepsExactProviderRequest(t *testing.T) {
 }
 
 func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
-	ctx, _, db, admissions := postgres(t)
+	ctx, pool, db, admissions := postgres(t)
 	lease := must(db.Acquire(ctx, "devnet", time.Minute))(t)
 	call := store.Call{
 		ChainID: "314159", Sender: word("c", 40), Target: word("d", 40), Value: "0",
@@ -159,6 +138,8 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	_, err := db.ReserveProofNonce(ctx, lease, key, 10)
 	checkError(t, err, ErrSenderBusy)
 	settleAdmission(first, word("1", 64), word("2", 64))
+	_, err = db.ReserveProofNonce(ctx, lease, key, math.MaxUint64)
+	checkError(t, err, ErrInvalid)
 	if n := must(db.ReserveProofNonce(ctx, lease, key, 10))(t); n != 11 {
 		t.Fatalf("proof nonce = %d; want 11 from shared floor", n)
 	}
@@ -174,6 +155,19 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 
 	second := accept("2")
 	_, err = admissions.ReserveNonce(ctx, second, 10)
+	checkError(t, err, store.ErrSenderBusy)
+
+	// A legacy worker bypasses Go error classification, but the same row
+	// update under the sender lock must still fail at the SQL trigger.
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM rhizome_senders
+			WHERE chain_id = $1::text::numeric AND sender = $2 FOR NO KEY UPDATE`, call.ChainID, call.Sender); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE rhizome_admissions SET sender_nonce = 11, reserved = true
+			WHERE id = $1::text::uuid`, second.ID)
+		return err
+	})
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
 		t.Fatalf("legacy admission worker reserved the proof lane or got nonretryable error: %v", err)

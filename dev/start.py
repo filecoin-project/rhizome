@@ -49,7 +49,7 @@ def healthy(url):
         return False
 
 
-def signer_ready(sender, verifier, fwss):
+def signer_ready(sender, verifier, fwss, curio_payee):
     request = Request(SIGNER, data=json.dumps({
         'jsonrpc': '2.0', 'id': 1, 'method': 'rhizome_signerInfo', 'params': [],
     }).encode(), headers={'Content-Type': 'application/json'})
@@ -61,7 +61,8 @@ def signer_ready(sender, verifier, fwss):
     result = info.get('result')
     if not isinstance(result, dict) or info.get('jsonrpc') != '2.0' or info.get('id') != 1:
         raise RuntimeError('Signer did not return its readiness identity')
-    expected = {'chainId': hex(CHAIN_ID), 'sender': sender, 'verifier': verifier, 'fwss': fwss}
+    expected = {'chainId': hex(CHAIN_ID), 'sender': sender, 'verifier': verifier, 'fwss': fwss,
+                'curioPayee': curio_payee}
     if any(str(result.get(key)).lower() != value.lower() for key, value in expected.items()):
         raise RuntimeError('Signer readiness identity does not match the local deployment')
     return True
@@ -234,14 +235,24 @@ def start(a):
         skiff_argv = [skiff, '--repo-path', repo, '--data', storage]
         bootstrap, bootstrap_log = start_process(stack, work, 'skiff-bootstrap', skiff_argv, curio_env)
 
+        last_migration_state = 'probe not run'
+
         def migrated():
+            nonlocal last_migration_state
             check_running(bootstrap, bootstrap_log)
             result = subprocess.run([str(x) for x in (*sql, '-c',
                 "SELECT to_regclass('eth_keys') IS NOT NULL AND EXISTS(SELECT 1 FROM harmony_config WHERE title='base')")],
                 capture_output=True, text=True, cwd=ROOT)
-            return result.returncode == 0 and result.stdout.strip() == 't'
+            if result.returncode != 0:
+                last_migration_state = f'PostgreSQL readiness query exited {result.returncode}'
+                return False
+            last_migration_state = 'Curio schema or base configuration was not visible'
+            return result.stdout.strip() == 't'
 
-        wait_for('Skiff migrations', 90, migrated)
+        try:
+            wait_for('Skiff migrations', 90, migrated)
+        except RuntimeError as err:
+            raise RuntimeError(f'{err}; last probe: {last_migration_state}') from err
         stop(bootstrap)
         config = '''[Subsystems]
 EnablePDP = true
@@ -305,7 +316,8 @@ COMMIT;
                 except subprocess.CalledProcessError as err:
                     raise RuntimeError(f'Rhizome migration failed; see {log.name}') from err
             signer = start_process(stack, work, 'signer', ['go', 'run', './cmd/rhizome-devsigner'], os.environ | signer_env)
-            wait_for('signer identity', 90, lambda: check_running(*signer) is None and signer_ready(msp, c['pdp'], c['fwss']))
+            wait_for('signer identity', 90, lambda: check_running(*signer) is None and
+                     signer_ready(msp, c['pdp'], c['fwss'], worker))
             rhizome = start_process(stack, work, 'rhizome', ['go', 'run', './cmd/rhizome'], service_env)
             processes.extend([signer, rhizome])
 

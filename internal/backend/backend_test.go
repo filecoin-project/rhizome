@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/signerwire"
 )
 
@@ -142,6 +143,7 @@ func TestRecoverStandaloneCreateAndAppendWithoutTrustingCurio(t *testing.T) {
 	if created == nil || !created.ProviderTracked {
 		t.Fatalf("provider-tracked create did not recover: %+v", created)
 	}
+	created.Finalized = false // Fresh depth, not the saved flag, should authorize preparation.
 	appendOp, err := client.PrepareAdd(ctx, created, addNonce, ordered)
 	must(t, err)
 	if signer.add.Payer != cfg.Payer || (*big.Int)(signer.add.DataSetID).Uint64() != dataset || (*big.Int)(signer.add.ClientDataSetID).Uint64() != createNonce || (*big.Int)(signer.add.Nonce).Uint64() != addNonce || len(signer.add.PieceData) != 2 || !bytes.Equal(signer.add.PieceData[0], rawA) || !bytes.Equal(signer.add.PieceData[1], rawB) {
@@ -195,6 +197,45 @@ func TestRecoverStandaloneCreateAndAppendWithoutTrustingCurio(t *testing.T) {
 	}
 }
 
+func TestCreationReadyChecksCurrentChain(t *testing.T) {
+	const height = 12
+	f := &fixtureChain{}
+	server := rpc.NewServer()
+	t.Cleanup(server.Stop)
+	must(t, server.RegisterName("eth", f))
+	rpcClient := rpc.DialInProc(server)
+	t.Cleanup(rpcClient.Close)
+	client := &Client{cfg: Config{Depth: 2}, chain: rpcClient}
+
+	for _, tc := range []struct {
+		name               string
+		head, orphan       uint64
+		wrongHeight        uint64
+		finalized, tracked bool
+		ready, wrong       bool
+	}{
+		{name: "untracked", head: height + 2, finalized: true},
+		{name: "shorter than creation", head: height - 1, finalized: true, tracked: true},
+		{name: "lost depth", head: height + 1, finalized: true, tracked: true},
+		{name: "reaches depth", head: height + 2, tracked: true, ready: true},
+		{name: "orphaned creation", head: height + 2, orphan: height, finalized: true, tracked: true},
+		{name: "orphaned sampled head", head: height + 2, orphan: height + 2, finalized: true, tracked: true},
+		{name: "wrong height even with wrong hash", head: height + 2, orphan: height, wrongHeight: height, finalized: true, tracked: true, wrong: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.mu.Lock()
+			f.head, f.orphan, f.wrongHeight = tc.head, tc.orphan, tc.wrongHeight
+			f.mu.Unlock()
+			inclusion := &Inclusion{DataSetID: 42, ClientDataSetID: 103, BlockNumber: height, BlockHash: fixtureBlockHash(height),
+				Success: true, Finalized: tc.finalized, ProviderTracked: tc.tracked}
+			ready, err := client.CreationReady(t.Context(), inclusion)
+			if ready != tc.ready || tc.wrong && (err == nil || !strings.Contains(err.Error(), "wrong height")) || !tc.wrong && err != nil {
+				t.Fatalf("CreationReady = %v, %v", ready, err)
+			}
+		})
+	}
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -233,6 +274,7 @@ type fixtureChain struct {
 	mu                              sync.Mutex
 	cfg                             Config
 	head, orphan, dataset, clientID uint64
+	wrongHeight                     uint64
 	nonces                          map[uint64]*big.Int
 	blocks                          map[uint64][]common.Hash
 	tx, receipts                    map[common.Hash]map[string]any
@@ -242,7 +284,7 @@ func (s *fixtureChain) ChainId() string { return hexutil.EncodeBig(s.cfg.ChainID
 
 func fixtureBlockHash(number uint64) common.Hash { return common.BigToHash(uintBig(number + 1000)) }
 
-func (s *fixtureChain) GetBlockByNumber(at string, full bool) (*block, error) {
+func (s *fixtureChain) GetBlockByNumber(at string, full bool) (*chainevidence.Block, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if full {
@@ -258,10 +300,13 @@ func (s *fixtureChain) GetBlockByNumber(at string, full bool) (*block, error) {
 	}
 	number, hash := hexutil.Uint64(n), fixtureBlockHash(n)
 	txs := s.blocks[n]
-	if n == s.orphan {
+	if at != "latest" && n == s.orphan {
 		hash, txs = common.HexToHash("0xdead"), nil
 	}
-	return &block{Hash: hash, Number: &number, Transactions: txs}, nil
+	if at != "latest" && n == s.wrongHeight {
+		number++
+	}
+	return &chainevidence.Block{Hash: hash, Number: &number, Transactions: txs}, nil
 }
 
 func (s *fixtureChain) Call(call struct {

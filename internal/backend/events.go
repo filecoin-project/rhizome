@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
@@ -28,12 +29,11 @@ func (c *Client) checkEvents(op Operation, receipt *minedReceipt, out *Inclusion
 		}
 		pieces[i] = piece
 	}
-	var last uint
-	for i, log := range receipt.Logs {
-		if log == nil || log.Removed || log.TxHash != out.TxHash || log.BlockHash != out.BlockHash || log.BlockNumber != out.BlockNumber || uint64(log.TxIndex) != uint64(*receipt.Index) || i > 0 && log.Index <= last {
+	sequence := chainevidence.LogSequence{TxHash: out.TxHash, BlockHash: out.BlockHash, BlockNumber: out.BlockNumber, TxIndex: uint64(*receipt.Index)}
+	for _, log := range receipt.Logs {
+		if !sequence.Accept(log) {
 			return errors.New("invalid receipt log position")
 		}
-		last = log.Index
 		if len(log.Topics) == 0 {
 			continue
 		}

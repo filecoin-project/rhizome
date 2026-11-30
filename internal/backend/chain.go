@@ -5,15 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 )
 
-var verifierABI = mustABI(`[
+var verifierABI = chainevidence.MustABI(`[
  {"type":"function","name":"createDataSet","inputs":[{"type":"address"},{"type":"bytes"}]},
  {"type":"function","name":"addPieces","inputs":[{"type":"uint256"},{"type":"address"},{"type":"tuple[]","components":[{"name":"data","type":"bytes"}]},{"type":"bytes"}]},
  {"type":"function","name":"getDataSetListener","inputs":[{"type":"uint256"}],"outputs":[{"type":"address"}]},
@@ -23,7 +23,7 @@ var verifierABI = mustABI(`[
  {"type":"event","name":"PiecesAddedV2","inputs":[{"type":"uint256","indexed":true},{"type":"uint256"},{"type":"tuple[]","components":[{"name":"header","type":"bytes32"},{"name":"root","type":"bytes32"}]}]}
 ]`)
 
-var fwssABI = mustABI(`[
+var fwssABI = chainevidence.MustABI(`[
  {"type":"function","name":"clientNonces","inputs":[{"type":"address"},{"type":"uint256"}],"outputs":[{"type":"uint256"}]},
  {"type":"function","name":"getDataSet","inputs":[{"type":"uint256"}],"outputs":[{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"address"},{"type":"address"},{"type":"address"},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"uint96"},{"type":"uint96"},{"type":"uint256"}]},
  {"type":"event","name":"DataSetCreated","inputs":[{"type":"uint256","indexed":true},{"type":"uint256","indexed":true},{"type":"uint256"},{"type":"uint256"},{"type":"uint256"},{"type":"address"},{"type":"address"},{"type":"address"},{"type":"string[]"},{"type":"string[]"}]},
@@ -31,56 +31,22 @@ var fwssABI = mustABI(`[
 ]`)
 
 var (
-	createArgs = arguments("address", "uint256", "string[]", "string[]", "bytes")
-	addArgs    = arguments("uint256", "string[][]", "string[][]", "bytes")
+	createArgs = chainevidence.MustArguments("address", "uint256", "string[]", "string[]", "bytes")
+	addArgs    = chainevidence.MustArguments("uint256", "string[][]", "string[][]", "bytes")
 )
 
 type pieceCID struct{ Data []byte }
 type packedCID struct{ Header, Root [32]byte }
 
-func mustABI(source string) abi.ABI {
-	a, err := abi.JSON(strings.NewReader(source))
+func (c *Client) head(ctx context.Context) (*chainevidence.Block, error) {
+	view, err := chainevidence.ReadBlock(ctx, c.chain, "latest")
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("read backend chain head: %w", err)
 	}
-	return a
-}
-
-func arguments(kinds ...string) abi.Arguments {
-	args := make(abi.Arguments, len(kinds))
-	for i, kind := range kinds {
-		typ, err := abi.NewType(kind, "", nil)
-		if err != nil {
-			panic(err)
-		}
-		args[i].Type = typ
+	if view == nil {
+		return nil, errors.New("backend chain has no canonical head")
 	}
-	return args
-}
-
-type block struct {
-	Hash         common.Hash   `json:"hash"`
-	Number       *hexutil.Uint64 `json:"number"`
-	Transactions []common.Hash `json:"transactions"`
-}
-
-func (c *Client) block(ctx context.Context, selector any) (*block, error) {
-	var out *block
-	if err := c.chain.CallContext(ctx, &out, "eth_getBlockByNumber", selector, false); err != nil {
-		return nil, fmt.Errorf("read backend chain block: %w", err)
-	}
-	if out != nil && (out.Hash == (common.Hash{}) || out.Number == nil) {
-		return nil, errors.New("backend chain returned an invalid block identity")
-	}
-	return out, nil
-}
-
-func (c *Client) head(ctx context.Context) (*block, error) {
-	view, err := c.block(ctx, "latest")
-	if err == nil && view == nil {
-		err = errors.New("backend chain has no canonical head")
-	}
-	return view, err
+	return view, nil
 }
 
 func (c *Client) Head(ctx context.Context) (uint64, error) {
@@ -91,15 +57,12 @@ func (c *Client) Head(ctx context.Context) (uint64, error) {
 	return uint64(*view.Number), nil
 }
 
-func (c *Client) canonicalBlock(ctx context.Context, number uint64, hash common.Hash) (*block, error) {
-	out, err := c.block(ctx, hexutil.Uint64(number))
-	if err != nil || out == nil || out.Hash != hash {
-		return nil, err
+func (c *Client) canonicalBlock(ctx context.Context, number uint64, hash common.Hash) (*chainevidence.Block, error) {
+	b, err := chainevidence.CanonicalBlock(ctx, c.chain, number, hash)
+	if err != nil {
+		return nil, fmt.Errorf("read backend canonical block: %w", err)
 	}
-	if uint64(*out.Number) != number {
-		return nil, errors.New("backend chain returned a block at the wrong height")
-	}
-	return out, nil
+	return b, nil
 }
 
 func (c *Client) Canonical(ctx context.Context, inclusion *Inclusion) (bool, error) {
@@ -110,11 +73,31 @@ func (c *Client) Canonical(ctx context.Context, inclusion *Inclusion) (bool, err
 	return out != nil, err
 }
 
+// CreationReady checks that a provider-tracked creation is still canonical
+// and deep enough at the current head, regardless of its recorded finality.
+func (c *Client) CreationReady(ctx context.Context, inclusion *Inclusion) (bool, error) {
+	if !inclusion.trackedCreation() || inclusion.BlockHash == (common.Hash{}) {
+		return false, nil
+	}
+	view, err := c.head(ctx)
+	if err != nil {
+		return false, err
+	}
+	if err := c.checkCreation(ctx, view, inclusion.BlockNumber, inclusion.BlockHash); err != nil {
+		if errors.Is(err, ErrDatasetNotReady) {
+			return false, nil
+		}
+		return false, err
+	}
+	head, err := c.canonicalBlock(ctx, uint64(*view.Number), view.Hash)
+	return head != nil, err
+}
+
 func (c *Client) isFinal(head, blockNumber uint64) bool {
 	return head >= blockNumber && head-blockNumber >= c.cfg.Depth
 }
 
-func (c *Client) checkCreation(ctx context.Context, view *block, number uint64, hash common.Hash) error {
+func (c *Client) checkCreation(ctx context.Context, view *chainevidence.Block, number uint64, hash common.Hash) error {
 	if hash == (common.Hash{}) || !c.isFinal(uint64(*view.Number), number) {
 		return ErrDatasetNotReady
 	}
@@ -125,7 +108,7 @@ func (c *Client) checkCreation(ctx context.Context, view *block, number uint64, 
 	return err
 }
 
-func (c *Client) readContract(ctx context.Context, view *block, to common.Address, method abi.Method, inputs ...any) ([]any, error) {
+func (c *Client) readContract(ctx context.Context, view *chainevidence.Block, to common.Address, method abi.Method, inputs ...any) ([]any, error) {
 	args, err := method.Inputs.Pack(inputs...)
 	if err != nil {
 		return nil, err
@@ -148,7 +131,7 @@ func (c *Client) readContract(ctx context.Context, view *block, to common.Addres
 	return result, nil
 }
 
-func (c *Client) readUint(ctx context.Context, view *block, to common.Address, method abi.Method, inputs ...any) (*big.Int, error) {
+func (c *Client) readUint(ctx context.Context, view *chainevidence.Block, to common.Address, method abi.Method, inputs ...any) (*big.Int, error) {
 	result, err := c.readContract(ctx, view, to, method, inputs...)
 	if err != nil {
 		return nil, err
@@ -156,11 +139,11 @@ func (c *Client) readUint(ctx context.Context, view *block, to common.Address, m
 	return result[0].(*big.Int), nil
 }
 
-func (c *Client) nonce(ctx context.Context, view *block, nonce uint64) (*big.Int, error) {
+func (c *Client) nonce(ctx context.Context, view *chainevidence.Block, nonce uint64) (*big.Int, error) {
 	return c.readUint(ctx, view, c.cfg.FWSS, fwssABI.Methods["clientNonces"], c.cfg.Payer, uintBig(nonce))
 }
 
-func (c *Client) unusedNonce(ctx context.Context, nonce uint64) (*block, error) {
+func (c *Client) unusedNonce(ctx context.Context, nonce uint64) (*chainevidence.Block, error) {
 	view, err := c.head(ctx)
 	if err != nil {
 		return nil, err
@@ -175,7 +158,7 @@ func (c *Client) unusedNonce(ctx context.Context, nonce uint64) (*block, error) 
 	return view, nil
 }
 
-func (c *Client) checkDataset(ctx context.Context, view *block, datasetID, clientID uint64) error {
+func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, datasetID, clientID uint64) error {
 	id := uintBig(datasetID)
 	listener, err := c.readContract(ctx, view, c.cfg.Verifier, verifierABI.Methods["getDataSetListener"], id)
 	if err != nil {

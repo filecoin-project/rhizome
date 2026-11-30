@@ -15,4 +15,4 @@ if [[ ! -f "$run/smoke.json" ]]; then
 fi
 synapse=$(bash "$root/dev/prepare.sh" synapse)
 cd -- "$synapse/packages/synapse-sdk"
-exec node --input-type=module - "$run" "${options[@]}" < "$root/dev/smoke.mjs"
+exec node --input-type=module - "$root/dev/chain-wait.mjs" "$run" "${options[@]}" < "$root/dev/smoke.mjs"

@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 )
 
 type Inclusion struct {
@@ -25,27 +26,10 @@ type Inclusion struct {
 	Raw         []byte
 }
 
-type blockEvidence struct {
-	Hash         common.Hash
-	Number       *hexutil.Uint64
-	Transactions []common.Hash
-}
-
-func (a *Adapter) readBlock(ctx context.Context, selector any) (*blockEvidence, error) {
-	var block *blockEvidence
-	if err := a.client.Client().CallContext(ctx, &block, "eth_getBlockByNumber", selector, false); err != nil {
-		return nil, fmt.Errorf("read chain block %v: %w", selector, err)
-	}
-	if block != nil && (block.Number == nil || block.Hash == (common.Hash{})) {
-		return nil, errors.New("invalid canonical block identity")
-	}
-	return block, nil
-}
-
 func (a *Adapter) latestView(ctx context.Context) (View, error) {
-	block, err := a.readBlock(ctx, "latest")
+	block, err := chainevidence.ReadBlock(ctx, a.client.Client(), "latest")
 	if err != nil {
-		return View{}, err
+		return View{}, fmt.Errorf("read chain head: %w", err)
 	}
 	if block == nil {
 		return View{}, errors.New("no latest canonical block")
@@ -53,16 +37,10 @@ func (a *Adapter) latestView(ctx context.Context) (View, error) {
 	return View{BlockNumber: uint64(*block.Number), BlockHash: block.Hash}, nil
 }
 
-func (a *Adapter) canonicalBlock(ctx context.Context, number uint64, hash common.Hash) (*blockEvidence, error) {
-	block, err := a.readBlock(ctx, hexutil.Uint64(number))
-	if err != nil || block == nil {
-		return nil, err
-	}
-	if uint64(*block.Number) != number {
-		return nil, errors.New("canonical block has the wrong height")
-	}
-	if block.Hash != hash {
-		return nil, nil
+func (a *Adapter) canonicalBlock(ctx context.Context, number uint64, hash common.Hash) (*chainevidence.Block, error) {
+	block, err := chainevidence.CanonicalBlock(ctx, a.client.Client(), number, hash)
+	if err != nil {
+		return nil, fmt.Errorf("read chain block %d: %w", number, err)
 	}
 	return block, nil
 }
@@ -131,7 +109,7 @@ func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte
 	if err != nil || block == nil {
 		return nil, err
 	}
-	if index >= uint64(len(block.Transactions)) || block.Transactions[index] != hash {
+	if !block.HasTransaction(index, hash) {
 		return nil, errors.New("receipt transaction is not at its reported index in the canonical block")
 	}
 	return out, nil
@@ -142,7 +120,7 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 	if !bytes.HasPrefix(calldata, method.ID) {
 		return errors.New("unexpected saved verifier method")
 	}
-	fields, err := unpack(method.Inputs, calldata[len(method.ID):])
+	fields, err := chainevidence.UnpackCanonical(method.Inputs, calldata[len(method.ID):])
 	if err != nil {
 		return fmt.Errorf("decode saved verifier call: %w", err)
 	}
@@ -168,12 +146,11 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 	var pdpSet, fwssSet *big.Int
 	var pdpPieces, fwssPieces = make([]*big.Int, 0, len(cids)), make([]*big.Int, 0, len(cids))
 	pdpPieceEvent := common.Hash{}
-	var lastIndex uint
-	for i, log := range receipt.Logs {
-		if log == nil || log.Removed || log.TxHash != receipt.TxHash || log.BlockHash != receipt.BlockHash || log.BlockNumber != out.BlockNumber || log.TxIndex != receipt.TransactionIndex || i > 0 && log.Index <= lastIndex {
+	sequence := chainevidence.LogSequence{TxHash: receipt.TxHash, BlockHash: receipt.BlockHash, BlockNumber: out.BlockNumber, TxIndex: uint64(receipt.TransactionIndex)}
+	for _, log := range receipt.Logs {
+		if !sequence.Accept(log) {
 			return errors.New("invalid receipt log position")
 		}
-		lastIndex = log.Index
 		if len(log.Topics) == 0 {
 			continue
 		}
@@ -192,7 +169,7 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 				return errors.New("unexpected FWSS dataset creation event")
 			}
 			fwssSet = log.Topics[1].Big()
-			values, err := unpack(fwssCreate.Inputs.NonIndexed(), log.Data)
+			values, err := chainevidence.UnpackCanonical(fwssCreate.Inputs.NonIndexed(), log.Data)
 			if err != nil || !validID(fwssSet) || values[3].(common.Address) != create.payer || values[4].(common.Address) != a.cfg.Sender || values[5].(common.Address) != a.cfg.Payee || !slices.Equal(values[6].([]string), create.keys) || !slices.Equal(values[7].([]string), create.values) {
 				return errors.New("FWSS dataset creation contradicts the saved authorization")
 			}
@@ -222,7 +199,7 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 			if !matchesDataSet(log, expectedSet, 3) || i >= len(cids) {
 				return errors.New("unexpected FWSS piece event")
 			}
-			values, err := unpack(fwssAdd.Inputs.NonIndexed(), log.Data)
+			values, err := chainevidence.UnpackCanonical(fwssAdd.Inputs.NonIndexed(), log.Data)
 			if err != nil {
 				return fmt.Errorf("decode FWSS piece event: %w", err)
 			}
@@ -272,7 +249,7 @@ func matchesDataSet(log *types.Log, expected *big.Int, topics int) bool {
 }
 
 func matchLegacyPieces(event abi.Event, data []byte, expected []pieceCID) ([]*big.Int, error) {
-	values, err := unpack(event.Inputs.NonIndexed(), data)
+	values, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), data)
 	if err != nil {
 		return nil, fmt.Errorf("decode verifier piece event: %w", err)
 	}
@@ -290,7 +267,7 @@ func matchLegacyPieces(event abi.Event, data []byte, expected []pieceCID) ([]*bi
 }
 
 func matchPackedPieces(event abi.Event, data []byte, expected []pieceCID, ids []*big.Int) ([]*big.Int, error) {
-	values, err := unpack(event.Inputs.NonIndexed(), data)
+	values, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), data)
 	if err != nil {
 		return nil, fmt.Errorf("decode verifier packed piece event: %w", err)
 	}

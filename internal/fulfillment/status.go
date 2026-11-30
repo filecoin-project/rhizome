@@ -50,14 +50,14 @@ func (w *Worker) readStatus(ctx context.Context) (status, error) {
 	if err != nil {
 		return out, err
 	}
-	if inclusion := create.Inclusion; inclusion != nil && inclusion.Success && inclusion.Finalized && inclusion.ProviderTracked {
-		current, err := w.backend.Canonical(ctx, inclusion)
+	if inclusion := create.Inclusion; inclusion != nil {
+		current, err := w.backend.CreationReady(ctx, inclusion)
 		if err != nil {
 			return out, err
 		}
 		if current {
 			out.BackendDatasetID = strconv.FormatUint(inclusion.DataSetID, 10)
-			rows, err := w.saved.List(ctx, w.scope, placementPrefix, 128)
+			rows, err := w.saved.List(ctx, w.scope, datasetPlacementPrefix(inclusion.DataSetID), 128)
 			if err != nil {
 				return out, err
 			}

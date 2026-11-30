@@ -117,6 +117,10 @@ type Inclusion struct {
 	Success, Finalized, ProviderTracked bool
 }
 
+func (i *Inclusion) trackedCreation() bool {
+	return i != nil && i.Success && i.ProviderTracked && i.DataSetID != 0 && i.ClientDataSetID != 0 && len(i.PieceIDs) == 0
+}
+
 var (
 	ErrNonceConsumed   = errors.New("backend FWSS payer nonce is already consumed")
 	ErrDatasetNotReady = errors.New("backend dataset creation is not canonical, finalized, and provider-tracked")
@@ -160,7 +164,7 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 }
 
 func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint64, pieceCIDs []string) (Operation, error) {
-	if dataset == nil || !dataset.Success || !dataset.Finalized || !dataset.ProviderTracked || dataset.DataSetID == 0 || dataset.ClientDataSetID == 0 || len(dataset.PieceIDs) != 0 {
+	if !dataset.trackedCreation() {
 		return Operation{}, ErrDatasetNotReady
 	}
 	if nonce == 0 || nonce == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {

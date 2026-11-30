@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,7 +22,9 @@ import (
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
 )
 
 func main() {
@@ -50,7 +51,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.databaseURL)
 	if err != nil {
-		return errors.New("invalid RHIZOME_DATABASE_URL")
+		return diagnostic("invalid RHIZOME_DATABASE_URL", err)
 	}
 	poolCfg.MaxConns = 12
 	poolCfg.ConnConfig.ConnectTimeout = 4 * time.Second
@@ -58,36 +59,36 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "2000"
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
-		return errors.New("could not initialize PostgreSQL pool")
+		return diagnostic("could not initialize PostgreSQL pool", err)
 	}
 	defer pool.Close()
 	db := store.New(pool)
 	workDB := fulfillmentstore.New(pool)
 	if !serve {
 		if err := db.Migrate(ctx); err != nil {
-			return errors.New("PostgreSQL migration failed")
+			return diagnostic("PostgreSQL migration failed", err)
 		}
 		if err := workDB.Migrate(ctx); err != nil {
-			return errors.New("fulfillment migration failed")
+			return diagnostic("fulfillment migration failed", err)
 		}
 		return nil
 	}
 	startup, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	if db.Ready(startup) != nil || workDB.Ready(startup) != nil {
-		return errors.New("PostgreSQL unavailable or migrations not applied")
+	if err := db.Ready(startup); err != nil {
+		return diagnostic("admission database not ready (check PostgreSQL and run rhizome migrate)", err)
 	}
-	signer, err := evm.DialSigner(startup, cfg.signerURL)
+	if err := workDB.Ready(startup); err != nil {
+		return diagnostic("fulfillment database not ready (check PostgreSQL and run rhizome migrate)", err)
+	}
+	signer, err := connectSigner(startup, cfg)
 	if err != nil {
-		return errors.New("could not initialize signer connection")
+		return err
 	}
 	defer signer.Close()
-	if err := signer.CheckScope(startup, cfg.chain, cfg.curioPayee); err != nil {
-		return errors.New("signer unavailable or its transaction scope does not match configuration")
-	}
 	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, signer)
 	if err != nil {
-		return errors.New("could not verify configured devnet chain")
+		return diagnostic("could not verify devnet chain (check RHIZOME_RPC_URL and chain ID)", err)
 	}
 	defer chain.Close()
 	curio, err := backend.Open(startup, backend.Config{
@@ -95,27 +96,34 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Payer: cfg.chain.Sender, Payee: cfg.curioPayee, Depth: cfg.backendDepth,
 	}, signer)
 	if err != nil {
-		return errors.New("could not initialize the Curio backend adapter")
+		return diagnostic("could not initialize the Curio backend adapter", err)
 	}
 	defer curio.Close()
 	proofRPC, err := rpc.DialContext(startup, cfg.rpcURL)
 	if err != nil {
-		return errors.New("could not initialize proving chain access")
+		return diagnostic("could not initialize proving chain access", err)
 	}
 	defer proofRPC.Close()
 	prover, err := proving.New(proving.Config{Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Sender: cfg.chain.Sender}, proofRPC)
 	if err != nil {
-		return errors.New("could not initialize the proving adapter")
+		// proving.New validates local configuration using literal errors.
+		return err
+	}
+	if cfg.exportTrace {
+		otel.SetLogger(logr.FromSlogHandler(telemetryLogHandler{logger.Handler()}))
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			logger.Warn("OpenTelemetry error", "reason", errorClass(err))
+		}))
 	}
 	obs, flush, err := telemetry.New(startup, logger, cfg.exportTrace)
 	if err != nil {
-		return errors.New("could not initialize telemetry")
+		return diagnostic("could not initialize telemetry", err)
 	}
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := flush(flushCtx); err != nil {
-			logger.Warn("trace flush failed")
+			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
 	api, err := clientservice.New(clientservice.Config{
@@ -128,6 +136,18 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
 	fulfill := fulfillment.New(workDB, db, chain, curio, prover, cfg.chain, route, obs, logger)
 	return serveHTTP(ctx, cfg, db, workDB, api, txmanager.New(db, chain, cfg.chain, obs, logger), fulfill, obs, logger)
+}
+
+func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
+	signer, err := evm.DialSigner(ctx, cfg.signerURL)
+	if err != nil {
+		return nil, diagnostic("could not initialize signer connection", err)
+	}
+	if err := signer.CheckScope(ctx, cfg.chain, cfg.curioPayee); err != nil {
+		signer.Close()
+		return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
+	}
+	return signer, nil
 }
 
 func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfillmentstore.Store, apiHandler http.Handler,
@@ -160,7 +180,13 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfill
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 	})
-	servers := []*http.Server{newServer(cfg.httpAddr, obs.Request(api)), newServer(cfg.adminAddr, admin)}
+	servers := []struct {
+		*http.Server
+		listenError string
+	}{
+		{newServer(cfg.httpAddr, obs.Request(api)), "could not listen on RHIZOME_HTTP_ADDR"},
+		{newServer(cfg.adminAddr, admin), "could not listen on RHIZOME_ADMIN_ADDR"},
+	}
 	listeners := make([]net.Listener, 0, len(servers))
 	defer func() {
 		for _, ln := range listeners {
@@ -170,7 +196,7 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfill
 	for _, server := range servers {
 		ln, err := net.Listen("tcp", server.Addr)
 		if err != nil {
-			return fmt.Errorf("could not listen on %s", server.Addr)
+			return diagnostic(server.listenError, err)
 		}
 		listeners = append(listeners, ln)
 	}
@@ -193,12 +219,12 @@ func serveHTTP(ctx context.Context, cfg config, db *store.Store, workDB *fulfill
 		<-txDone
 		close(wgWorkers)
 	}()
-	logger.Info("rhizome serving disposable devnet", "api", cfg.httpAddr, "admin", cfg.adminAddr)
+	logger.Info("rhizome serving disposable devnet", "api", listeners[0].Addr(), "admin", listeners[1].Addr())
 	var err error
 	select {
 	case <-ctx.Done():
-	case <-serverErr:
-		err = errors.New("HTTP server stopped unexpectedly")
+	case serveErr := <-serverErr:
+		err = diagnostic("HTTP server stopped unexpectedly", serveErr)
 	}
 	draining.Store(true)
 	stopClaims()

@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/evm"
 )
 
@@ -143,12 +144,11 @@ func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64,
 	}
 	out := &evm.Inclusion{BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, DataSetID: uintArg(dataset), Raw: raw}
 	if uint64(*wire.Status) == types.ReceiptStatusSuccessful {
-		var previous uint
-		for i, log := range receipt.Logs {
-			if log == nil || log.Removed || log.TxHash != hash || log.BlockHash != view.BlockHash || log.BlockNumber != view.BlockNumber || uint64(log.TxIndex) != index || i > 0 && log.Index <= previous {
+		sequence := chainevidence.LogSequence{TxHash: hash, BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, TxIndex: index}
+		for _, log := range receipt.Logs {
+			if !sequence.Accept(log) {
 				return nil, errors.New("invalid proving receipt log position")
 			}
-			previous = log.Index
 		}
 		out.Success, err = effect(ctx, view, receipt.Logs)
 		if err != nil {
@@ -165,11 +165,14 @@ func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64,
 }
 
 func (a *Adapter) receiptBlock(ctx context.Context, view evm.View, hash common.Hash, index uint64) (bool, error) {
-	b, err := a.block(ctx, hexutil.Uint64(view.BlockNumber))
-	if err != nil || b == nil || b.Hash != view.BlockHash {
-		return false, err
+	b, err := chainevidence.CanonicalBlock(ctx, a.client, view.BlockNumber, view.BlockHash)
+	if err != nil {
+		return false, fmt.Errorf("read proving receipt block: %w", err)
 	}
-	if uint64(*b.Number) != view.BlockNumber || index >= uint64(len(b.Transactions)) || b.Transactions[index] != hash {
+	if b == nil {
+		return false, nil
+	}
+	if !b.HasTransaction(index, hash) {
 		return false, errors.New("proving transaction not at its reported canonical block position")
 	}
 	return true, nil
@@ -190,7 +193,7 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 			if paid || len(log.Topics) != 2 || log.Topics[1] != set {
 				return false, errors.New("unexpected proof fee event")
 			}
-			fields, err := unpack(fee.Inputs.NonIndexed(), log.Data)
+			fields, err := chainevidence.UnpackCanonical(fee.Inputs.NonIndexed(), log.Data)
 			if err != nil || fields[0].(*big.Int).Cmp(value) > 0 {
 				return false, errors.New("invalid proof fee event")
 			}
@@ -199,7 +202,7 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 			if !paid || proven || len(log.Topics) != 2 || log.Topics[1] != set {
 				return false, errors.New("unexpected possession proven event")
 			}
-			fields, err := unpack(possession.Inputs.NonIndexed(), log.Data)
+			fields, err := chainevidence.UnpackCanonical(possession.Inputs.NonIndexed(), log.Data)
 			if err != nil {
 				return false, fmt.Errorf("decode possession proven event: %w", err)
 			}
@@ -268,7 +271,7 @@ func (a *Adapter) transitionEffect(ctx context.Context, view evm.View, e expecte
 				if faulted || len(log.Topics) != 2 || log.Topics[1] != set {
 					return false, errors.New("unexpected proving fault event")
 				}
-				fields, err := unpack(faultEvent.Inputs.NonIndexed(), log.Data)
+				fields, err := chainevidence.UnpackCanonical(faultEvent.Inputs.NonIndexed(), log.Data)
 				if err != nil || !fields[0].(*big.Int).IsUint64() || !fields[1].(*big.Int).IsUint64() {
 					return false, errors.New("invalid proving fault event")
 				}
@@ -280,7 +283,7 @@ func (a *Adapter) transitionEffect(ctx context.Context, view evm.View, e expecte
 		if found || len(log.Topics) != 2 || log.Topics[1] != set {
 			return false, errors.New("unexpected next proving period event")
 		}
-		fields, err := unpack(event.Inputs.NonIndexed(), log.Data)
+		fields, err := chainevidence.UnpackCanonical(event.Inputs.NonIndexed(), log.Data)
 		if err != nil || fields[0].(*big.Int).Cmp(uintArg(e.NextChallenge)) != 0 {
 			return false, errors.New("next proving period event differs from the saved call")
 		}

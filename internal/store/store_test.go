@@ -3,46 +3,20 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
-	"os"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/filecoin-project/rhizome/internal/testdb"
 )
 
 func postgres(t *testing.T) (context.Context, *Store, *Store) {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	t.Cleanup(cancel)
-	admin := must(pgxpool.New(ctx, url))(t)
-	t.Cleanup(admin.Close)
-	name := pgx.Identifier{"rhizome_test_" + strings.ToLower(rand.Text())}.Sanitize()
-	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+name); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(ctx, `DROP SCHEMA `+name+` CASCADE`); err != nil {
-			t.Error(err)
-		}
-	})
-	config := must(pgxpool.ParseConfig(url))(t)
-	config.ConnConfig.RuntimeParams["search_path"] = name
-	first := must(pgxpool.NewWithConfig(ctx, config.Copy()))(t)
-	t.Cleanup(first.Close)
-	second := must(pgxpool.NewWithConfig(ctx, config.Copy()))(t)
-	t.Cleanup(second.Close)
-	s1, s2 := New(first), New(second)
+	ctx, pools := testdb.Postgres(t, 2)
+	s1, s2 := New(pools[0]), New(pools[1])
 	if err := s1.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +189,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		t.Fatalf("unpublished admission returned hash %q", hash)
 	}
 	first := must(one.ClaimDue(ctx, time.Minute))(t)
+	_, err := one.ReserveNonce(ctx, first, math.MaxUint64)
+	requireError(t, err, ErrInvalid)
 	nonce := must(one.ReserveNonce(ctx, first, 7))(t)
 	if first.ID != a.ID || nonce != 7 {
 		t.Fatalf("unexpected first reservation: claim %q nonce %d", first.ID, nonce)
@@ -228,7 +204,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if byHash.State != StateSigned || !reflect.DeepEqual(byHash.Signed, &signed) {
 		t.Fatalf("signed response alias not recoverable before broadcast: %+v", byHash)
 	}
-	_, err := one.pool.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
+	_, err = one.pool.Exec(ctx, `UPDATE rhizome_admissions SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
 	requireError(t, one.MarkSubmitted(ctx, first, 0), ErrLostClaim)
 	takeover := must(two.ClaimDue(ctx, time.Minute))(t)

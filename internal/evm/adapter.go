@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 )
 
 var (
@@ -112,7 +113,7 @@ func (a *Adapter) readContract(ctx context.Context, view View, target common.Add
 	if err := a.pinnedRPC(ctx, view, &result, "eth_call", call); err != nil {
 		return nil, fmt.Errorf("read %s: %w", method.Name, err)
 	}
-	values, err := unpack(method.Outputs, result)
+	values, err := chainevidence.UnpackCanonical(method.Outputs, result)
 	if err != nil {
 		return nil, fmt.Errorf("decode %s response: %w", method.Name, err)
 	}
