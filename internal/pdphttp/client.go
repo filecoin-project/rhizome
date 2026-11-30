@@ -32,16 +32,16 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	return &Client{base: strings.TrimSuffix(u.String(), "/"), http: client}, nil
 }
 
-func (c *Client) CreateAndAdd(ctx context.Context, token string, request CreateRequest) (string, error) {
-	return c.submit(ctx, token, createPath, request)
+func (c *Client) CreateAndAdd(ctx context.Context, request CreateRequest) (string, error) {
+	return c.submit(ctx, createPath, request)
 }
 
-func (c *Client) AddPieces(ctx context.Context, token string, dataSetID uint64, request AddRequest) (string, error) {
-	return c.submit(ctx, token, piecesPath(dataSetID), request)
+func (c *Client) AddPieces(ctx context.Context, dataSetID uint64, request AddRequest) (string, error) {
+	return c.submit(ctx, piecesPath(dataSetID), request)
 }
 
-func (c *Client) submit(ctx context.Context, token, path string, request any) (string, error) {
-	resp, err := c.request(ctx, http.MethodPost, path, token, "", request)
+func (c *Client) submit(ctx context.Context, path string, request any) (string, error) {
+	resp, err := c.request(ctx, http.MethodPost, path, request)
 	if err != nil {
 		return "", err
 	}
@@ -64,13 +64,13 @@ func (c *Client) submit(ctx context.Context, token, path string, request any) (s
 	return "", errors.New("PDP response Location did not end in a transaction hash")
 }
 
-func (c *Client) CreateStatus(ctx context.Context, token, txHash string) (CreateStatus, error) {
+func (c *Client) CreateStatus(ctx context.Context, txHash string) (CreateStatus, error) {
 	hash, ok := normalizeHash(txHash, true)
 	if !ok {
 		return CreateStatus{}, errors.New("invalid transaction hash")
 	}
 	var result CreateStatus
-	if err := getStatus(ctx, c, token, createdPath+hash, &result); err != nil {
+	if err := getStatus(ctx, c, createdPath+hash, &result); err != nil {
 		return CreateStatus{}, err
 	}
 	if got, ok := normalizeHash(result.CreateMessageHash, false); !ok || got != hash {
@@ -79,7 +79,7 @@ func (c *Client) CreateStatus(ctx context.Context, token, txHash string) (Create
 	return result, nil
 }
 
-func (c *Client) AddStatus(ctx context.Context, token string, dataSetID uint64, txHash string) (AddStatus, error) {
+func (c *Client) AddStatus(ctx context.Context, dataSetID uint64, txHash string) (AddStatus, error) {
 	hash, ok := normalizeHash(txHash, true)
 	if !ok {
 		return AddStatus{}, errors.New("invalid transaction hash")
@@ -90,7 +90,7 @@ func (c *Client) AddStatus(ctx context.Context, token string, dataSetID uint64, 
 		AddStatus
 		DataSetID *uint64 `json:"dataSetId"`
 	}
-	if err := getStatus(ctx, c, token, addedPath(dataSetID, hash), &result); err != nil {
+	if err := getStatus(ctx, c, addedPath(dataSetID, hash), &result); err != nil {
 		return AddStatus{}, err
 	}
 	if got, ok := normalizeHash(result.TxHash, false); !ok || got != hash || result.DataSetID == nil || *result.DataSetID != dataSetID {
@@ -100,8 +100,8 @@ func (c *Client) AddStatus(ctx context.Context, token string, dataSetID uint64, 
 	return result.AddStatus, nil
 }
 
-func getStatus[T any](ctx context.Context, c *Client, token, path string, result *T) error {
-	resp, err := c.request(ctx, http.MethodGet, path, token, "", nil)
+func getStatus[T any](ctx context.Context, c *Client, path string, result *T) error {
+	resp, err := c.request(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return err
 	}
@@ -112,8 +112,8 @@ func getStatus[T any](ctx context.Context, c *Client, token, path string, result
 	return readResponse(resp, result)
 }
 
-func (c *Client) Preflight(ctx context.Context, token, idempotencyKey string, request PreflightRequest) (PreflightResponse, error) {
-	resp, err := c.request(ctx, http.MethodPost, preflightPath, token, idempotencyKey, request)
+func (c *Client) Preflight(ctx context.Context, request PreflightRequest) (PreflightResponse, error) {
+	resp, err := c.request(ctx, http.MethodPost, preflightPath, request)
 	if err != nil {
 		return PreflightResponse{}, err
 	}
@@ -131,7 +131,7 @@ func (c *Client) Preflight(ctx context.Context, token, idempotencyKey string, re
 	return result, nil
 }
 
-func (c *Client) request(ctx context.Context, method, path, token, key string, payload any) (*http.Response, error) {
+func (c *Client) request(ctx context.Context, method, path string, payload any) (*http.Response, error) {
 	var body io.Reader
 	if payload != nil {
 		b, err := encodeJSON(payload)
@@ -147,12 +147,6 @@ func (c *Client) request(ctx context.Context, method, path, token, key string, p
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
 	}
 	return c.http.Do(req)
 }

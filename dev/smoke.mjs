@@ -51,7 +51,7 @@ const chain = {
 }
 const synapse = Synapse.create({ chain, account, transport: http(config.rpcUrl), withCDN: false, pieceBatching: false })
 const client = synapse.readClient
-const { rhizomeEndpoint, token } = config
+const { rhizomeEndpoint } = config
 assert.equal(await client.getChainId(), config.chainId)
 const ready = await fetch(new URL('/readyz', config.adminEndpoint), { signal: AbortSignal.timeout(5000) })
 assert.equal(ready.status, 200, 'Rhizome must be ready before running smoke')
@@ -197,7 +197,7 @@ async function replay(dir, phase, expected) {
   const submitted = await SP.submitCommit(synapse.client, {
     serviceURL: rhizomeEndpoint,
     commit: record.commit,
-    rhizome: { token, uploadIds: record.uploadIds },
+    rhizome: { uploadIds: record.uploadIds },
     retryCount: 0,
     signal: AbortSignal.timeout(30_000),
   })
@@ -279,7 +279,6 @@ async function runUpload(dir, phase, data, datasetOptions) {
   console.log(create ? 'Uploading first piece and creating dataset' : `Appending to dataset ${datasetOptions.dataSetId}`)
   const upload = await synapse.storage.upload(data, {
     rhizomeEndpoint,
-    token,
     ...datasetOptions,
     withCDN: create ? false : undefined,
     signal: AbortSignal.timeout(120_000),

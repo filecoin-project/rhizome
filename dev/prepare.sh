@@ -10,7 +10,7 @@ anvil_rev=0fafabdd35392d415cdca121c94f7d15a59cdad3
 curio_rev=f5a416f633d82d293e278e7b1bb4ca135e0b6e16
 fwss_rev=$(<"$root/dev/fwss.rev")
 evm_rev=98409233b4ed9fb79efa013fe17ad42b155adf03
-synapse_rev=2ed75af6c29c1264749b8288bf662ff6e30fed75
+synapse_rev=9f5b6310afe779366e27bcaf7c3c83be92947e44
 synapse_base=82833c2257aec923857107c50a0850e59c2821da
 
 case ${1:-stack} in

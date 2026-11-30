@@ -61,7 +61,7 @@ func TestSynapseAuthorizations(t *testing.T) {
 	cfg := fixtureConfig()
 	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
-	auth, err := a.AuthorizeReplay(combined, nil)
+	auth, err := a.VerifySignedRequest(combined, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,25 +86,25 @@ func TestSynapseAuthorizations(t *testing.T) {
 
 	sig := common.FromHex(fixtureAdd)
 	sig[64] -= 27 // FWSS accepts both ECDSA recovery byte conventions.
-	replay, err := a.AuthorizeReplay(sdkCombined(t, cfg, sig), nil)
+	replay, err := a.VerifySignedRequest(sdkCombined(t, cfg, sig), nil)
 	if err != nil || !bytes.Equal(replay.Binding, auth.Binding) || bytes.Equal(replay.Calldata, auth.Calldata) {
 		t.Fatalf("signature spelling must change the exact call, not the bound semantics: %v", err)
 	}
 	combined.PieceCIDs[0], combined.PieceCIDs[1] = combined.PieceCIDs[1], combined.PieceCIDs[0]
-	if _, err := a.AuthorizeReplay(combined, nil); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifySignedRequest(combined, nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("changed signed order was accepted: %v", err)
 	}
 	a.cfg.Payee = cfg.Verifier
-	if _, err := a.AuthorizeReplay(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifySignedRequest(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("wrong create payee was accepted: %v", err)
 	}
 	a.cfg.Payee = cfg.Payee
 
 	appendReq := sdkAppend(t, cfg)
-	if _, err := a.AuthorizeReplay(appendReq, big.NewInt(12346)); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifySignedRequest(appendReq, big.NewInt(12346)); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("wrong retained client dataset ID was accepted: %v", err)
 	}
-	appendAuth, err := a.AuthorizeReplay(appendReq, big.NewInt(12345))
+	appendAuth, err := a.VerifySignedRequest(appendReq, big.NewInt(12345))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestSynapseAuthorizations(t *testing.T) {
 		t.Fatalf("append calldata differs from viem: %s", got)
 	}
 	appendReq.DataSetID = big.NewInt(43)
-	differentRoute, err := a.AuthorizeReplay(appendReq, big.NewInt(12345))
+	differentRoute, err := a.VerifySignedRequest(appendReq, big.NewInt(12345))
 	if err != nil || bytes.Equal(differentRoute.Binding, appendAuth.Binding) {
 		t.Fatalf("append replay did not bind the on-chain dataset target: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestCreateExtraDataVariant(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := req
 			req.ExtraData = mustPack(t, contractevents.PDPCreateAndAdd, tt.data, add)
-			_, err := a.AuthorizeReplay(req, nil)
+			_, err := a.VerifySignedRequest(req, nil)
 			if tt.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -163,7 +163,7 @@ func TestRejectABIAliasingAndNonminimalPiece(t *testing.T) {
 	// Alias the two nested metadata arrays. They decode to identical empty
 	// arrays but do not have the SDK's distinct canonical ranges.
 	copy(appendReq.ExtraData[64:96], appendReq.ExtraData[32:64])
-	if _, err := RequestAddNonce(appendReq); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := appendReq.ExtractAddNonce(); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("accepted aliased authorization: %v", err)
 	}
 	cfg := fixtureConfig()
@@ -172,7 +172,7 @@ func TestRejectABIAliasingAndNonminimalPiece(t *testing.T) {
 	encoding := base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 	nonminimal := common.FromHex("0x01559120227f03642a607ef886b004bf2c1978463ae1d4693ac0f410eb2d1b7a47fe205e5e750f")
 	appendReq.PieceCIDs[0] = "b" + encoding.EncodeToString(nonminimal) // Height 3, only 127 raw bytes.
-	if _, err := a.AuthorizeReplay(appendReq, big.NewInt(12345)); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "nonminimal PieceCIDv2 tree") {
+	if _, err := a.VerifySignedRequest(appendReq, big.NewInt(12345)); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "nonminimal PieceCIDv2 tree") {
 		t.Fatalf("nonminimal PieceCID error = %v", err)
 	}
 }

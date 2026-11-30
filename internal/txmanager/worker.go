@@ -9,8 +9,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -22,14 +22,14 @@ const (
 )
 
 type Worker struct {
-	db     *store.Store
+	db     *Store
 	chain  *evm.Adapter
 	scope  evm.Config
 	obs    *telemetry.Instruments
 	logger *slog.Logger
 }
 
-func New(db *store.Store, chain *evm.Adapter, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
+func New(db *Store, chain *evm.Adapter, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
 	return &Worker{db: db, chain: chain, scope: scope, obs: obs, logger: logger}
 }
 
@@ -55,7 +55,7 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 			ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
 			claim, err := a.db.ClaimDue(ctx, workLease)
 			cancel()
-			if errors.Is(err, store.ErrNotFound) {
+			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			if err != nil {
@@ -73,43 +73,44 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 	}
 }
 
-func (a *Worker) advanceClaim(drainCtx context.Context, claim store.Claim) {
+func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 	ctx, cancel := context.WithTimeout(drainCtx, workDeadline)
 	defer cancel()
-	ctx, done := a.obs.Stage(ctx, "advance_transaction")
-	telemetry.TagOperation(ctx, claim.Admission.ID)
+	ctx, done := a.obs.StartStep(ctx, "advance_transaction")
+	telemetry.TagOperation(ctx, claim.ID)
 	err := a.advance(ctx, claim)
-	normal := errors.Is(err, store.ErrSenderBusy) || errors.Is(err, store.ErrLostClaim)
+	normal := errors.Is(err, senderlane.ErrBusy) || errors.Is(err, ErrLostClaim)
 	if normal {
 		done(nil)
 	} else {
 		done(err)
 	}
-	if err == nil || errors.Is(err, store.ErrLostClaim) {
+	if err == nil || errors.Is(err, ErrLostClaim) {
 		return
 	}
 	if !normal && drainCtx.Err() == nil {
-		a.logger.WarnContext(ctx, "transaction remains due", "operation_id", claim.Admission.ID, "state", claim.Admission.State,
+		a.logger.WarnContext(ctx, "transaction remains due", "operation_id", claim.ID, "state", claim.State,
 			"trace_id", trace.SpanContextFromContext(ctx).TraceID().String())
 	}
 	// A cancelled attempt may still have broadcast. Releasing the lease only
 	// reschedules its saved identity; a lost fence leaves takeover to the owner.
 	retry, cancelRetry := context.WithTimeout(drainCtx, 2*time.Second)
 	defer cancelRetry()
-	if err := a.db.Retry(retry, claim, retryDelay); err != nil && !errors.Is(err, store.ErrLostClaim) && drainCtx.Err() == nil {
-		a.logger.Warn("transaction lease will expire", "operation_id", claim.Admission.ID)
+	if err := a.db.Retry(retry, claim, retryDelay); err != nil && !errors.Is(err, ErrLostClaim) && drainCtx.Err() == nil {
+		a.logger.Warn("transaction lease will expire", "operation_id", claim.ID)
 	}
 }
 
-func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
-	op := &claim.Admission
-	value, ok := new(big.Int).SetString(op.Call.Value, 10)
-	if !ok || value.Sign() < 0 || !common.IsHexAddress(op.Call.Sender) || common.HexToAddress(op.Call.Sender) != a.scope.Sender ||
-		!common.IsHexAddress(op.Call.Target) || common.HexToAddress(op.Call.Target) != a.scope.Verifier || op.Call.ChainID != a.scope.ChainID.String() {
+func (a *Worker) advance(ctx context.Context, claim Claim) error {
+	call := &claim.Call
+	value, ok := new(big.Int).SetString(call.Value, 10)
+	if !ok || value.Sign() < 0 || !common.IsHexAddress(call.Sender) || common.HexToAddress(call.Sender) != a.scope.Sender ||
+		!common.IsHexAddress(call.Target) || common.HexToAddress(call.Target) != a.scope.Verifier || call.ChainID != a.scope.ChainID.String() {
 		return errors.New("durable transaction does not match configured execution scope")
 	}
-	if op.Receipt != nil {
-		canonical, err := a.chain.Canonical(ctx, op.Receipt.BlockNumber, common.HexToHash(op.Receipt.BlockHash))
+
+	if claim.Receipt != nil {
+		canonical, err := a.chain.Canonical(ctx, claim.Receipt.BlockNumber, common.HexToHash(claim.Receipt.BlockHash))
 		if err != nil {
 			return err
 		}
@@ -118,8 +119,9 @@ func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
 		}
 		return a.db.Retry(ctx, claim, recheckAfter)
 	}
+
 	var raw []byte
-	if op.Signed == nil {
+	if claim.Signed == nil {
 		var err error
 		raw, err = a.signAndSave(ctx, &claim, value)
 		if err != nil {
@@ -130,9 +132,10 @@ func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
 		if err != nil || found {
 			return err
 		}
-		raw = op.Signed.Raw
+		raw = claim.Signed.Raw
 	}
-	broadcastCtx, done := a.obs.Stage(ctx, "broadcast_transaction")
+
+	broadcastCtx, done := a.obs.StartStep(ctx, "broadcast_transaction")
 	err := a.chain.Broadcast(broadcastCtx, raw)
 	done(err)
 	if err != nil {
@@ -141,8 +144,8 @@ func (a *Worker) advance(ctx context.Context, claim store.Claim) error {
 	return a.db.MarkSubmitted(ctx, claim, retryDelay)
 }
 
-func (a *Worker) signAndSave(ctx context.Context, claim *store.Claim, value *big.Int) (_ []byte, err error) {
-	signingCtx, done := a.obs.Stage(ctx, "sign_transaction")
+func (a *Worker) signAndSave(ctx context.Context, claim *Claim, value *big.Int) (_ []byte, err error) {
+	signingCtx, done := a.obs.StartStep(ctx, "sign_transaction")
 	defer func() { done(err) }()
 	var assigned uint64
 	if claim.SenderNonce != nil {
@@ -157,24 +160,26 @@ func (a *Worker) signAndSave(ctx context.Context, claim *store.Claim, value *big
 			return nil, err
 		}
 	}
+
 	tx, err := a.chain.Sign(signingCtx, assigned, claim.Call.Data, value, claim.Call.GasLimit)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.db.SaveSigned(signingCtx, *claim, store.SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}); err != nil {
+	if err := a.db.SaveSigned(signingCtx, *claim, SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}); err != nil {
 		return nil, err
 	}
 	return tx.Raw, nil
 }
 
-func (a *Worker) reconcileReceipt(ctx context.Context, claim *store.Claim, value *big.Int) (bool, error) {
-	receiptCtx, done := a.obs.Stage(ctx, "reconcile_receipt")
+func (a *Worker) reconcileReceipt(ctx context.Context, claim *Claim, value *big.Int) (bool, error) {
+	receiptCtx, done := a.obs.StartStep(ctx, "reconcile_receipt")
 	receipt, err := a.chain.Receipt(receiptCtx, common.HexToHash(claim.Signed.Hash), claim.Call.Data, value)
 	if err != nil || receipt == nil {
 		done(err)
 		return false, err
 	}
-	result := store.Receipt{BlockHash: receipt.BlockHash.Hex(), BlockNumber: receipt.BlockNumber, Success: receipt.Success, Raw: receipt.Raw}
+
+	result := Receipt{BlockHash: receipt.BlockHash.Hex(), BlockNumber: receipt.BlockNumber, Success: receipt.Success, Raw: receipt.Raw}
 	if receipt.Success {
 		result.DatasetID = receipt.DataSetID.String()
 		result.PieceIDs = make([]string, len(receipt.PieceIDs))
@@ -182,6 +187,7 @@ func (a *Worker) reconcileReceipt(ctx context.Context, claim *store.Claim, value
 			result.PieceIDs[i] = id.String()
 		}
 	}
+
 	err = a.db.RecordReceipt(receiptCtx, *claim, result, recheckAfter)
 	done(err)
 	if err == nil {

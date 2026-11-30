@@ -53,8 +53,9 @@ type createPayload struct {
 // and three bytes for the CBOR byte-string length at this size (as in Curio).
 const maxCalldataSize = 64<<10 - 128 - 3
 
-// RequestAddNonce only locates a candidate replay. It does not authorize it.
-func RequestAddNonce(req Request) (*big.Int, error) {
+// ExtractAddNonce reads the FWSS AddPieces nonce from ExtraData without
+// verifying the signature.
+func (req Request) ExtractAddNonce() (*big.Int, error) {
 	_, wire, err := payloadWires(req.DataSetID == nil, req.ExtraData)
 	if err != nil {
 		return nil, err
@@ -62,10 +63,10 @@ func RequestAddNonce(req Request) (*big.Int, error) {
 	return new(big.Int).SetBytes(wire[:32]), nil
 }
 
-// Authorize verifies an EOA-backed request and resolves state needed only for
-// a new admission. In particular, an append's signed client dataset ID is
-// interpreted in the configured FWSS listener, not supplied by the wire caller.
-func (a *Adapter) Authorize(ctx context.Context, req Request) (Authorization, error) {
+// VerifyAuthorizationAgainstChain checks an EOA-backed request against a pinned
+// chain view and resolves the inputs needed for preflight. It neither simulates
+// nor submits the call.
+func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request) (Authorization, error) {
 	if req.DataSetID != nil && !validID(req.DataSetID) {
 		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
 	}
@@ -97,7 +98,7 @@ func (a *Adapter) Authorize(ctx context.Context, req Request) (Authorization, er
 		clientID = info.ClientDataSetId
 	}
 
-	auth, err := a.AuthorizeReplay(req, clientID)
+	auth, err := a.VerifySignedRequest(req, clientID)
 	if err != nil {
 		return Authorization{}, err
 	}
@@ -113,10 +114,10 @@ func (a *Adapter) Authorize(ctx context.Context, req Request) (Authorization, er
 	return auth, nil
 }
 
-// AuthorizeReplay verifies the complete signed envelope with no live chain
-// calls. For append, use the retained, previously verified client dataset ID.
-// For combined creation, supply nil and reuse the retained transaction value.
-func (a *Adapter) AuthorizeReplay(req Request, retainedClientDataSetID *big.Int) (Authorization, error) {
+// VerifySignedRequest checks the signed envelope and derives its binding and
+// calldata without chain I/O. For append, supply the resolved client-chosen
+// dataset ID. For combined creation, pass nil; the caller handles the deposit.
+func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Authorization, error) {
 	if req.Payer == (common.Address{}) || len(req.PieceCIDs) == 0 || len(req.PieceCIDs) > maxCalldataSize/128 {
 		return Authorization{}, fmt.Errorf("%w: payer and a bounded nonempty piece list are required", ErrInvalidRequest)
 	}
@@ -128,7 +129,7 @@ func (a *Adapter) AuthorizeReplay(req Request, retainedClientDataSetID *big.Int)
 	if len(add.keys) != 0 && len(add.keys) != len(req.PieceCIDs) {
 		return Authorization{}, fmt.Errorf("%w: metadata must align with the ordered pieces", ErrInvalidRequest)
 	}
-	setID, clientID, listener := req.DataSetID, retainedClientDataSetID, common.Address{}
+	setID, clientID, listener := req.DataSetID, clientDataSetID, common.Address{}
 	auth := Authorization{Payer: req.Payer, AddNonce: add.nonce}
 	var createHash common.Hash
 	if combined {

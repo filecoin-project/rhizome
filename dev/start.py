@@ -288,7 +288,7 @@ COMMIT;
             'RHIZOME_CURIO_PAYEE_ADDRESS': worker,
             'RHIZOME_BACKEND_CONFIRMATIONS': '2',
             'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
-            'RHIZOME_CLIENT_TOKEN': secrets.token_urlsafe(32), 'RHIZOME_CURIO_SERVICE_URL': CURIO,
+            'RHIZOME_CURIO_SERVICE_URL': CURIO,
             'RHIZOME_CURIO_RETRIEVAL_URL': CURIO + '/public/',
             'RHIZOME_HTTP_ADDR': '127.0.0.1:8080', 'RHIZOME_ADMIN_ADDR': '127.0.0.1:9090',
         }
@@ -300,7 +300,7 @@ COMMIT;
         write_env(work / 'signer.env', signer_env)
         (work / 'smoke.json').write_text(json.dumps({
             'rpcUrl': RPC, 'rhizomeEndpoint': RHIZOME, 'adminEndpoint': ADMIN, 'curioServiceURL': CURIO,
-            'retrievalURL': CURIO + '/public/', 'token': rhizome_env['RHIZOME_CLIENT_TOKEN'],
+            'retrievalURL': CURIO + '/public/',
             'worker': worker, 'msp': msp, 'payer': payer, 'payerKey': keys[2],
             'chainId': CHAIN_ID, 'genesisTimestamp': int(node_info['genesis_timestamp']), 'contracts': c,
             'composeProject': project, 'composeFile': str(compose_file),

@@ -9,12 +9,11 @@ import (
 )
 
 type Upload struct {
-	ID             pgtype.UUID
-	Client         string
-	IdempotencyKey pgtype.Text
-	ProviderID     string
-	ServiceUrl     string
-	RetrievalUrl   string
-	PieceCid       pgtype.Text
-	PieceSize      pgtype.Int8
+	ID           pgtype.UUID
+	Client       string
+	ProviderID   string
+	ServiceUrl   string
+	RetrievalUrl string
+	PieceCid     pgtype.Text
+	PieceSize    pgtype.Int8
 }

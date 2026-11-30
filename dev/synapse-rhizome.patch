@@ -1,4 +1,4 @@
-From 2ed75af6c29c1264749b8288bf662ff6e30fed75 Mon Sep 17 00:00:00 2001
+From 9f5b6310afe779366e27bcaf7c3c83be92947e44 Mon Sep 17 00:00:00 2001
 From: Kubuxu <oss@kubuxu.com>
 Date: Mon, 30 Nov 2026 16:07:37 +0100
 Subject: [PATCH] feat(storage): support Rhizome-managed uploads
@@ -6,16 +6,16 @@ Subject: [PATCH] feat(storage): support Rhizome-managed uploads
 - Route piece uploads directly to the provider selected by Rhizome.
 - Submit signed dataset creation and AddPieces through Rhizome and wait for chain inclusion.
 ---
- packages/synapse-core/src/sp/add-pieces.ts    |  16 +-
+ packages/synapse-core/src/sp/add-pieces.ts    |  15 +-
  packages/synapse-core/src/sp/commit.ts        |  11 +-
- .../src/sp/create-dataset-add-pieces.ts       |  16 +-
+ .../src/sp/create-dataset-add-pieces.ts       |  15 +-
  packages/synapse-sdk/src/storage/index.ts     |   2 +
- packages/synapse-sdk/src/storage/manager.ts   | 148 +++++++++++++++++-
- .../src/test/storage-upload.test.ts           | 109 ++++++++++++-
- 6 files changed, 295 insertions(+), 7 deletions(-)
+ packages/synapse-sdk/src/storage/manager.ts   | 143 +++++++++++++++++-
+ .../src/test/storage-upload.test.ts           | 104 ++++++++++++-
+ 6 files changed, 283 insertions(+), 7 deletions(-)
 
 diff --git a/packages/synapse-core/src/sp/add-pieces.ts b/packages/synapse-core/src/sp/add-pieces.ts
-index bc9726e..4c6bc4e 100644
+index bc9726e..94e9aad 100644
 --- a/packages/synapse-core/src/sp/add-pieces.ts
 +++ b/packages/synapse-core/src/sp/add-pieces.ts
 @@ -18,6 +18,8 @@ export namespace addPiecesApiRequest {
@@ -23,7 +23,7 @@ index bc9726e..4c6bc4e 100644
      /** The service URL of the PDP API. */
      serviceURL: string
 +    /** Rhizome admission metadata. Upload IDs must follow signed piece order. */
-+    rhizome?: { uploadIds: readonly string[]; token?: string }
++    rhizome?: { uploadIds: readonly string[] }
      /** The ID of the data set. */
      dataSetId: bigint
      /** The pieces to add. */
@@ -34,8 +34,8 @@ index bc9726e..4c6bc4e 100644
 +    uploadIds?: readonly string[]
    }
  }
-
-@@ -65,14 +68,20 @@ export namespace addPiecesApiRequest {
+ 
+@@ -65,14 +68,19 @@ export namespace addPiecesApiRequest {
  export async function addPiecesApiRequest(
    options: addPiecesApiRequest.OptionsType
  ): Promise<addPiecesApiRequest.OutputType> {
@@ -45,7 +45,6 @@ index bc9726e..4c6bc4e 100644
 +    ...(rhizome && {
 +      credentials: 'omit',
 +      redirect: 'error',
-+      headers: rhizome.token == null ? undefined : { Authorization: `Bearer ${rhizome.token}` },
 +    }),
      json: {
        pieces: pieces.map((piece) => ({
@@ -57,7 +56,7 @@ index bc9726e..4c6bc4e 100644
      },
      signal: options.signal,
      timeout: RETRY_CONSTANTS.TIMEOUT,
-@@ -89,9 +98,12 @@ export async function addPiecesApiRequest(
+@@ -89,9 +97,12 @@ export async function addPiecesApiRequest(
      }
      throw response.error
    }
@@ -70,9 +69,9 @@ index bc9726e..4c6bc4e 100644
 +  if (!location || !txHash || !isHex(txHash) || (rhizome && txHash.length !== 66)) {
      throw new LocationHeaderError(location)
    }
-
+ 
 diff --git a/packages/synapse-core/src/sp/commit.ts b/packages/synapse-core/src/sp/commit.ts
-index 3a03ef5..db9b97f 100644
+index 3a03ef5..16ed310 100644
 --- a/packages/synapse-core/src/sp/commit.ts
 +++ b/packages/synapse-core/src/sp/commit.ts
 @@ -1,7 +1,7 @@
@@ -88,7 +87,7 @@ index 3a03ef5..db9b97f 100644
    export type OptionsType = {
      /** The service URL of the PDP API. */
      serviceURL: string
-+    /** Send ordered preflight upload IDs and optional bearer token to Rhizome. */
++    /** Send ordered preflight upload IDs to Rhizome. */
 +    rhizome?: addPiecesApiRequest.OptionsType['rhizome']
      /** The commit from {@link prepareAddPieces} or {@link prepareCreateDataSetAndAddPieces}. */
      commit: Commit
@@ -126,7 +125,7 @@ index 3a03ef5..db9b97f 100644
      pieces,
      extraData: commit.extraData,
 diff --git a/packages/synapse-core/src/sp/create-dataset-add-pieces.ts b/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
-index 3d594a2..d729cf5 100644
+index 3d594a2..bf07675 100644
 --- a/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
 +++ b/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
 @@ -13,11 +13,14 @@ import { RETRY_CONSTANTS } from '../utils/constants.ts'
@@ -134,7 +133,7 @@ index 3d594a2..d729cf5 100644
  import { datasetMetadataObjectToEntry, type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
  import { serviceURLJoin } from '../utils/service-url.ts'
 +import type { addPiecesApiRequest } from './add-pieces.ts'
-
+ 
  export namespace createDataSetAndAddPiecesApiRequest {
    export type OptionsType = {
      /** The service URL of the PDP API. */
@@ -151,8 +150,8 @@ index 3d594a2..d729cf5 100644
 +    uploadIds?: readonly string[]
    }
  }
-
-@@ -66,8 +70,14 @@ export namespace createDataSetAndAddPiecesApiRequest {
+ 
+@@ -66,8 +70,13 @@ export namespace createDataSetAndAddPiecesApiRequest {
  export async function createDataSetAndAddPiecesApiRequest(
    options: createDataSetAndAddPiecesApiRequest.OptionsType
  ): Promise<createDataSetAndAddPiecesApiRequest.OutputType> {
@@ -162,12 +161,11 @@ index 3d594a2..d729cf5 100644
 +    ...(rhizome && {
 +      credentials: 'omit',
 +      redirect: 'error',
-+      headers: rhizome.token == null ? undefined : { Authorization: `Bearer ${rhizome.token}` },
 +    }),
      json: {
        recordKeeper: options.recordKeeper,
        extraData: options.extraData,
-@@ -75,6 +85,7 @@ export async function createDataSetAndAddPiecesApiRequest(
+@@ -75,6 +84,7 @@ export async function createDataSetAndAddPiecesApiRequest(
          pieceCid: piece.toString(),
          subPieces: [{ subPieceCid: piece.toString() }],
        })),
@@ -175,21 +173,21 @@ index 3d594a2..d729cf5 100644
      },
      signal: options.signal,
      timeout: RETRY_CONSTANTS.TIMEOUT,
-@@ -91,10 +102,13 @@ export async function createDataSetAndAddPiecesApiRequest(
+@@ -91,10 +101,13 @@ export async function createDataSetAndAddPiecesApiRequest(
      }
      throw response.error
    }
 +  if (rhizome && response.result.status !== 201) {
 +    throw new CreateDataSetError(`Expected 201 Created from Rhizome, got ${response.result.status}`)
 +  }
-
+ 
    const location = response.result.headers.get('Location')
    const hash = location?.split('/').pop()
 -  if (!location || !hash || !isHex(hash)) {
 +  if (!location || !hash || !isHex(hash) || (rhizome && hash.length !== 66)) {
      throw new LocationHeaderError(location)
    }
-
+ 
 diff --git a/packages/synapse-sdk/src/storage/index.ts b/packages/synapse-sdk/src/storage/index.ts
 index eab5786..76905e3 100644
 --- a/packages/synapse-sdk/src/storage/index.ts
@@ -204,7 +202,7 @@ index eab5786..76905e3 100644
    StorageManagerDownloadStreamOptions,
    StorageManagerOptions,
 diff --git a/packages/synapse-sdk/src/storage/manager.ts b/packages/synapse-sdk/src/storage/manager.ts
-index 72295e6..96dc141 100644
+index 72295e6..b47fb25 100644
 --- a/packages/synapse-sdk/src/storage/manager.ts
 +++ b/packages/synapse-sdk/src/storage/manager.ts
 @@ -29,7 +29,16 @@ import {
@@ -242,14 +240,13 @@ index 72295e6..96dc141 100644
    TerminateServiceOptions,
    TerminateServiceResult,
    UploadCallbacks,
-@@ -142,6 +154,21 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
+@@ -142,6 +154,20 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
    pieceMetadata?: Record<string, string>
  }
-
+ 
 +/** Rhizome handles provider selection and replication; only the client-facing commit is awaited. */
 +export type RhizomeUploadOptions = StoreOptions & {
 +  rhizomeEndpoint: string
-+  token?: string
 +  pieceMetadata?: Record<string, string>
 +  /** Persist the exact signed commit and ordered upload IDs here to replay via `SP.submitCommit`. */
 +  onCommitPrepared?: (commit: Commit, uploadIds: readonly string[]) => void | Promise<void>
@@ -264,30 +261,26 @@ index 72295e6..96dc141 100644
  export interface StorageManagerDownloadOptions extends DownloadOptions {
    context?: StorageContext
    providerAddress?: Address
-@@ -195,6 +222,116 @@ export class StorageManager {
+@@ -195,6 +221,112 @@ export class StorageManager {
      return this._withCDN
    }
-
+ 
 +  /**
 +   * Stage a piece at the provider selected by Rhizome, without committing it on-chain.
 +   *
 +   * POSTs the known raw `size` and/or expected `pieceCid` to `uploads/preflight` under
 +   * `rhizomeEndpoint`. Rhizome returns `{ uploadId, serviceURL }`, where `serviceURL` is the
 +   * selected provider's absolute PDP service base URL (including any deployment prefix).
-+   * Only the preflight request carries the Rhizome bearer token.
 +   */
 +  async storeWithRhizome(
 +    data: UploadPieceStreamingData,
-+    options: StoreOptions & { rhizomeEndpoint: string; token?: string }
++    options: StoreOptions & { rhizomeEndpoint: string }
 +  ): Promise<StoreResult & { uploadId: string }> {
-+    const { rhizomeEndpoint, token, pieceCid, signal, onProgress } = options
++    const { rhizomeEndpoint, pieceCid, signal, onProgress } = options
 +    const base = rhizomeEndpoint.endsWith('/') ? rhizomeEndpoint : `${rhizomeEndpoint}/`
 +    const response = await fetch(new URL('uploads/preflight', base), {
 +      method: 'POST',
-+      headers: {
-+        'Content-Type': 'application/json',
-+        ...(token == null ? {} : { Authorization: `Bearer ${token}` }),
-+      },
++      headers: { 'Content-Type': 'application/json' },
 +      body: JSON.stringify({
 +        size: data instanceof Uint8Array ? data.length : undefined,
 +        pieceCid: pieceCid?.toString(),
@@ -331,7 +324,7 @@ index 72295e6..96dc141 100644
 +    data: UploadPieceStreamingData,
 +    options: RhizomeUploadOptions
 +  ): Promise<RhizomeUploadResult> {
-+    const { dataSetId, rhizomeEndpoint, signal, token } = options
++    const { dataSetId, rhizomeEndpoint, signal } = options
 +    const stored = await this.storeWithRhizome(data, options)
 +    const signer = this._synapse.sessionClient ?? this._synapse.client
 +    const pieces = [{ pieceCid: stored.pieceCid, metadata: options.pieceMetadata }]
@@ -361,7 +354,7 @@ index 72295e6..96dc141 100644
 +    const submitted = await submitCommit(signer, {
 +      serviceURL: rhizomeEndpoint,
 +      commit,
-+      rhizome: { uploadIds, token },
++      rhizome: { uploadIds },
 +      signal,
 +    })
 +    const wait = { client: this._synapse.readClient, ...submitted, signal }
@@ -381,7 +374,7 @@ index 72295e6..96dc141 100644
    /**
     * Upload data to Filecoin Onchain Cloud using a store->pull->commit flow across
     * multiple providers.
-@@ -224,7 +361,14 @@ export class StorageManager {
+@@ -224,7 +356,14 @@ export class StorageManager {
     * @throws StoreError if primary store fails (before any data is committed)
     * @throws CommitError if all commit attempts fail (data stored but not on-chain)
     */
@@ -398,13 +391,13 @@ index 72295e6..96dc141 100644
      if (batching != null) {
        return this._uploadBatched(data, options, batching, batching.hold())
 diff --git a/packages/synapse-sdk/src/test/storage-upload.test.ts b/packages/synapse-sdk/src/test/storage-upload.test.ts
-index 5003670..b3d0e8c 100644
+index 5003670..f742a01 100644
 --- a/packages/synapse-sdk/src/test/storage-upload.test.ts
 +++ b/packages/synapse-sdk/src/test/storage-upload.test.ts
 @@ -4,10 +4,12 @@
   * Basic tests for Synapse class
   */
-
+ 
 +import { rejects } from 'assert'
  import type { AccountClient } from '@filoz/synapse-core'
  import { calibration } from '@filoz/synapse-core/chains'
@@ -415,24 +408,22 @@ index 5003670..b3d0e8c 100644
  import { assert } from 'chai'
  import { setup } from 'iso-web/msw'
  import { HttpResponse, http } from 'msw'
-@@ -59,6 +61,111 @@ describe('Storage Upload', () => {
+@@ -59,6 +61,106 @@ describe('Storage Upload', () => {
      server.resetHandlers()
    })
-
-+  it('stages bytes directly at the Rhizome-selected provider without forwarding the preflight token', async () => {
+ 
++  it('stages bytes directly at the Rhizome-selected provider', async () => {
 +    const data = new Uint8Array(127).fill(42)
 +    const pieceCid = (await Piece.calculate(data)).toString()
 +    const baseUrl = 'https://selected.example.com/curio'
 +    const requests: string[] = []
 +    server.use(
 +      http.post('https://rhizome.example.com/msp/uploads/preflight', async ({ request }) => {
-+        assert.equal(request.headers.get('Authorization'), 'Bearer rhizome-token')
 +        assert.deepEqual(await request.json(), { size: data.length })
 +        requests.push('preflight')
 +        return HttpResponse.json({ uploadId: 'upload-123', serviceURL: baseUrl })
 +      }),
 +      http.put(`${baseUrl}/pdp/piece/uploads/:uuid`, async ({ request }) => {
-+        assert.isNull(request.headers.get('Authorization'))
 +        assert.deepEqual(new Uint8Array(await request.arrayBuffer()), data)
 +        requests.push('provider PUT')
 +        return new HttpResponse(null, { status: 204 })
@@ -444,7 +435,6 @@ index 5003670..b3d0e8c 100644
 +    const synapse = new Synapse({ client, source: null })
 +    const stored = await synapse.storage.storeWithRhizome(data, {
 +      rhizomeEndpoint: 'https://rhizome.example.com/msp',
-+      token: 'rhizome-token',
 +    })
 +    assert.deepEqual(requests, ['preflight', 'provider PUT'])
 +    assert.equal(stored.uploadId, 'upload-123')
@@ -491,7 +481,6 @@ index 5003670..b3d0e8c 100644
 +          addPiecesApiRequest.RequestBody | createDataSetAndAddPiecesApiRequest.RequestBody
 +        >(`${rhizomeEndpoint}/pdp/data-sets/${path}`, async ({ request }) => {
 +          assert.isTrue(parked)
-+          assert.equal(request.headers.get('Authorization'), 'Bearer rhizome-token')
 +          const body = await request.json()
 +          assert.deepEqual(body.pieces, [{ pieceCid, subPieces: [{ subPieceCid: pieceCid }] }])
 +          assert.deepEqual(body.uploadIds, ['upload-42'])
@@ -507,7 +496,6 @@ index 5003670..b3d0e8c 100644
 +      const synapse = new Synapse({ client, source: null })
 +      const result = await synapse.storage.upload(data, {
 +        rhizomeEndpoint,
-+        token: 'rhizome-token',
 +        ...(create ? { payee } : { dataSetId }),
 +        onCommitPrepared(commit, uploadIds) {
 +          assert.deepEqual(uploadIds, ['upload-42'])
@@ -527,3 +515,6 @@ index 5003670..b3d0e8c 100644
    it('should support parallel uploads', async () => {
      const landed: Record<Hex, Mocks.LandedTransaction> = {}
      let uploadCompleteCount = 0
+-- 
+2.34.1
+

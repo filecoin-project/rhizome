@@ -101,45 +101,31 @@ type callArgs struct {
 	Data  hexutil.Bytes  `json:"data"`
 }
 
-func (a *Adapter) pinnedRPC(ctx context.Context, view View, result any, method string, call callArgs) error {
-	if view.BlockHash == (common.Hash{}) {
-		return errors.New("missing preflight block hash")
-	}
-	return a.client.Client().CallContext(ctx, result, method, call, rpc.BlockNumberOrHashWithHash(view.BlockHash, true))
-}
-
 const maxFEVMGas = 10_000_000_000
 
-// Preflight simulates and estimates the exact call on the same identified
-// view as the payer/route and value checks. Only a reported execution revert
-// is classified as rejection; transport and other uncertainties remain errors.
-func (a *Adapter) Preflight(ctx context.Context, calldata []byte, value *big.Int, view View) (uint64, error) {
+// EstimateGasLimit simulates the exact verifier call at the same canonical view
+// used to verify authorization and returns the RPC's gas estimate.
+func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value *big.Int, view View) (uint64, error) {
 	if !validUint256(value) {
 		return 0, errors.New("invalid verifier call value")
 	}
+	if view.BlockHash == (common.Hash{}) {
+		return 0, errors.New("missing preflight block hash")
+	}
+
 	call := callArgs{From: a.cfg.Sender, To: a.cfg.Verifier, Value: (*hexutil.Big)(value), Data: calldata}
-	var result hexutil.Bytes
-	if err := a.pinnedRPC(ctx, view, &result, "eth_call", call); err != nil {
-		return 0, simulationError("simulate verifier addPieces", err)
-	}
-	if _, err := contractevents.PDP.UnpackAddPieces(result); err != nil {
-		return 0, fmt.Errorf("decode verifier addPieces simulation result: %w", err)
-	}
+	block := rpc.BlockNumberOrHashWithHash(view.BlockHash, true)
 	var gas hexutil.Uint64
-	if err := a.pinnedRPC(ctx, view, &gas, "eth_estimateGas", call); err != nil {
-		return 0, simulationError("estimate verifier addPieces gas", err)
+	if err := a.client.Client().CallContext(ctx, &gas, "eth_estimateGas", call, block); err != nil {
+		if isExecutionRevert(err) {
+			return 0, ErrSimulationRejected
+		}
+		return 0, fmt.Errorf("estimate verifier addPieces gas: %w", err)
 	}
 	if gas == 0 || gas > maxFEVMGas {
 		return 0, errors.New("invalid RPC gas estimate")
 	}
 	return uint64(gas), nil
-}
-
-func simulationError(operation string, err error) error {
-	if isExecutionRevert(err) {
-		return ErrSimulationRejected
-	}
-	return fmt.Errorf("%s: %w", operation, err)
 }
 
 func isExecutionRevert(err error) bool {

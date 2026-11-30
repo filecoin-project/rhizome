@@ -17,7 +17,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 3
+const schemaVersion = 5
 
 var errNotInstalled = errors.New("database schema is not installed")
 

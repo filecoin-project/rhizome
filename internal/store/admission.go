@@ -8,6 +8,7 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/admission"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -29,9 +30,9 @@ type Call struct {
 }
 
 type Acceptance struct {
-	Client, ClientDatasetID, RoutedDatasetID string
-	AddNonce                                 NonceKey
-	CreateNonce                              *NonceKey
+	Client, ClientDatasetID, DatasetID string // DatasetID is empty for create-and-add.
+	AddNonce                           NonceKey
+	CreateNonce                        *NonceKey
 	// Binding is the canonical authorized meaning, excluding interchangeable
 	// signatures and transport-only upload IDs. Call retains the exact first calldata.
 	Binding []byte
@@ -56,8 +57,8 @@ type Admission struct {
 	ID string
 	Acceptance
 	State   State
-	Signed  *SignedTx
-	Receipt *Receipt
+	Signed  *txmanager.SignedTx
+	Receipt *txmanager.Receipt
 }
 
 // FindByNonce returns the owner in the shared FWSS nonce space. It does not
@@ -90,7 +91,7 @@ func (s *Store) lookupAcceptance(ctx context.Context, a Acceptance) (Admission, 
 		return Admission{}, err
 	}
 	if saved.Client != a.Client || saved.ClientDatasetID != a.ClientDatasetID ||
-		saved.RoutedDatasetID != a.RoutedDatasetID || saved.AddNonce != a.AddNonce ||
+		saved.DatasetID != a.DatasetID || saved.AddNonce != a.AddNonce ||
 		!sameCreateNonce(saved.CreateNonce, a.CreateNonce) || !bytes.Equal(saved.Binding, a.Binding) ||
 		saved.Call.ChainID != a.Call.ChainID || saved.Call.Target != a.Call.Target || saved.Call.Value != a.Call.Value ||
 		len(saved.Entries) != len(a.Entries) {
@@ -140,7 +141,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 		}
 		q := s.q.WithTx(tx)
 		id, err := q.CreateAdmission(ctx, admission.CreateAdmissionParams{
-			Client: a.Client, ClientDatasetID: a.ClientDatasetID, RoutedDatasetID: a.RoutedDatasetID, Binding: a.Binding,
+			Client: a.Client, ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID, Binding: a.Binding,
 			EntryCount: int32(len(a.Entries)), ChainID: a.Call.ChainID, Sender: a.Call.Sender, Target: a.Call.Target,
 			Value: a.Call.Value, GasLimit: db.NumericFromUint64(a.Call.GasLimit), Calldata: a.Call.Data,
 			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: db.NumericFromUint64(a.PreflightBlockNumber),
@@ -211,16 +212,16 @@ func (s *Store) GetAdmission(ctx context.Context, id string) (Admission, error) 
 }
 
 // AdmissionStatus is the public status projection of a signed admission.
-// Success is nil until a current receipt is recorded.
+// Success is nil until a current receipt is recorded. DatasetID is the append
+// target or, for create-and-add, the ID from the current successful receipt.
 type AdmissionStatus struct {
-	Client          string
-	Hash            string
-	Create          bool
-	RoutedDatasetID string
-	PieceCount      int
-	Success         *bool
-	DatasetID       string
-	PieceIDs        []string
+	Client     string
+	Hash       string
+	Create     bool
+	PieceCount int
+	Success    *bool
+	DatasetID  string
+	PieceIDs   []string
 }
 
 func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus, error) {
@@ -234,8 +235,8 @@ func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus,
 	}
 	status := AdmissionStatus{
 		Client: row.Client, Hash: row.SignedHash.String, Create: row.IsCreate,
-		RoutedDatasetID: row.RoutedDatasetID, PieceCount: int(row.EntryCount),
-		DatasetID: row.DatasetID, PieceIDs: row.PieceIds,
+		PieceCount: int(row.EntryCount),
+		DatasetID:  row.DatasetID, PieceIDs: row.PieceIds,
 	}
 	if row.Success.Valid {
 		success := row.Success.Bool
@@ -252,7 +253,7 @@ func readAdmission(ctx context.Context, q *admission.Queries, params admission.R
 		return Admission{}, notFound(err)
 	}
 	a := Admission{ID: row.ID.String(), State: State(row.State), Acceptance: Acceptance{
-		Client: row.Client, ClientDatasetID: row.ClientDatasetID, RoutedDatasetID: row.RoutedDatasetID, Binding: row.Binding,
+		Client: row.Client, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
 		Call:               Call{ChainID: row.ChainID, Sender: row.Sender, Target: row.Target, Value: row.Value, Data: row.Calldata},
 		PreflightBlockHash: row.PreflightBlockHash,
 		AddNonce:           NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
@@ -269,15 +270,15 @@ func readAdmission(ctx context.Context, q *admission.Queries, params admission.R
 		a.CreateNonce = &key
 	}
 	if row.SignedHash.Valid {
-		a.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
+		a.Signed = &txmanager.SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
 	if row.BlockHash.Valid {
 		number, err := db.NumericToUint64(row.BlockNumber)
 		if err != nil {
 			return Admission{}, fmt.Errorf("read receipt block number: %w", err)
 		}
-		a.Receipt = &Receipt{BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
-			DatasetID: row.DatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
+		a.Receipt = &txmanager.Receipt{BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
+			DatasetID: row.ReceiptDatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
 	}
 	entries, err := q.AdmissionEntries(ctx, row.ID)
 	if err != nil {
@@ -326,11 +327,11 @@ func (a Acceptance) normalize() (Acceptance, error) {
 			return a, fmt.Errorf("%w: creation claim must match dataset ID and use a distinct nonce in the same scope", ErrInvalid)
 		}
 		a.CreateNonce = &key
-		if a.RoutedDatasetID != "" {
-			return a, fmt.Errorf("%w: creation cannot have an existing dataset route", ErrInvalid)
+		if a.DatasetID != "" {
+			return a, fmt.Errorf("%w: creation cannot target an existing dataset", ErrInvalid)
 		}
 	} else {
-		if a.RoutedDatasetID, err = uint256(a.RoutedDatasetID); err != nil {
+		if a.DatasetID, err = uint256(a.DatasetID); err != nil {
 			return a, err
 		}
 	}

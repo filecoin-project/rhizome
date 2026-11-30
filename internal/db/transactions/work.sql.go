@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: work.sql
 
-package admission
+package transactions
 
 import (
 	"context"
@@ -158,11 +158,11 @@ func (q *Queries) InsertReceipt(ctx context.Context, arg InsertReceiptParams) (i
 const lockClaim = `-- name: LockClaim :one
 WITH locked AS MATERIALIZED (
     SELECT sender_nonce, signed_hash, receipt_block_hash,
-        entry_count, routed_dataset_id, generation, lease_until
+        entry_count, dataset_id, generation, lease_until
     FROM admissions WHERE id = $2 FOR UPDATE
 )
 SELECT sender_nonce, signed_hash, receipt_block_hash,
-    entry_count, coalesce(routed_dataset_id::text, '')::text AS routed_dataset_id
+    entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
 FROM locked WHERE generation = $1::bigint AND lease_until > clock_timestamp()
 `
 
@@ -176,7 +176,7 @@ type LockClaimRow struct {
 	SignedHash       pgtype.Text
 	ReceiptBlockHash pgtype.Text
 	EntryCount       int32
-	RoutedDatasetID  string
+	DatasetID        string
 }
 
 func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaimRow, error) {
@@ -187,7 +187,7 @@ func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaim
 		&i.SignedHash,
 		&i.ReceiptBlockHash,
 		&i.EntryCount,
-		&i.RoutedDatasetID,
+		&i.DatasetID,
 	)
 	return i, err
 }
@@ -223,6 +223,47 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 	row := q.db.QueryRow(ctx, oldestDue)
 	var i OldestDueRow
 	err := row.Scan(&i.ClaimAt, &i.Now)
+	return i, err
+}
+
+const readClaimedTransaction = `-- name: ReadClaimedTransaction :one
+SELECT a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
+       a.gas_limit, a.calldata, a.state, a.signed_hash, a.signed_bytes, r.block_hash, r.block_number
+FROM admissions AS a
+LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
+WHERE a.id = $1
+`
+
+type ReadClaimedTransactionRow struct {
+	ChainID     string
+	Sender      string
+	Target      string
+	Value       string
+	GasLimit    pgtype.Numeric
+	Calldata    []byte
+	State       string
+	SignedHash  pgtype.Text
+	SignedBytes []byte
+	BlockHash   pgtype.Text
+	BlockNumber pgtype.Numeric
+}
+
+func (q *Queries) ReadClaimedTransaction(ctx context.Context, id pgtype.UUID) (ReadClaimedTransactionRow, error) {
+	row := q.db.QueryRow(ctx, readClaimedTransaction, id)
+	var i ReadClaimedTransactionRow
+	err := row.Scan(
+		&i.ChainID,
+		&i.Sender,
+		&i.Target,
+		&i.Value,
+		&i.GasLimit,
+		&i.Calldata,
+		&i.State,
+		&i.SignedHash,
+		&i.SignedBytes,
+		&i.BlockHash,
+		&i.BlockNumber,
+	)
 	return i, err
 }
 

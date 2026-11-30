@@ -27,6 +27,15 @@ sql:
         omit_unused_structs: true
   - engine: postgresql
     schema: schema.sql
+    queries: transactions
+    gen:
+      go:
+        package: transactions
+        out: transactions
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: schema.sql
     queries: fulfillment
     gen:
       go:

@@ -82,11 +82,6 @@ spec:
                 secretKeyRef:
                   name: rhizome-runtime
                   key: RHIZOME_RPC_URL
-            - name: RHIZOME_CLIENT_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_CLIENT_TOKEN
             - name: RHIZOME_SIGNER_URL
               valueFrom:
                 secretKeyRef:

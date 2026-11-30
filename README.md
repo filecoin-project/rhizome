@@ -26,6 +26,8 @@ After changing the schema or named SQL queries under `internal/db`, run `go gene
 
 This profile is for public test fixtures of at most 64 KiB per piece. Rhizome fetches a full piece, verifies its PieceCID, and builds Merkle witnesses locally instead of using a Curio witness endpoint. The SDK still returns at client-facing inclusion; `/devnet/fulfillment` on the private admin port reports backend placements and Rhizome proof receipts separately. One Curio backend does not meet the production protection target. See the [production integration contracts](docs/design/execution-and-integrations.md).
 
+The devnet API has no client bearer authentication. AddPieces still requires a valid signed request for the configured payer. Keep the devnet API on a trusted network; upload preflight and status do not authenticate the caller.
+
 Use a dedicated MSP sender for this database. An ambiguous Curio submission is reconciled against the original FWSS authorization; a chain success without matching Curio tracking is not reported as a placement. An obsolete, possibly sent proof is resolved through its original nonce. Ordinary AddPieces transactions do not have fee replacement in this profile.
 
 ## Refresh Ethereum bindings

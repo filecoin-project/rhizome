@@ -13,6 +13,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
 const (
@@ -217,7 +218,7 @@ func (w *Worker) replaceProofWithCancellation(ctx context.Context, lease fulfill
 		return err
 	}
 	// Save the replacement before sending so recovery can check or resend it.
-	if err := w.saved.SaveProofCancellation(ctx, lease, op.Key, store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}); err != nil {
+	if err := w.saved.SaveProofCancellation(ctx, lease, op.Key, txmanager.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}); err != nil {
 		return err
 	}
 	return w.chain.Broadcast(ctx, tx.Raw)
@@ -242,7 +243,7 @@ func (w *Worker) signAndCheckpointProof(ctx context.Context, lease fulfillmentst
 	if err != nil {
 		return nil, err
 	}
-	signed := store.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}
+	signed := txmanager.SignedTx{Hash: tx.Hash.Hex(), Raw: tx.Raw}
 	if err := w.saved.SaveProofSigned(ctx, lease, op.Key, signed); err != nil {
 		return nil, err
 	}

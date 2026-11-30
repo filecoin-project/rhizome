@@ -86,7 +86,7 @@ func (w *Worker) Run(claims, drained context.Context) {
 func (w *Worker) runStage(parent context.Context, name string, lease fulfillmentstore.Lease, step func(context.Context, fulfillmentstore.Lease) error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
-	ctx, done := w.obs.Stage(ctx, name)
+	ctx, done := w.obs.StartStep(ctx, name)
 	err := step(ctx, lease)
 	if errors.Is(err, fulfillmentstore.ErrSenderBusy) {
 		err = nil

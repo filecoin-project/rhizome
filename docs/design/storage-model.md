@@ -148,7 +148,7 @@ SQL schemas identify module ownership. Workflow IDs are UUIDs, deployment IDs ar
 
 Owner APIs validate authorization bindings, complete nonce claims, contiguous entry indexes and an applied interest per entry before commit.
 
-Client service owns preflight upload records: stable MSP upload ID, authenticated client and client-scoped idempotency key, `deployment_id` referencing `chain.deployments`, immutable constraints, chosen SP and endpoint binding, and creation deadline. Apply the [preflight replay contract](execution-and-integrations.md#upload-preflight-and-destination-handoff). The record authorizes staging and identifies the provider; it is not an admission, nonce claim, or evidence of uploaded bytes.
+Client service owns preflight upload records: MSP upload ID, `deployment_id` referencing `chain.deployments`, immutable constraints, chosen SP and endpoint binding, and creation deadline. Apply the [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for authenticated client binding. The record authorizes staging and identifies the provider; it is not an admission, nonce claim, or evidence of uploaded bytes.
 
 ```sql
 CREATE DOMAIN uint256 AS numeric(78, 0)

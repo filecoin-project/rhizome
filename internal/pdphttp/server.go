@@ -5,18 +5,16 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 )
 
-// Backend owns authentication, admission, and status. A successful write must
-// return the first durable transaction hash, not a tracking ID or replacement.
-// token is the Bearer credential without the scheme, or empty when not supplied.
+// Backend owns admission and status. A successful write must return the first
+// durable transaction hash, not a tracking ID or replacement.
 type Backend interface {
-	CreateAndAdd(ctx context.Context, token string, request CreateRequest) (txHash string, err error)
-	AddPieces(ctx context.Context, token string, dataSetID uint64, request AddRequest) (txHash string, err error)
-	CreateStatus(ctx context.Context, token string, txHash string) (CreateStatus, error)
-	AddStatus(ctx context.Context, token string, dataSetID uint64, txHash string) (AddStatus, error)
-	Preflight(ctx context.Context, token string, idempotencyKey string, request PreflightRequest) (PreflightResponse, error)
+	CreateAndAdd(ctx context.Context, request CreateRequest) (txHash string, err error)
+	AddPieces(ctx context.Context, dataSetID uint64, request AddRequest) (txHash string, err error)
+	CreateStatus(ctx context.Context, txHash string) (CreateStatus, error)
+	AddStatus(ctx context.Context, dataSetID uint64, txHash string) (AddStatus, error)
+	Preflight(ctx context.Context, request PreflightRequest) (PreflightResponse, error)
 }
 
 // NewHandler serves the PDP submission/status paths and legacy preflight at
@@ -24,15 +22,15 @@ type Backend interface {
 // surrounding http.Server.
 func NewHandler(backend Backend) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+createPath, withBearer(func(w http.ResponseWriter, r *http.Request, token string) {
+	mux.HandleFunc("POST "+createPath, func(w http.ResponseWriter, r *http.Request) {
 		var req CreateRequest
 		if !readRequest(w, r, &req) {
 			return
 		}
-		hash, err := backend.CreateAndAdd(r.Context(), token, req)
+		hash, err := backend.CreateAndAdd(r.Context(), req)
 		writeAccepted(w, hash, err, createdPath)
-	}))
-	mux.HandleFunc("POST "+dataSetsPath+"/{dataSetID}/pieces", withBearer(func(w http.ResponseWriter, r *http.Request, token string) {
+	})
+	mux.HandleFunc("POST "+dataSetsPath+"/{dataSetID}/pieces", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := readDataSetID(w, r)
 		if !ok {
 			return
@@ -41,23 +39,23 @@ func NewHandler(backend Backend) http.Handler {
 		if !readRequest(w, r, &req) {
 			return
 		}
-		hash, err := backend.AddPieces(r.Context(), token, id, req)
+		hash, err := backend.AddPieces(r.Context(), id, req)
 		writeAccepted(w, hash, err, piecesPath(id)+"/added/")
-	}))
-	mux.HandleFunc("GET "+createdPath+"{txHash}", withBearer(func(w http.ResponseWriter, r *http.Request, token string) {
+	})
+	mux.HandleFunc("GET "+createdPath+"{txHash}", func(w http.ResponseWriter, r *http.Request) {
 		hash, ok := readHash(w, r)
 		if !ok {
 			return
 		}
-		status, err := backend.CreateStatus(r.Context(), token, hash)
+		status, err := backend.CreateStatus(r.Context(), hash)
 		if err != nil {
 			writeBackendError(w, err)
 			return
 		}
 		status.CreateMessageHash = hash
 		writeJSON(w, status)
-	}))
-	mux.HandleFunc("GET "+dataSetsPath+"/{dataSetID}/pieces/added/{txHash}", withBearer(func(w http.ResponseWriter, r *http.Request, token string) {
+	})
+	mux.HandleFunc("GET "+dataSetsPath+"/{dataSetID}/pieces/added/{txHash}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := readDataSetID(w, r)
 		if !ok {
 			return
@@ -66,7 +64,7 @@ func NewHandler(backend Backend) http.Handler {
 		if !ok {
 			return
 		}
-		status, err := backend.AddStatus(r.Context(), token, id, hash)
+		status, err := backend.AddStatus(r.Context(), id, hash)
 		if err != nil {
 			writeBackendError(w, err)
 			return
@@ -74,46 +72,23 @@ func NewHandler(backend Backend) http.Handler {
 		status.TxHash = hash
 		status.DataSetID = id
 		writeJSON(w, status)
-	}))
-	mux.HandleFunc("POST "+preflightPath, withBearer(func(w http.ResponseWriter, r *http.Request, token string) {
-		keys := r.Header.Values("Idempotency-Key")
-		var key string
-		if len(keys) > 1 {
-			http.Error(w, "multiple Idempotency-Key headers", http.StatusBadRequest)
-			return
-		}
-		if len(keys) == 1 {
-			key = keys[0]
-		}
+	})
+	mux.HandleFunc("POST "+preflightPath, func(w http.ResponseWriter, r *http.Request) {
 		var req PreflightRequest
 		if !readRequest(w, r, &req) {
 			return
 		}
-		result, err := backend.Preflight(r.Context(), token, key, req)
+		result, err := backend.Preflight(r.Context(), req)
 		if err != nil {
 			writeBackendError(w, err)
 			return
 		}
 		writeJSON(w, result)
-	}))
-	return mux
-}
-
-func withBearer(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		var token string
-		if auth := r.Header.Values("Authorization"); len(auth) > 0 {
-			scheme, credential, ok := strings.Cut(auth[0], " ")
-			token = strings.TrimLeft(credential, " ")
-			if len(auth) != 1 || !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t,") {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				http.Error(w, "invalid Bearer authorization", http.StatusUnauthorized)
-				return
-			}
-		}
-		handle(w, r, token)
-	}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func readRequest[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
@@ -168,9 +143,6 @@ func writeAccepted(w http.ResponseWriter, hash string, err error, statusPrefix s
 func writeBackendError(w http.ResponseWriter, err error) {
 	var public *HTTPError
 	if errors.As(err, &public) && public.StatusCode >= 400 && public.StatusCode <= 599 {
-		if public.StatusCode == http.StatusUnauthorized {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-		}
 		message := public.Message
 		if message == "" {
 			message = http.StatusText(public.StatusCode)

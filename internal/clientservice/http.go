@@ -2,8 +2,6 @@ package clientservice
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"math/big"
@@ -22,44 +20,30 @@ import (
 )
 
 type httpAdapter struct {
-	core        *service
-	tokenDigest [32]byte
+	core *service
 }
 
 func New(cfg Config, db *store.Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
-	pieceSource, err := pdphttp.NewPieceSource(cfg.Route.RetrievalURL, 2*time.Second)
+	pieceSource, err := newPieceSource(cfg.Route.RetrievalURL)
 	if err != nil {
 		return nil, errors.New("invalid Curio retrieval endpoint")
 	}
 	core := &service{chainConfig: cfg.Chain, client: cfg.Client.Hex(), payer: cfg.Client,
 		providerID: cfg.ProviderID, route: cfg.Route, pieceSource: pieceSource, db: db, chain: chain, obs: obs}
-	return pdphttp.NewHandler(&httpAdapter{core: core, tokenDigest: sha256.Sum256([]byte(cfg.Token))}), nil
+	return pdphttp.NewHandler(&httpAdapter{core: core}), nil
 }
 
-func (a *httpAdapter) authenticate(token string) error {
-	digest := sha256.Sum256([]byte(token))
-	if subtle.ConstantTimeCompare(digest[:], a.tokenDigest[:]) != 1 {
-		return apiError(http.StatusUnauthorized, "invalid client credentials")
-	}
-	return nil
-}
-
-func (a *httpAdapter) Preflight(ctx context.Context, token, key string, req pdphttp.PreflightRequest) (response pdphttp.PreflightResponse, err error) {
-	ctx, done := a.core.obs.Stage(ctx, "upload_preflight")
+func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightRequest) (response pdphttp.PreflightResponse, err error) {
+	ctx, done := a.core.obs.StartStep(ctx, "upload_preflight")
 	defer func() { done(err) }()
-	if err := a.authenticate(token); err != nil {
-		return response, err
-	}
-	if len(key) > 128 {
-		return response, apiError(http.StatusBadRequest, "invalid idempotency key")
-	}
 	constraints, err := uploadConstraints(req)
 	if err != nil {
 		return response, err
 	}
-	upload, err := a.core.preflight(ctx, key, constraints)
+	core := a.core
+	upload, err := core.db.CreateUpload(ctx, core.client, core.providerID, core.route, constraints)
 	if err != nil {
-		return response, err
+		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
 	return pdphttp.PreflightResponse{UploadID: upload.ID, ServiceURL: upload.Route.ServiceURL}, nil
 }
@@ -78,25 +62,19 @@ func uploadConstraints(req pdphttp.PreflightRequest) (store.UploadConstraints, e
 		constraints.PieceCID, constraints.Size = piece.String(), &size
 	}
 	if constraints.Size != nil && (*constraints.Size < 127 || *constraints.Size > witness.MaxRawSize) {
-		return store.UploadConstraints{}, apiError(http.StatusBadRequest, "piece size outside devnet bounds")
+		return store.UploadConstraints{}, apiError(http.StatusBadRequest, errPieceSize.Error())
 	}
 	return constraints, nil
 }
 
-func (a *httpAdapter) CreateAndAdd(ctx context.Context, token string, req pdphttp.CreateRequest) (string, error) {
-	if err := a.authenticate(token); err != nil {
-		return "", err
-	}
+func (a *httpAdapter) CreateAndAdd(ctx context.Context, req pdphttp.CreateRequest) (string, error) {
 	if !common.IsHexAddress(req.RecordKeeper) || common.HexToAddress(req.RecordKeeper) != a.core.chainConfig.FWSS {
 		return "", apiError(http.StatusBadRequest, "unexpected record keeper")
 	}
 	return a.commitAdd(ctx, nil, req.AddRequest)
 }
 
-func (a *httpAdapter) AddPieces(ctx context.Context, token string, dataset uint64, req pdphttp.AddRequest) (string, error) {
-	if err := a.authenticate(token); err != nil {
-		return "", err
-	}
+func (a *httpAdapter) AddPieces(ctx context.Context, dataset uint64, req pdphttp.AddRequest) (string, error) {
 	if dataset == 0 {
 		return "", apiError(http.StatusBadRequest, "invalid dataset ID")
 	}
@@ -110,7 +88,50 @@ func (a *httpAdapter) commitAdd(ctx context.Context, dataset *big.Int, body pdph
 	if err != nil {
 		return "", err
 	}
-	return a.core.commit(ctx, req, body.UploadIDs)
+	op, err := a.core.admit(ctx, req, body.UploadIDs)
+	if err != nil {
+		return "", admissionHTTPError(err)
+	}
+	return a.waitHash(ctx, op)
+}
+
+func (a *httpAdapter) waitHash(ctx context.Context, op acceptedOperation) (string, error) {
+	telemetry.TagOperation(ctx, op.id)
+	if op.signed {
+		return op.hash, nil
+	}
+
+	timer := time.NewTicker(100 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", apiError(http.StatusServiceUnavailable, "operation saved; resend the original signed request to recover its transaction hash")
+		case <-timer.C:
+			hash, err := a.core.db.FirstHash(ctx, op.id)
+			if err != nil {
+				return "", apiError(http.StatusServiceUnavailable, errUnavailable.Error())
+			}
+			if hash != "" {
+				return hash, nil
+			}
+		}
+	}
+}
+
+func admissionHTTPError(err error) error {
+	switch err {
+	case errSignedPayload, errAuthorization, errPieceSize, errUploadID, errUnknownUpload:
+		return apiError(http.StatusBadRequest, err.Error())
+	case errNonceConflict, errUploadConstraints, errSourceLength:
+		return apiError(http.StatusConflict, err.Error())
+	case errSimulation:
+		return apiError(http.StatusUnprocessableEntity, err.Error())
+	case errUnavailable, errSourceUnconfirmed:
+		return apiError(http.StatusServiceUnavailable, err.Error())
+	default:
+		return err
+	}
 }
 
 func addRequest(payer common.Address, dataset *big.Int, body pdphttp.AddRequest) (evm.Request, error) {
@@ -131,11 +152,8 @@ func addRequest(payer common.Address, dataset *big.Int, body pdphttp.AddRequest)
 	return req, nil
 }
 
-func (a *httpAdapter) CreateStatus(ctx context.Context, token, hash string) (pdphttp.CreateStatus, error) {
-	if err := a.authenticate(token); err != nil {
-		return pdphttp.CreateStatus{}, err
-	}
-	op, err := a.core.status(ctx, hash)
+func (a *httpAdapter) CreateStatus(ctx context.Context, hash string) (pdphttp.CreateStatus, error) {
+	op, err := a.status(ctx, hash)
 	if err != nil {
 		return pdphttp.CreateStatus{}, err
 	}
@@ -144,7 +162,11 @@ func (a *httpAdapter) CreateStatus(ctx context.Context, token, hash string) (pdp
 	}
 	out := pdphttp.CreateStatus{CreateMessageHash: op.Hash, Service: "rhizome", TxStatus: statusName(op.Success), OK: op.Success}
 	if op.Success != nil && *op.Success {
-		id, pieces, err := includedIDs(op.DatasetID, op.PieceIDs)
+		id, err := strconv.ParseUint(op.DatasetID, 10, 64)
+		if err != nil {
+			return out, err
+		}
+		pieces, err := parsePieceIDs(op.PieceIDs)
 		if err != nil {
 			return out, err
 		}
@@ -153,20 +175,17 @@ func (a *httpAdapter) CreateStatus(ctx context.Context, token, hash string) (pdp
 	return out, nil
 }
 
-func (a *httpAdapter) AddStatus(ctx context.Context, token string, dataset uint64, hash string) (pdphttp.AddStatus, error) {
-	if err := a.authenticate(token); err != nil {
-		return pdphttp.AddStatus{}, err
-	}
-	op, err := a.core.status(ctx, hash)
+func (a *httpAdapter) AddStatus(ctx context.Context, dataset uint64, hash string) (pdphttp.AddStatus, error) {
+	op, err := a.status(ctx, hash)
 	if err != nil {
 		return pdphttp.AddStatus{}, err
 	}
-	if op.Create || op.RoutedDatasetID != strconv.FormatUint(dataset, 10) {
+	if op.Create || op.DatasetID != strconv.FormatUint(dataset, 10) {
 		return pdphttp.AddStatus{}, apiError(http.StatusNotFound, "operation not found")
 	}
 	out := pdphttp.AddStatus{TxHash: op.Hash, DataSetID: dataset, PieceCount: op.PieceCount, TxStatus: statusName(op.Success), AddMessageOK: op.Success}
 	if op.Success != nil && *op.Success {
-		_, pieces, err := includedIDs(op.DatasetID, op.PieceIDs)
+		pieces, err := parsePieceIDs(op.PieceIDs)
 		if err != nil {
 			return out, err
 		}
@@ -175,19 +194,27 @@ func (a *httpAdapter) AddStatus(ctx context.Context, token string, dataset uint6
 	return out, nil
 }
 
-func includedIDs(datasetID string, pieceIDs []string) (uint64, []uint64, error) {
-	id, err := strconv.ParseUint(datasetID, 10, 64)
-	if err != nil {
-		return 0, nil, err
+func (a *httpAdapter) status(ctx context.Context, hash string) (store.AdmissionStatus, error) {
+	op, err := a.core.db.StatusByHash(ctx, hash)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && op.Client != a.core.client) {
+		return op, apiError(http.StatusNotFound, "operation not found")
 	}
+	if err != nil {
+		return op, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
+	}
+	return op, nil
+}
+
+func parsePieceIDs(pieceIDs []string) ([]uint64, error) {
 	pieces := make([]uint64, len(pieceIDs))
 	for i, value := range pieceIDs {
-		pieces[i], err = strconv.ParseUint(value, 10, 64)
+		id, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
+		pieces[i] = id
 	}
-	return id, pieces, nil
+	return pieces, nil
 }
 
 func statusName(success *bool) string {

@@ -15,6 +15,41 @@ func add(a, b uint64) uint64 {
 	return a + b
 }
 
+// nextAction selects work for the current round without reading chain state.
+// Activate and Advance still need finality before choosing the next challenge.
+func (s datasetState) nextAction(lead uint64) (kind Kind, wake uint64, err error) {
+	head := s.view.BlockNumber
+	if !s.live || s.leafCount == 0 || s.end != 0 && head >= s.end {
+		return "", 0, nil
+	}
+
+	if s.Deadline != 0 && !s.proven && s.Challenge != 0 && head <= s.Deadline {
+		if s.Range == 0 {
+			return "", 0, errors.New("scheduled challenge has no challenge range")
+		}
+		start, end := s.proofWindow()
+		if head < start && start < end && lead <= end-start {
+			return "", start, nil
+		}
+		if head < start || head >= end || lead > end-head {
+			// Never replace an unproven, open period based on a prediction.
+			if s.end == 0 || s.end > s.Deadline {
+				return "", add(s.Deadline, 1), nil
+			}
+			return "", 0, nil
+		}
+		return Prove, 0, nil
+	}
+
+	if s.queued {
+		return "", 0, nil // A removal drain is required before further transitions.
+	}
+	if s.Deadline == 0 {
+		return Activate, 0, nil
+	}
+	return Advance, 0, nil
+}
+
 func (s datasetState) proofWindow() (start, end uint64) {
 	// Curio only starts collecting once the head is strictly past the
 	// challenge epoch. FWSS accepts the proof at the deadline itself.

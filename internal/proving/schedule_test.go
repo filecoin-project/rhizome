@@ -52,3 +52,36 @@ func TestProofWindowWaitsForSeedAndDoesNotExceedPaymentEnd(t *testing.T) {
 		t.Fatalf("proof window = [%d,%d], want [181,200]", start, end)
 	}
 }
+
+func TestNextActionPreservesOpenChallengeBeforeDrainingRemovals(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		head, end uint64
+		queued    bool
+		kind      Kind
+		wake      uint64
+	}{
+		{"ended dataset stops at payment end", 195, 195, false, "", 0},
+		{"open challenge waits until the seed is available", 180, 0, true, "", 181},
+		{"open challenge can prove despite queued removals", 195, 0, true, Prove, 0},
+		{"too late to prove waits past the deadline", 219, 0, false, "", 221},
+		{"no wake when payment ends at the deadline", 219, 220, false, "", 0},
+		{"queued removals block advancement after a miss", 221, 0, true, "", 0},
+		{"missed challenge can advance without queued removals", 221, 0, false, Advance, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := datasetState{
+				schedule:  schedule{Activation: 100, Deadline: 220, Period: 120, Window: 60, Challenge: 180, Range: 1},
+				view:      evm.View{BlockNumber: tc.head},
+				live:      true,
+				queued:    tc.queued,
+				leafCount: 1,
+				end:       tc.end,
+			}
+			kind, wake, err := s.nextAction(2)
+			if err != nil || kind != tc.kind || wake != tc.wake {
+				t.Fatalf("kind/wake = %q/%d, %v; want %q/%d", kind, wake, err, tc.kind, tc.wake)
+			}
+		})
+	}
+}

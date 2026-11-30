@@ -1,4 +1,4 @@
-// Package store persists upload routing, accepted admissions, and transaction work.
+// Package store persists upload routing and accepted admissions.
 package store
 
 import (
@@ -9,18 +9,15 @@ import (
 	"strings"
 
 	"github.com/filecoin-project/rhizome/internal/db/admission"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
-	ErrNotFound   = errors.New("store: not found")
-	ErrConflict   = errors.New("store: conflicting request")
-	ErrLostClaim  = errors.New("store: work claim expired or superseded")
-	ErrSenderBusy = senderlane.ErrBusy
-	ErrInvalid    = errors.New("store: invalid input or transition")
+	ErrNotFound = errors.New("store: not found")
+	ErrConflict = errors.New("store: conflicting request")
+	ErrInvalid  = errors.New("store: invalid input or transition")
 )
 
 type Store struct {
@@ -39,24 +36,14 @@ type UploadConstraints struct {
 	Size     *uint64
 }
 
-func (c UploadConstraints) equal(other UploadConstraints) bool {
-	if c.PieceCID != other.PieceCID {
-		return false
-	}
-	if c.Size == nil || other.Size == nil {
-		return c.Size == other.Size
-	}
-	return *c.Size == *other.Size
-}
-
 type Upload struct {
-	ID, Client, IdempotencyKey string
-	ProviderID                 ProviderID
-	Route                      ProviderRoute
-	Constraints                UploadConstraints
+	ID, Client  string
+	ProviderID  ProviderID
+	Route       ProviderRoute
+	Constraints UploadConstraints
 }
 
-func (s *Store) CreateUpload(ctx context.Context, client, idempotencyKey string, providerID ProviderID, route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+func (s *Store) CreateUpload(ctx context.Context, client string, providerID ProviderID, route ProviderRoute, constraints UploadConstraints) (Upload, error) {
 	if client == "" || providerID == "" || route.ServiceURL == "" || route.RetrievalURL == "" {
 		return Upload{}, fmt.Errorf("%w: client, provider and route are required", ErrInvalid)
 	}
@@ -67,21 +54,11 @@ func (s *Store) CreateUpload(ctx context.Context, client, idempotencyKey string,
 		}
 		size = pgtype.Int8{Int64: int64(*constraints.Size), Valid: true}
 	}
-	upload, err := readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
-		Client: client, IdempotencyKey: idempotencyKey, ProviderID: string(providerID),
+	return readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
+		Client: client, ProviderID: string(providerID),
 		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL,
 		PieceCid: constraints.PieceCID, PieceSize: size,
 	}))
-	if !errors.Is(err, ErrNotFound) {
-		return upload, err
-	}
-
-	// Use a new statement snapshot after a concurrent winner commits.
-	upload, err = readUpload(s.q.UploadByKey(ctx, admission.UploadByKeyParams{Client: client, IdempotencyKey: idempotencyKey}))
-	if err == nil && !upload.Constraints.equal(constraints) {
-		return Upload{}, ErrConflict
-	}
-	return upload, err
 }
 
 func (s *Store) GetUpload(ctx context.Context, client, id string) (Upload, error) {
@@ -98,9 +75,8 @@ func readUpload(row admission.Upload, err error) (Upload, error) {
 	}
 	upload := Upload{
 		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
-		IdempotencyKey: row.IdempotencyKey.String,
-		Route:          ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl},
-		Constraints:    UploadConstraints{PieceCID: row.PieceCid.String},
+		Route:       ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl},
+		Constraints: UploadConstraints{PieceCID: row.PieceCid.String},
 	}
 	if row.PieceSize.Valid {
 		size := uint64(row.PieceSize.Int64)

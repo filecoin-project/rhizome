@@ -1,17 +1,39 @@
-package store
+package txmanager
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/db/admission"
+	"github.com/filecoin-project/rhizome/internal/db/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var (
+	ErrNotFound  = errors.New("txmanager: no claimable transaction")
+	ErrConflict  = errors.New("txmanager: conflicting transaction evidence")
+	ErrLostClaim = errors.New("txmanager: work claim expired or superseded")
+	ErrInvalid   = errors.New("txmanager: invalid input or transition")
+)
+
+type Store struct {
+	pool *pgxpool.Pool
+	q    *transactions.Queries
+}
+
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, q: transactions.New(pool)}
+}
+
+func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
 
 type SignedTx struct {
 	Hash string
@@ -28,9 +50,23 @@ type Receipt struct {
 }
 
 type Claim struct {
-	Admission
+	ID, State   string
 	Generation  int64
 	SenderNonce *uint64
+	Call        transactionCall
+	Signed      *SignedTx
+	Receipt     *receiptBlock
+}
+
+type transactionCall struct {
+	ChainID, Sender, Target, Value string
+	GasLimit                       uint64
+	Data                           []byte
+}
+
+type receiptBlock struct {
+	BlockHash   string
+	BlockNumber uint64
 }
 
 // ClaimDue claims one supported item. Eligibility and lease expiry use the
@@ -39,13 +75,19 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 	if lease < time.Microsecond {
 		return Claim{}, fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
+
 	var c Claim
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		row, err := q.ClaimDue(ctx, lease.Microseconds())
-		if err != nil {
-			return notFound(err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
 		}
+		if err != nil {
+			return err
+		}
+
+		c.ID = row.ID.String()
 		c.Generation = row.Generation
 		if row.SenderNonce.Valid {
 			n, err := db.NumericToUint64(row.SenderNonce)
@@ -54,8 +96,30 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 			}
 			c.SenderNonce = &n
 		}
-		c.Admission, err = readAdmission(ctx, q, admission.ReadAdmissionParams{ID: row.ID})
-		return err
+
+		call, err := q.ReadClaimedTransaction(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		gas, err := db.NumericToUint64(call.GasLimit)
+		if err != nil {
+			return fmt.Errorf("read gas limit: %w", err)
+		}
+		c.State = call.State
+		c.Call = transactionCall{ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value,
+			GasLimit: gas, Data: call.Calldata}
+
+		if call.SignedHash.Valid {
+			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
+		}
+		if call.BlockHash.Valid {
+			number, err := db.NumericToUint64(call.BlockNumber)
+			if err != nil {
+				return fmt.Errorf("read receipt block number: %w", err)
+			}
+			c.Receipt = &receiptBlock{BlockHash: call.BlockHash.String, BlockNumber: number}
+		}
+		return nil
 	})
 	return c, err
 }
@@ -78,7 +142,7 @@ func (s *Store) OldestDue(ctx context.Context) (time.Duration, error) {
 // configured sender must not be used by another signer outside this store.
 func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (uint64, error) {
 	var nonce uint64
-	err := s.withClaim(ctx, c, true, func(q *admission.Queries, w lockedWork) error {
+	err := s.withClaim(ctx, c, true, func(q *transactions.Queries, w lockedWork) error {
 		if w.SenderNonce.Valid {
 			// Including a transaction retires its reservation, not its assignment.
 			// Orphaned signed transactions must keep the original nonce.
@@ -94,7 +158,7 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 		if err != nil {
 			return err
 		}
-		return q.AssignSenderNonce(ctx, admission.AssignSenderNonceParams{ID: w.id, Nonce: db.NumericFromUint64(nonce)})
+		return q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: db.NumericFromUint64(nonce)})
 	})
 	return nonce, err
 }
@@ -109,12 +173,13 @@ func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error 
 	if len(signed.Raw) == 0 {
 		return fmt.Errorf("%w: empty signed transaction", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+
+	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
 		if !w.SenderNonce.Valid {
 			return fmt.Errorf("%w: cannot sign before assigning a sender nonce", ErrInvalid)
 		}
 		if w.SignedHash.Valid {
-			same, err := q.SignedMatches(ctx, admission.SignedMatchesParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+			same, err := q.SignedMatches(ctx, transactions.SignedMatchesParams{ID: w.id, Hash: hash, Raw: signed.Raw})
 			if err != nil {
 				return err
 			}
@@ -123,7 +188,7 @@ func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error 
 			}
 			return nil
 		}
-		return q.SaveSigned(ctx, admission.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+		return q.SaveSigned(ctx, transactions.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw})
 	})
 }
 
@@ -131,23 +196,25 @@ func (s *Store) Renew(ctx context.Context, c Claim, lease time.Duration) error {
 	if lease < time.Microsecond {
 		return fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
-		return q.Renew(ctx, admission.RenewParams{ID: w.id, LeaseUs: lease.Microseconds()})
+
+	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
+		return q.Renew(ctx, transactions.RenewParams{ID: w.id, LeaseUs: lease.Microseconds()})
 	})
 }
 
 func (s *Store) Retry(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
-		return q.Finish(ctx, admission.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
+	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
+		return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
 func (s *Store) MarkSubmitted(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+
+	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
 		if !w.SignedHash.Valid || w.ReceiptBlockHash.Valid {
 			return fmt.Errorf("%w: submission needs signed bytes and no current receipt", ErrInvalid)
 		}
-		return q.MarkSubmitted(ctx, admission.MarkSubmittedParams{ID: w.id, DelayUs: delay.Microseconds()})
+		return q.MarkSubmitted(ctx, transactions.MarkSubmittedParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
@@ -160,7 +227,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 	}
 	var dataset string
 	pieces := []string{}
-	state := StateReverted
+	state := "reverted"
 	if receipt.Success {
 		id, err := uint256(receipt.DatasetID)
 		if err != nil {
@@ -174,19 +241,20 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 				return err
 			}
 		}
-		state = StateConfirmed
+		state = "confirmed"
 	} else if receipt.DatasetID != "" || len(receipt.PieceIDs) != 0 {
 		return fmt.Errorf("%w: reverted receipt carries successful IDs", ErrInvalid)
 	}
-	return s.withClaim(ctx, c, true, func(q *admission.Queries, w lockedWork) error {
+
+	return s.withClaim(ctx, c, true, func(q *transactions.Queries, w lockedWork) error {
 		if !w.SignedHash.Valid || (receipt.Success && (len(pieces) != int(w.EntryCount) ||
-			(w.RoutedDatasetID != "" && dataset != w.RoutedDatasetID))) {
+			(w.DatasetID != "" && dataset != w.DatasetID))) {
 			return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
 		}
 		number := db.NumericFromUint64(receipt.BlockNumber)
 		var inserted bool
 		if !w.ReceiptBlockHash.Valid || w.ReceiptBlockHash.String != block {
-			count, err := q.InsertReceipt(ctx, admission.InsertReceiptParams{
+			count, err := q.InsertReceipt(ctx, transactions.InsertReceiptParams{
 				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
 				DatasetID: dataset, PieceIds: pieces, Raw: receipt.Raw,
 			})
@@ -196,7 +264,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			inserted = count != 0
 		}
 		if !inserted {
-			match, err := q.ReceiptMatches(ctx, admission.ReceiptMatchesParams{
+			match, err := q.ReceiptMatches(ctx, transactions.ReceiptMatchesParams{
 				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
 				DatasetID: dataset, PieceIds: pieces,
 			})
@@ -210,8 +278,8 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		if err := w.lane.Consume(ctx, w.owner(), w.SenderNonce); err != nil {
 			return err
 		}
-		return q.ApplyReceipt(ctx, admission.ApplyReceiptParams{
-			ID: w.id, State: string(state), BlockHash: block, DelayUs: recheckAfter.Microseconds(),
+		return q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
+			ID: w.id, State: state, BlockHash: block, DelayUs: recheckAfter.Microseconds(),
 		})
 	})
 }
@@ -219,16 +287,17 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 // ClearReceipt retires an orphaned outcome without losing the signed attempt or
 // its historical receipt. It does not disturb any newer sender reservation.
 func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(q *admission.Queries, w lockedWork) error {
+
+	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
 		if !w.ReceiptBlockHash.Valid {
-			return q.Finish(ctx, admission.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
+			return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 		}
-		return q.ClearReceipt(ctx, admission.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()})
+		return q.ClearReceipt(ctx, transactions.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
 
 type lockedWork struct {
-	admission.LockClaimRow
+	transactions.LockClaimRow
 	id   pgtype.UUID
 	lane *senderlane.Locked
 }
@@ -237,7 +306,7 @@ func (w lockedWork) owner() senderlane.Owner {
 	return senderlane.Owner{Kind: senderlane.Admission, ID: w.id}
 }
 
-func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*admission.Queries, lockedWork) error) error {
+func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*transactions.Queries, lockedWork) error) error {
 	var w lockedWork
 	if err := w.id.Scan(c.ID); err != nil {
 		return ErrLostClaim
@@ -261,7 +330,7 @@ func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(
 		}
 		// Read the clock after taking the row lock, not from the statement
 		// snapshot before lock acquisition. Apply holds the lock until commit.
-		row, err := q.LockClaim(ctx, admission.LockClaimParams{ID: w.id, Generation: c.Generation})
+		row, err := q.LockClaim(ctx, transactions.LockClaimParams{ID: w.id, Generation: c.Generation})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrLostClaim
 		}
@@ -271,4 +340,31 @@ func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(
 		w.LockClaimRow = row
 		return apply(q, w)
 	})
+}
+
+func hexWord(s string, digits int) (string, error) {
+	if len(s) == digits+2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s = s[2:]
+	}
+	if len(s) != digits || strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F')
+	}) != -1 {
+		return "", fmt.Errorf("%w: expected %d hex digits", ErrInvalid, digits)
+	}
+	return "0x" + strings.ToLower(s), nil
+}
+
+func uint256(s string) (string, error) {
+	if len(s) == 0 || len(s) > 78 || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
+		return "", fmt.Errorf("%w: expected unsigned 256-bit decimal", ErrInvalid)
+	}
+	const maxUint256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+	if len(s) == len(maxUint256) && s > maxUint256 {
+		return "", fmt.Errorf("%w: decimal exceeds 256 bits", ErrInvalid)
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0", nil
+	}
+	return s, nil
 }

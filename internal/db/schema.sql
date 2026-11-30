@@ -24,14 +24,12 @@ CREATE TABLE senders (
 CREATE TABLE uploads (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     client text NOT NULL,
-    idempotency_key text,
     provider_id text NOT NULL CHECK (provider_id <> ''),
     service_url text NOT NULL CHECK (service_url <> ''),
     retrieval_url text NOT NULL CHECK (retrieval_url <> ''),
     piece_cid text CHECK (piece_cid <> ''),
     piece_size bigint CHECK (piece_size > 0),
     CHECK (piece_cid IS NULL OR piece_size IS NOT NULL),
-    UNIQUE (client, idempotency_key),
     UNIQUE (client, id)
 );
 
@@ -39,7 +37,7 @@ CREATE TABLE admissions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     client text NOT NULL,
     client_dataset_id uint256 NOT NULL,
-    routed_dataset_id uint256,
+    dataset_id uint256,
     binding bytea NOT NULL CHECK (octet_length(binding) > 0),
     preflight_block_hash text NOT NULL,
     preflight_block_number uint64 NOT NULL,

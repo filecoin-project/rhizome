@@ -69,9 +69,9 @@ func TagOperation(ctx context.Context, id string) {
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String("rhizome.operation.id", id))
 }
 
-// Stage records only a bounded result class. Dependency errors can contain URLs,
+// StartStep records only a bounded result class. Dependency errors can contain URLs,
 // credentials, or signed calldata and must not become telemetry attributes.
-func (m *Instruments) Stage(ctx context.Context, name string) (context.Context, func(error)) {
+func (m *Instruments) StartStep(ctx context.Context, name string) (context.Context, func(error)) {
 	ctx, span := m.tracer.Start(ctx, name)
 	start := time.Now()
 	return ctx, func(err error) {

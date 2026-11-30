@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/db/fulfillment"
-	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -19,7 +19,7 @@ var (
 	ErrInvalid    = errors.New("fulfillment store: invalid input or transition")
 	ErrLeaseHeld  = errors.New("fulfillment store: coordinator lease is held")
 	ErrLostLease  = errors.New("fulfillment store: coordinator lease expired or was superseded")
-	ErrSenderBusy = store.ErrSenderBusy
+	ErrSenderBusy = senderlane.ErrBusy
 )
 
 type Store struct {

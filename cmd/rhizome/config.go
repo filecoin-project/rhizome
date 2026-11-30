@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/evm"
@@ -24,7 +23,6 @@ type config struct {
 	curioPayee   common.Address
 	backendDepth uint64
 	client       common.Address
-	token        string
 	chain        evm.Config
 	exportTrace  bool
 }
@@ -80,10 +78,6 @@ func loadConfig(serve bool) (config, error) {
 		}
 	}
 	c.client = address("RHIZOME_CLIENT_ADDRESS")
-	c.token = required("RHIZOME_CLIENT_TOKEN")
-	if len(c.token) < 16 || strings.ContainsAny(c.token, " \r\n\t") {
-		errs = append(errs, errors.New("RHIZOME_CLIENT_TOKEN must contain at least 16 characters and no whitespace"))
-	}
 	c.rpcURL = endpoint("RHIZOME_RPC_URL")
 	c.signerURL = endpoint("RHIZOME_SIGNER_URL")
 	c.curioPDP = endpoint("RHIZOME_CURIO_SERVICE_URL")

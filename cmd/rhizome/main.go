@@ -124,14 +124,16 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	const providerID store.ProviderID = "devnet-curio"
 	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
 	api, err := clientservice.New(clientservice.Config{
-		Chain: cfg.chain, Client: cfg.client, Token: cfg.token,
+		Chain: cfg.chain, Client: cfg.client,
 		ProviderID: providerID, Route: route,
 	}, admissions, chain, obs)
 	if err != nil {
 		return err
 	}
 	fulfill := fulfillment.New(workDB, admissions, chain, curio, prover, cfg.chain, providerID, obs, logger)
-	return serveHTTP(ctx, cfg, pool, api, txmanager.New(admissions, chain, cfg.chain, obs, logger), fulfill, obs, logger)
+	transactions := txmanager.NewStore(pool)
+	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, worker, fulfill, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {

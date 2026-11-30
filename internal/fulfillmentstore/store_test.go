@@ -12,6 +12,8 @@ import (
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/testdb"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -81,34 +83,35 @@ func TestPostgresLeaseTakeoverFencesStaleOwner(t *testing.T) {
 
 func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	ctx, pool, db, admissions := postgres(t)
+	work := txmanager.NewStore(pool)
 	lease := must(db.Acquire(ctx, "devnet", time.Minute))(t)
 	call := store.Call{
 		ChainID: "314159", Sender: word("c", 40), Target: word("d", 40), Value: "0",
 		GasLimit: math.MaxUint64, Data: []byte{1, 2, 3},
 	}
 	route := store.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public"}
-	upload := must(admissions.CreateUpload(ctx, "alice", "upload", "curio", route, store.UploadConstraints{}))(t)
-	accept := func(nonce string) store.Claim {
+	upload := must(admissions.CreateUpload(ctx, "alice", "curio", route, store.UploadConstraints{}))(t)
+	accept := func(nonce string) txmanager.Claim {
 		t.Helper()
 		accepted := must(admissions.Accept(ctx, store.Acceptance{
-			Client: upload.Client, ClientDatasetID: "54", RoutedDatasetID: "21",
+			Client: upload.Client, ClientDatasetID: "54", DatasetID: "21",
 			PreflightBlockHash: word("a", 64), PreflightBlockNumber: 98,
 			AddNonce: store.NonceKey{ChainID: call.ChainID, FWSS: word("a", 40), Payer: word("b", 40), Nonce: nonce},
 			Binding:  []byte("call " + nonce), Entries: []store.Entry{{UploadID: upload.ID, PieceCID: "piece-a"}}, Call: call,
 		}))(t)
-		claim := must(admissions.ClaimDue(ctx, time.Hour))(t)
+		claim := must(work.ClaimDue(ctx, time.Hour))(t)
 		if claim.ID != accepted.ID {
 			t.Fatalf("claimed admission %s; want %s", claim.ID, accepted.ID)
 		}
 		return claim
 	}
-	settleAdmission := func(claim store.Claim, hash, block string) {
+	settleAdmission := func(claim txmanager.Claim, hash, block string) {
 		t.Helper()
-		checkError(t, admissions.SaveSigned(ctx, claim, store.SignedTx{Hash: hash, Raw: []byte("signed admission")}), nil)
-		checkError(t, admissions.RecordReceipt(ctx, claim, store.Receipt{BlockHash: block, BlockNumber: 100}, time.Hour), nil)
+		checkError(t, work.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte("signed admission")}), nil)
+		checkError(t, work.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: block, BlockNumber: 100}, time.Hour), nil)
 	}
 	first := accept("1")
-	if n := must(admissions.ReserveNonce(ctx, first, 10))(t); n != 10 {
+	if n := must(work.ReserveNonce(ctx, first, 10))(t); n != 10 {
 		t.Fatalf("first admission nonce = %d; want 10", n)
 	}
 	key := "dataset/21/prove/12"
@@ -133,8 +136,8 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	checkError(t, err, ErrConflict)
 
 	second := accept("2")
-	_, err = admissions.ReserveNonce(ctx, second, 10)
-	checkError(t, err, store.ErrSenderBusy)
+	_, err = work.ReserveNonce(ctx, second, 10)
+	checkError(t, err, senderlane.ErrBusy)
 
 	// A replacement coordinator inherits the proof reservation. A stale
 	// coordinator must not be able to cancel it and unblock the admission.
@@ -146,28 +149,28 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	if n := must(db.ReserveProofNonce(ctx, lease, key, 20))(t); n != 11 {
 		t.Fatalf("proof takeover assigned nonce %d; want retained 11", n)
 	}
-	_, err = admissions.ReserveNonce(ctx, second, 10)
-	checkError(t, err, store.ErrSenderBusy)
+	_, err = work.ReserveNonce(ctx, second, 10)
+	checkError(t, err, senderlane.ErrBusy)
 
 	// Re-including a historical admission may not release the active proof.
 	_, err = pool.Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, first.ID)
 	checkError(t, err, nil)
-	recheck := must(admissions.ClaimDue(ctx, time.Hour))(t)
+	recheck := must(work.ClaimDue(ctx, time.Hour))(t)
 	if recheck.ID != first.ID {
 		t.Fatalf("claimed admission %s for recheck; want %s", recheck.ID, first.ID)
 	}
-	checkError(t, admissions.ClearReceipt(ctx, recheck, 0), nil)
-	replay := must(admissions.ClaimDue(ctx, time.Hour))(t)
-	if n := must(admissions.ReserveNonce(ctx, replay, 11))(t); replay.ID != first.ID || n != 10 {
+	checkError(t, work.ClearReceipt(ctx, recheck, 0), nil)
+	replay := must(work.ClaimDue(ctx, time.Hour))(t)
+	if n := must(work.ReserveNonce(ctx, replay, 11))(t); replay.ID != first.ID || n != 10 {
 		t.Fatalf("replayed admission %s with nonce %d; want %s at nonce 10", replay.ID, n, first.ID)
 	}
-	checkError(t, admissions.RecordReceipt(ctx, replay, store.Receipt{
+	checkError(t, work.RecordReceipt(ctx, replay, txmanager.Receipt{
 		BlockHash: word("a", 64), BlockNumber: 101,
 	}, time.Hour), nil)
-	_, err = admissions.ReserveNonce(ctx, second, 10)
-	checkError(t, err, store.ErrSenderBusy)
-	signed := store.SignedTx{Hash: word("3", 64), Raw: []byte("original tx")}
-	cancel := store.SignedTx{Hash: word("4", 64), Raw: []byte("cancel with same nonce")}
+	_, err = work.ReserveNonce(ctx, second, 10)
+	checkError(t, err, senderlane.ErrBusy)
+	signed := txmanager.SignedTx{Hash: word("3", 64), Raw: []byte("original tx")}
+	cancel := txmanager.SignedTx{Hash: word("4", 64), Raw: []byte("cancel with same nonce")}
 	checkError(t, db.SaveProofSigned(ctx, lease, key, signed), nil)
 	checkError(t, db.MarkProofBroadcast(ctx, lease, key), nil)
 	checkError(t, db.CancelProof(ctx, lease, key), ErrInvalid)
@@ -196,7 +199,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	}
 	_, err = db.NextResolvedProof(ctx, lease.Scope, swept.Key)
 	checkError(t, err, ErrNotFound)
-	if n := must(admissions.ReserveNonce(ctx, second, 10))(t); n != 12 {
+	if n := must(work.ReserveNonce(ctx, second, 10))(t); n != 12 {
 		t.Fatalf("next admission nonce = %d; want 12 after proof cancellation", n)
 	}
 	_, err = db.ReservedProof(ctx, lease.Scope, call.ChainID, call.Sender)

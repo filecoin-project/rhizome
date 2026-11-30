@@ -76,7 +76,7 @@ func (q *Queries) ClaimNonces(ctx context.Context, arg ClaimNoncesParams) (int64
 
 const createAdmission = `-- name: CreateAdmission :one
 INSERT INTO admissions
-    (client, client_dataset_id, routed_dataset_id, binding, entry_count, chain_id, sender, target,
+    (client, client_dataset_id, dataset_id, binding, entry_count, chain_id, sender, target,
      value, gas_limit, calldata, preflight_block_hash, preflight_block_number)
 VALUES ($1, $2::text::numeric, nullif($3::text, '')::numeric,
         $4, $5, $6::text::numeric, $7, $8,
@@ -88,7 +88,7 @@ RETURNING id
 type CreateAdmissionParams struct {
 	Client               string
 	ClientDatasetID      string
-	RoutedDatasetID      string
+	DatasetID            string
 	Binding              []byte
 	EntryCount           int32
 	ChainID              string
@@ -105,7 +105,7 @@ func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams
 	row := q.db.QueryRow(ctx, createAdmission,
 		arg.Client,
 		arg.ClientDatasetID,
-		arg.RoutedDatasetID,
+		arg.DatasetID,
 		arg.Binding,
 		arg.EntryCount,
 		arg.ChainID,
@@ -147,27 +147,24 @@ func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) er
 }
 
 const createUpload = `-- name: CreateUpload :one
-INSERT INTO uploads (client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size)
-VALUES ($1, nullif($2::text, ''), $3,
-        $4, $5, nullif($6::text, ''), $7)
-ON CONFLICT (client, idempotency_key) DO NOTHING
-RETURNING id, client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size
+INSERT INTO uploads (client, provider_id, service_url, retrieval_url, piece_cid, piece_size)
+VALUES ($1, $2,
+        $3, $4, nullif($5::text, ''), $6)
+RETURNING id, client, provider_id, service_url, retrieval_url, piece_cid, piece_size
 `
 
 type CreateUploadParams struct {
-	Client         string
-	IdempotencyKey string
-	ProviderID     string
-	ServiceUrl     string
-	RetrievalUrl   string
-	PieceCid       string
-	PieceSize      pgtype.Int8
+	Client       string
+	ProviderID   string
+	ServiceUrl   string
+	RetrievalUrl string
+	PieceCid     string
+	PieceSize    pgtype.Int8
 }
 
 func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Upload, error) {
 	row := q.db.QueryRow(ctx, createUpload,
 		arg.Client,
-		arg.IdempotencyKey,
 		arg.ProviderID,
 		arg.ServiceUrl,
 		arg.RetrievalUrl,
@@ -178,7 +175,6 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Upl
 	err := row.Scan(
 		&i.ID,
 		&i.Client,
-		&i.IdempotencyKey,
 		&i.ProviderID,
 		&i.ServiceUrl,
 		&i.RetrievalUrl,
@@ -275,12 +271,12 @@ func (q *Queries) NextSourcePiece(ctx context.Context, arg NextSourcePieceParams
 }
 
 const readAdmission = `-- name: ReadAdmission :one
-SELECT a.id, a.client, a.client_dataset_id::text AS client_dataset_id, coalesce(a.routed_dataset_id::text, '')::text AS routed_dataset_id,
+SELECT a.id, a.client, a.client_dataset_id::text AS client_dataset_id, coalesce(a.dataset_id::text, '')::text AS dataset_id,
        a.binding, a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value, a.gas_limit, a.calldata,
        a.preflight_block_hash, a.preflight_block_number, a.state, a.signed_hash, a.signed_bytes,
        n.fwss, n.payer, n.nonce::text AS add_nonce, coalesce(c.nonce::text, '')::text AS create_nonce,
        r.block_hash, r.block_number, r.success,
-       coalesce(r.dataset_id::text, '')::text AS dataset_id, r.piece_ids, r.raw
+       coalesce(r.dataset_id::text, '')::text AS receipt_dataset_id, r.piece_ids, r.raw
 FROM admissions AS a
 JOIN fwss_nonce_claims AS n ON n.admission_id = a.id AND n.role = 'add'
 LEFT JOIN fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
@@ -304,7 +300,7 @@ type ReadAdmissionRow struct {
 	ID                   pgtype.UUID
 	Client               string
 	ClientDatasetID      string
-	RoutedDatasetID      string
+	DatasetID            string
 	Binding              []byte
 	ChainID              string
 	Sender               string
@@ -324,7 +320,7 @@ type ReadAdmissionRow struct {
 	BlockHash            pgtype.Text
 	BlockNumber          pgtype.Numeric
 	Success              pgtype.Bool
-	DatasetID            string
+	ReceiptDatasetID     string
 	PieceIds             []string
 	Raw                  []byte
 }
@@ -342,7 +338,7 @@ func (q *Queries) ReadAdmission(ctx context.Context, arg ReadAdmissionParams) (R
 		&i.ID,
 		&i.Client,
 		&i.ClientDatasetID,
-		&i.RoutedDatasetID,
+		&i.DatasetID,
 		&i.Binding,
 		&i.ChainID,
 		&i.Sender,
@@ -362,7 +358,7 @@ func (q *Queries) ReadAdmission(ctx context.Context, arg ReadAdmissionParams) (R
 		&i.BlockHash,
 		&i.BlockNumber,
 		&i.Success,
-		&i.DatasetID,
+		&i.ReceiptDatasetID,
 		&i.PieceIds,
 		&i.Raw,
 	)
@@ -371,8 +367,7 @@ func (q *Queries) ReadAdmission(ctx context.Context, arg ReadAdmissionParams) (R
 
 const statusByHash = `-- name: StatusByHash :one
 SELECT a.client, a.signed_hash, (c.admission_id IS NOT NULL)::boolean AS is_create,
-       coalesce(a.routed_dataset_id::text, '')::text AS routed_dataset_id, a.entry_count,
-       r.success, coalesce(r.dataset_id::text, '')::text AS dataset_id, r.piece_ids
+       a.entry_count, r.success, coalesce(a.dataset_id::text, r.dataset_id::text, '')::text AS dataset_id, r.piece_ids
 FROM admissions AS a
 LEFT JOIN fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
 LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
@@ -380,14 +375,13 @@ WHERE a.signed_hash = $1::text
 `
 
 type StatusByHashRow struct {
-	Client          string
-	SignedHash      pgtype.Text
-	IsCreate        bool
-	RoutedDatasetID string
-	EntryCount      int32
-	Success         pgtype.Bool
-	DatasetID       string
-	PieceIds        []string
+	Client     string
+	SignedHash pgtype.Text
+	IsCreate   bool
+	EntryCount int32
+	Success    pgtype.Bool
+	DatasetID  string
+	PieceIds   []string
 }
 
 func (q *Queries) StatusByHash(ctx context.Context, hash string) (StatusByHashRow, error) {
@@ -397,7 +391,6 @@ func (q *Queries) StatusByHash(ctx context.Context, hash string) (StatusByHashRo
 		&i.Client,
 		&i.SignedHash,
 		&i.IsCreate,
-		&i.RoutedDatasetID,
 		&i.EntryCount,
 		&i.Success,
 		&i.DatasetID,
@@ -407,7 +400,7 @@ func (q *Queries) StatusByHash(ctx context.Context, hash string) (StatusByHashRo
 }
 
 const uploadByID = `-- name: UploadByID :one
-SELECT id, client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size FROM uploads WHERE client = $1 AND id = $2
+SELECT id, client, provider_id, service_url, retrieval_url, piece_cid, piece_size FROM uploads WHERE client = $1 AND id = $2
 `
 
 type UploadByIDParams struct {
@@ -421,32 +414,6 @@ func (q *Queries) UploadByID(ctx context.Context, arg UploadByIDParams) (Upload,
 	err := row.Scan(
 		&i.ID,
 		&i.Client,
-		&i.IdempotencyKey,
-		&i.ProviderID,
-		&i.ServiceUrl,
-		&i.RetrievalUrl,
-		&i.PieceCid,
-		&i.PieceSize,
-	)
-	return i, err
-}
-
-const uploadByKey = `-- name: UploadByKey :one
-SELECT id, client, idempotency_key, provider_id, service_url, retrieval_url, piece_cid, piece_size FROM uploads WHERE client = $1 AND idempotency_key = $2::text
-`
-
-type UploadByKeyParams struct {
-	Client         string
-	IdempotencyKey string
-}
-
-func (q *Queries) UploadByKey(ctx context.Context, arg UploadByKeyParams) (Upload, error) {
-	row := q.db.QueryRow(ctx, uploadByKey, arg.Client, arg.IdempotencyKey)
-	var i Upload
-	err := row.Scan(
-		&i.ID,
-		&i.Client,
-		&i.IdempotencyKey,
 		&i.ProviderID,
 		&i.ServiceUrl,
 		&i.RetrievalUrl,

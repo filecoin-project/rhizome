@@ -10,6 +10,13 @@ UPDATE admissions AS a SET generation = a.generation + 1,
 FROM due WHERE a.id = due.id
 RETURNING a.id, a.generation, a.sender_nonce;
 
+-- name: ReadClaimedTransaction :one
+SELECT a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
+       a.gas_limit, a.calldata, a.state, a.signed_hash, a.signed_bytes, r.block_hash, r.block_number
+FROM admissions AS a
+LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
+WHERE a.id = $1;
+
 -- name: OldestDue :one
 SELECT claim_at, statement_timestamp()::timestamptz AS now FROM admissions
 WHERE format = 1 AND receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
@@ -68,9 +75,9 @@ SELECT chain_id::text, sender FROM admissions WHERE id = $1;
 -- name: LockClaim :one
 WITH locked AS MATERIALIZED (
     SELECT sender_nonce, signed_hash, receipt_block_hash,
-        entry_count, routed_dataset_id, generation, lease_until
+        entry_count, dataset_id, generation, lease_until
     FROM admissions WHERE id = sqlc.arg(id) FOR UPDATE
 )
 SELECT sender_nonce, signed_hash, receipt_block_hash,
-    entry_count, coalesce(routed_dataset_id::text, '')::text AS routed_dataset_id
+    entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
 FROM locked WHERE generation = sqlc.arg(generation)::bigint AND lease_until > clock_timestamp();

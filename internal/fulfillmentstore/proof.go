@@ -9,6 +9,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/fulfillment"
 	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -19,7 +20,7 @@ type Proof struct {
 	Call                 store.Call
 	Expected             []byte
 	SenderNonce          *uint64
-	Signed, Cancellation *store.SignedTx
+	Signed, Cancellation *txmanager.SignedTx
 	Broadcast            bool
 	Receipt              *ProofReceipt
 	Canceled             bool
@@ -97,10 +98,10 @@ func decodeProof(row fulfillment.GetProofRow, err error) (Proof, error) {
 		p.SenderNonce = &n
 	}
 	if row.SignedHash.Valid {
-		p.Signed = &store.SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
+		p.Signed = &txmanager.SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
 	if row.CancellationHash.Valid {
-		p.Cancellation = &store.SignedTx{Hash: row.CancellationHash.String, Raw: row.CancellationBytes}
+		p.Cancellation = &txmanager.SignedTx{Hash: row.CancellationHash.String, Raw: row.CancellationBytes}
 	}
 	if row.TxHash.Valid {
 		n, err := db.NumericToUint64(row.BlockNumber)
@@ -215,17 +216,17 @@ func (s *Store) ReserveProofNonce(ctx context.Context, lease Lease, key string, 
 	return nonce, nil
 }
 
-func (s *Store) SaveProofSigned(ctx context.Context, lease Lease, key string, signed store.SignedTx) error {
+func (s *Store) SaveProofSigned(ctx context.Context, lease Lease, key string, signed txmanager.SignedTx) error {
 	return s.saveSigned(ctx, lease, key, signed, false)
 }
 
 // SaveProofCancellation retains a same-nonce replacement separately from the
 // original, so either hash can resolve the action after ambiguous submission.
-func (s *Store) SaveProofCancellation(ctx context.Context, lease Lease, key string, signed store.SignedTx) error {
+func (s *Store) SaveProofCancellation(ctx context.Context, lease Lease, key string, signed txmanager.SignedTx) error {
 	return s.saveSigned(ctx, lease, key, signed, true)
 }
 
-func (s *Store) saveSigned(ctx context.Context, lease Lease, key string, signed store.SignedTx, cancellation bool) error {
+func (s *Store) saveSigned(ctx context.Context, lease Lease, key string, signed txmanager.SignedTx, cancellation bool) error {
 	hash, err := hexWord(signed.Hash, 64)
 	if err != nil {
 		return err

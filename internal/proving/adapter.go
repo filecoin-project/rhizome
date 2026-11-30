@@ -268,6 +268,7 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 	if dataset == 0 {
 		return Plan{}, errors.New("a verifier dataset ID is required")
 	}
+
 	view, err := a.latest(ctx)
 	if err != nil {
 		return Plan{}, err
@@ -277,41 +278,24 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 	if err != nil {
 		return plan, err
 	}
-	head := view.BlockNumber
-	if !s.live || s.leafCount == 0 || s.end != 0 && head >= s.end {
-		return plan, nil
+
+	kind, wake, err := s.nextAction(a.cfg.InclusionLead)
+	plan.WakeEpoch = wake
+	if err != nil || kind == "" {
+		return plan, err
 	}
+
 	e := expected{Version: 1, Dataset: dataset, Schedule: s.schedule, WasProven: s.proven}
-	if s.Deadline != 0 && !s.proven && s.Challenge != 0 && head <= s.Deadline {
-		if s.Range == 0 {
-			return plan, errors.New("scheduled challenge has no challenge range")
-		}
-		start, end := s.proofWindow()
-		if head < start && start < end && a.cfg.InclusionLead <= end-start {
-			plan.WakeEpoch = start
-			return plan, nil
-		}
-		if head < start || head >= end || a.cfg.InclusionLead > end-head {
-			// Never replace an unproven, open period based on a prediction.
-			if s.end == 0 || s.end > s.Deadline {
-				plan.WakeEpoch = add(s.Deadline, 1)
-			}
-			return plan, nil
-		}
+	if kind == Prove {
 		plan.Action, err = a.planProof(ctx, s, e, source)
 		return plan, err
 	}
-	if s.queued {
-		return plan, nil // A removal drain is required before further transitions.
-	}
-	kind := Advance
-	if s.Deadline == 0 {
-		kind = Activate
-	}
+
 	finality, err := a.finality(ctx, view)
 	if err != nil {
 		return plan, err
 	}
+
 	challenge, deadline, wake, err := s.chooseTransition(finality, a.cfg.InclusionLead)
 	if err != nil || wake != 0 {
 		plan.WakeEpoch = wake
@@ -320,6 +304,7 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 	if challenge == 0 {
 		return plan, nil
 	}
+
 	e.NextChallenge, e.NextDeadline = challenge, deadline
 	data := pdp.PackNextProvingPeriod(uintArg(dataset), uintArg(challenge), nil)
 	plan.Action, err = a.preflight(ctx, kind, e, view, data, new(big.Int))

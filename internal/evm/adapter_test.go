@@ -89,17 +89,17 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: big.NewInt(42),
 		})
 	}
-	if err := s.exactCall(call, at); err != nil {
-		return nil, err
-	}
-	if s.reject != nil {
-		return nil, s.reject
-	}
-	return make([]byte, 32), nil
+	return nil, errors.New("unexpected eth_call")
 }
 
 func (s *testChain) EstimateGas(_ context.Context, call callArgs, at rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
-	return 1500, s.exactCall(call, at)
+	if err := s.exactCall(call, at); err != nil {
+		return 0, err
+	}
+	if s.reject != nil {
+		return 0, s.reject
+	}
+	return 1500, nil
 }
 
 func (s *testChain) exactCall(call callArgs, at rpc.BlockNumberOrHash) error {
@@ -115,13 +115,13 @@ func (rejected) Error() string    { return "contract data not for the API respon
 func (rejected) ErrorCode() int   { return 3 }
 func (e rejected) ErrorData() any { return string(e) }
 
-func TestPinnedPreflightCarriesTheExactValueAndCall(t *testing.T) {
+func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	cfg := fixtureConfig()
 	stub := &testChain{cfg: cfg, block: fixtureBlock(), value: big.NewInt(1_000_000)}
 	a := newTestAdapter(t, stub)
 	ctx := t.Context()
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
-	auth, err := a.Authorize(ctx, combined)
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, combined)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,29 +129,29 @@ func TestPinnedPreflightCarriesTheExactValueAndCall(t *testing.T) {
 		t.Fatalf("wrong acceptance view or cleanup value: %+v", auth)
 	}
 	stub.calldata = auth.Calldata
-	limit, err := a.Preflight(ctx, auth.Calldata, auth.Value, auth.View)
+	limit, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View)
 	if err != nil || limit != 1500 {
-		t.Fatalf("preflight did not return pinned gas: limit=%d err=%v", limit, err)
+		t.Fatalf("gas estimation did not return pinned gas: limit=%d err=%v", limit, err)
 	}
 	stub.reject = rejected("0x")
-	if _, err := a.Preflight(ctx, auth.Calldata, auth.Value, auth.View); err != ErrSimulationRejected {
+	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); err != ErrSimulationRejected {
 		t.Fatalf("explicit revert not separated from uncertainty: %v", err)
 	}
 	stub.reject = errors.New("upstream unavailable")
-	if _, err := a.Preflight(ctx, auth.Calldata, auth.Value, auth.View); err == nil || errors.Is(err, ErrSimulationRejected) {
+	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); err == nil || errors.Is(err, ErrSimulationRejected) {
 		t.Fatalf("uncertainty misclassified as revert: %v", err)
 	}
 
-	auth, err = a.Authorize(ctx, sdkAppend(t, cfg))
+	auth, err = a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg))
 	if err != nil || auth.Value.Sign() != 0 || auth.ClientDataSetID.Int64() != 12345 {
 		t.Fatalf("append did not use the configured FWSS dataset relation or zero value: %+v, %v", auth, err)
 	}
 	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
-	if _, err := a.Authorize(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("deleted dataset must be invalid: %v", err)
 	}
 	stub.listenerErr = errors.New("upstream unavailable")
-	if _, err := a.Authorize(ctx, sdkAppend(t, cfg)); err == nil || errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); err == nil || errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("unavailable dataset relation misclassified as invalid: %v", err)
 	}
 }
@@ -199,7 +199,7 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	stub := &testChain{cfg: cfg, block: fixtureBlock()}
 	a := newTestAdapter(t, stub)
 	ctx := t.Context()
-	auth, err := a.AuthorizeReplay(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil)
+	auth, err := a.VerifySignedRequest(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
