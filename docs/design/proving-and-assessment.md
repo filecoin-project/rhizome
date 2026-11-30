@@ -31,20 +31,19 @@ Give each immutable round plan a UUID. The dataset's `active_round_id` selects t
 
 ## PostgreSQL records
 
-Illustrative migration, using the [shared SQL domains](storage-model.md#acceptance-records). UUIDs are allocated before insertion. FKs are internal to Proving; opaque IDs across modules use owner APIs. Evolve typed round records through compatible SQL migrations. Version the encoding of action `expected_state` in the payload itself. Enable writes after all workers that can claim the affected datasets can read them.
+Initial schema DDL, using the [shared SQL domains and chain bindings](storage-model.md#acceptance-records). UUIDs are allocated before insertion. Use foreign keys within Proving and to shared chain bindings; use owner APIs for other cross-module references. Version the encoding of action `expected_state` in the payload itself.
 
 ```sql
 CREATE SCHEMA proving;
 
 CREATE TABLE proving.datasets (
     id uuid PRIMARY KEY,
-    chain_key text NOT NULL,
-    verifier evm_address NOT NULL,
+    chain_key text NOT NULL REFERENCES chain.networks (chain_key),
     onchain_dataset_id uint256 NOT NULL,
     activation_epoch bigint CHECK (activation_epoch > 0),
     checked_branch text,
     active_round_id uuid,
-    UNIQUE (chain_key, verifier, onchain_dataset_id)
+    UNIQUE (chain_key, onchain_dataset_id)
 );
 CREATE INDEX proving_by_chain ON proving.datasets (chain_key, id);
 

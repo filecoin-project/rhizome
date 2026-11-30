@@ -125,7 +125,7 @@ Allocate admission and transaction-request IDs before acceptance writes. This al
 | `Storage.LockPieces(tx, keys)` | Take distinct piece locks in canonical order, ensuring coordination rows exist. Call before taking nonce or transaction request locks on paths that use both. |
 | `Storage.ApplyInterests(tx, changes)` | With the affected piece locks already held, apply validated entry-scoped retention changes and make changed pieces due. Acceptance includes immutable source attribution. No inbox or inline planning. |
 | `Payments.RequestReconcile(tx, datasetKey)` | Make the coalesced dataset key due for Payments to discover and refresh its account/rail observations. |
-| `Client.ReadProgress(originalHash or admissionID)` | Recover the operation's current chain facts and ordered results through owner APIs. |
+| `Client.ReadProgress(deployment, originalHash or admissionID)` | Recover the operation's current chain facts and ordered results through owner APIs. Return only admissions that belong to the selected deployment. |
 
 Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-order). Acceptance records the admission and entries, then takes piece locks before claiming FWSS nonces and enqueuing the request. Chain-derived application takes the shared branch lock and the Client admission lock first, determines the potentially affected piece keys from the locked admission and its entries, and takes their sorted locks before reading the locked request. Take separate scheduling locks last. Evaluate Client and Storage changes only from validated current facts.
 

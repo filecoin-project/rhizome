@@ -125,6 +125,8 @@ Use the [storage model's protocol](design/storage-model.md#planning-consistency-
 
 ## Dataset topology and AddPieces batching
 
+One Rhizome service can serve client datasets on multiple chains through [deployment-scoped client routes](design/execution-and-integrations.md#deployment-scoped-client-api). All processes sharing its database make backend commitments on one configured chain and FWSS deployment. Client-facing chain selection does not partition [shared backend protection](design/storage-model.md#reuse-compatibility).
+
 Pool pieces from many client datasets into fewer backend SP datasets. A client's pieces can span several backend datasets. Batch AddPieces by destination dataset and retain placement-level membership and outcomes.
 
 ### Batch concentration and destination rotation
