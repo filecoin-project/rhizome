@@ -13,6 +13,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Batch discovery and freezing share these facts. Each decision applies its
+// own retention cutoff; freezing also rechecks the protection deficit.
+const batchReadyPlacements = `WITH batch_ready_placements AS NOT MATERIALIZED (
+	SELECT p.id, p.provider_id, p.piece_cid, p.commit_by, s.retained_until,
+		substring(p.piece_cid FROM octet_length(p.piece_cid) - 31) AS commitment_root
+	FROM storage_placements p JOIN storage_staged_sources s ON s.id = p.source_id
+	WHERE p.state = 'ready' AND s.unavailable_at IS NULL
+		AND EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect)
+)`
+
 type readyPlacement struct {
 	id    string
 	piece piececid.Piece
@@ -22,19 +32,17 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 	var work bool
 	err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var provider string
-		err := tx.QueryRow(ctx, `SELECT p.provider_id FROM storage_placements p
+		err := tx.QueryRow(ctx, batchReadyPlacements+`
+			SELECT p.provider_id FROM batch_ready_placements p
 			JOIN unnest($1::text[], $3::text[]) AS target(id, scope) ON target.id = p.provider_id
-			JOIN storage_staged_sources s ON s.id = p.source_id
 			LEFT JOIN storage_dataset_slots slot ON slot.provider_id = p.provider_id
 			LEFT JOIN storage_datasets d ON d.id = slot.current_id
 			LEFT JOIN storage_backend_operations creation ON creation.id = d.id
-			WHERE p.state = 'ready' AND
-			s.unavailable_at IS NULL AND s.retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond' AND
-			(slot.current_id IS NULL OR d.state = 'accepting' AND (creation.intent ->> 'ProviderScope') = target.scope) AND
-			EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect)
+			WHERE p.retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
+			AND (slot.current_id IS NULL OR d.state = 'accepting' AND (creation.intent ->> 'ProviderScope') = target.scope)
 			GROUP BY p.provider_id, slot.current_id
 			HAVING slot.current_id IS NULL OR min(p.commit_by) <= statement_timestamp() OR
-				count(DISTINCT substring(p.piece_cid FROM octet_length(p.piece_cid) - 31)) >= $4
+				count(DISTINCT p.commitment_root) >= $4
 			ORDER BY min(p.commit_by), p.provider_id LIMIT 1`, w.eligible, readyMargin.Milliseconds(), w.eligibleScopes, batchLimit).Scan(&provider)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -86,16 +94,14 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 }
 
 func (w *Worker) batchCandidates(ctx context.Context, tx pgx.Tx, provider string) ([]readyPlacement, error) {
-	// The last 32 bytes of a canonical PieceCIDv2 are its commitment root.
-	// Curio allows each root at most once in an AddPieces request.
-	rows, err := tx.Query(ctx, `SELECT id, piece_cid FROM (
-		SELECT DISTINCT ON (substring(p.piece_cid FROM octet_length(p.piece_cid) - 31)) p.id::text, p.piece_cid, p.commit_by
-		FROM storage_placements p JOIN storage_staged_sources s ON s.id = p.source_id
-		WHERE p.state = 'ready' AND p.provider_id = $1 AND
-		s.unavailable_at IS NULL AND s.retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond' AND
-		EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect)
-		ORDER BY substring(p.piece_cid FROM octet_length(p.piece_cid) - 31), p.commit_by, p.id
-		) AS ready ORDER BY commit_by, id LIMIT $3`, provider, readyMargin.Milliseconds(), batchLimit)
+	// Curio allows each commitment root at most once in an AddPieces request.
+	rows, err := tx.Query(ctx, batchReadyPlacements+`
+		SELECT id::text, piece_cid FROM (
+			SELECT DISTINCT ON (commitment_root) id, piece_cid, commit_by
+			FROM batch_ready_placements
+			WHERE provider_id = $1 AND retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
+			ORDER BY commitment_root, commit_by, id
+		) AS ready ORDER BY commit_by, ready.id LIMIT $3`, provider, readyMargin.Milliseconds(), batchLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -121,14 +127,14 @@ func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPl
 	for i, p := range candidates {
 		ids[i] = p.id
 	}
-	rows, err := tx.Query(ctx, `SELECT p.id::text, p.commit_by <= statement_timestamp() FROM unnest($1::text[]) WITH ORDINALITY AS candidate(id, entry_index)
-		JOIN storage_placements p ON p.id = candidate.id::uuid JOIN storage_staged_sources s ON s.id = p.source_id
-		WHERE p.state = 'ready' AND
-		EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect) AND
-		NOT EXISTS (SELECT 1 FROM storage_placements x WHERE x.piece_cid = p.piece_cid AND x.provider_id = p.provider_id AND x.state = 'committed') AND
-		(SELECT count(DISTINCT x.provider_id) FROM storage_placements x WHERE x.piece_cid = p.piece_cid AND
-			x.provider_id = ANY($2::text[]) AND x.state = 'committed') < $3 AND
-		s.unavailable_at IS NULL AND s.retained_until > clock_timestamp() + $4::bigint * interval '1 millisecond'
+	rows, err := tx.Query(ctx, batchReadyPlacements+`
+		SELECT p.id::text, p.commit_by <= statement_timestamp()
+		FROM unnest($1::text[]) WITH ORDINALITY AS candidate(id, entry_index)
+		JOIN batch_ready_placements p ON p.id = candidate.id::uuid
+		WHERE p.retained_until > clock_timestamp() + $4::bigint * interval '1 millisecond'
+		AND NOT EXISTS (SELECT 1 FROM storage_placements x WHERE x.piece_cid = p.piece_cid AND x.provider_id = p.provider_id AND x.state = 'committed')
+		AND (SELECT count(DISTINCT x.provider_id) FROM storage_placements x WHERE x.piece_cid = p.piece_cid
+			AND x.provider_id = ANY($2::text[]) AND x.state = 'committed') < $3
 		ORDER BY candidate.entry_index`, ids, w.eligible, protectionTarget, readyMargin.Milliseconds())
 	if err != nil {
 		return nil, false, err

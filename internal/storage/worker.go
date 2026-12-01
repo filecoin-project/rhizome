@@ -16,6 +16,7 @@ const (
 	batchLimit       = 32
 	workLease        = 45 * time.Second
 	workDeadline     = 35 * time.Second
+	idlePoll         = 250 * time.Millisecond
 	retryDelay       = 15 * time.Second
 	checkInclusion   = 30 * time.Second
 	planRetry        = time.Minute
@@ -155,45 +156,71 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 	return w, nil
 }
 
-// Run stops starting work at claimCtx cancellation. A claimed operation uses
-// drainCtx, so no work relies on shutdown completing its external call.
+// Run stops starting work at claimCtx cancellation. SQL planning and freezing
+// run independently of the single leased I/O slot. An already claimed pass
+// drains under drainCtx; unfinished work recovers by lease expiry.
 func (w *Worker) Run(claimCtx, drainCtx context.Context) error {
 	if err := w.store.VerifyBinding(claimCtx, w.binding); err != nil {
 		return err
 	}
-	idle := time.NewTicker(250 * time.Millisecond)
+	ioDone := make(chan struct{})
+	go func() {
+		defer close(ioDone)
+		w.runIO(claimCtx, drainCtx)
+	}()
+	w.runPlanning(claimCtx)
+	<-ioDone
+	return nil
+}
+
+func (w *Worker) runPlanning(claimCtx context.Context) {
+	idle := time.NewTicker(idlePoll)
 	defer idle.Stop()
 	for claimCtx.Err() == nil {
 		ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
 		planned, planErr := w.planOne(ctx)
 		cancel()
+		if claimCtx.Err() != nil {
+			return
+		}
 		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
 		frozen, freezeErr := w.freezeOne(ctx)
 		cancel()
-		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
-		claim, claimErr := w.store.claimIO(ctx)
-		cancel()
-		if claimCtx.Err() != nil && claimErr != nil {
-			return nil
-		}
-		if err := errors.Join(planErr, freezeErr); err != nil && claimCtx.Err() == nil {
-			w.logger.Warn("storage planning remains due", "error_class", fmt.Sprintf("%T", err))
-		}
-		if claimErr == nil {
-			w.advanceClaim(drainCtx, claim)
-		} else if !errors.Is(claimErr, pgx.ErrNoRows) {
-			w.logger.Warn("storage claim failed", "error_class", fmt.Sprintf("%T", claimErr))
-		}
-		if planErr == nil && freezeErr == nil && (planned || frozen || claimErr == nil) {
+		if err := errors.Join(planErr, freezeErr); err != nil {
+			if claimCtx.Err() == nil {
+				w.logger.Warn("storage planning remains due", "error_class", fmt.Sprintf("%T", err))
+			}
+		} else if planned || frozen {
 			continue
 		}
 		select {
 		case <-claimCtx.Done():
-			return nil
+			return
 		case <-idle.C:
 		}
 	}
-	return nil
+}
+
+func (w *Worker) runIO(claimCtx, drainCtx context.Context) {
+	idle := time.NewTicker(idlePoll)
+	defer idle.Stop()
+	for claimCtx.Err() == nil {
+		ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+		claim, err := w.store.claimIO(ctx)
+		cancel()
+		if err == nil {
+			w.advanceClaim(drainCtx, claim)
+			continue
+		}
+		if claimCtx.Err() == nil && !errors.Is(err, pgx.ErrNoRows) {
+			w.logger.Warn("storage claim failed", "error_class", fmt.Sprintf("%T", err))
+		}
+		select {
+		case <-claimCtx.Done():
+			return
+		case <-idle.C:
+		}
+	}
 }
 
 func (w *Worker) advanceClaim(drainCtx context.Context, claim ioClaim) {
