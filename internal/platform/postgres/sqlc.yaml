@@ -1,0 +1,54 @@
+version: "2"
+overrides:
+  go:
+    overrides:
+      - db_type: uint64
+        go_type: github.com/jackc/pgx/v5/pgtype.Numeric
+      - db_type: uint64
+        nullable: true
+        go_type: github.com/jackc/pgx/v5/pgtype.Numeric
+      - db_type: uint256
+        go_type: github.com/jackc/pgx/v5/pgtype.Numeric
+      - db_type: uint256
+        nullable: true
+        go_type: github.com/jackc/pgx/v5/pgtype.Numeric
+      - db_type: assignable_sender_nonce
+        nullable: true
+        go_type: github.com/jackc/pgx/v5/pgtype.Numeric
+sql:
+  - engine: postgresql
+    schema: schema.sql
+    queries: ../../clientservice/internal/admission
+    gen:
+      go:
+        package: admission
+        out: ../../clientservice/internal/admission
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: schema.sql
+    queries: ../../txmanager/internal/transactions
+    gen:
+      go:
+        package: transactions
+        out: ../../txmanager/internal/transactions
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: schema.sql
+    queries: ../../proving/internal/proofsql
+    gen:
+      go:
+        package: proofsql
+        out: ../../proving/internal/proofsql
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: schema.sql
+    queries: ../../txmanager/internal/sender
+    gen:
+      go:
+        package: sender
+        out: ../../txmanager/internal/sender
+        sql_package: pgx/v5
+        omit_unused_structs: true

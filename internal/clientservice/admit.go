@@ -6,8 +6,7 @@ import (
 	"errors"
 	"math/big"
 
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/store"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 )
 
 var (
@@ -35,7 +34,7 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	}
 	key := a.nonceKey(nonce)
 
-	if prior, err := a.recoverAccepted(ctx, req, key); !errors.Is(err, store.ErrNotFound) {
+	if prior, err := a.recoverAccepted(ctx, req, key); !errors.Is(err, ErrNotFound) {
 		return prior, err
 	}
 
@@ -73,11 +72,11 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		}
 	}
 
-	accept := store.Acceptance{
+	accept := Acceptance{
 		Client: a.client, ClientDatasetID: intent.ClientDataSetID.String(), AddNonce: key, Binding: intent.Binding, Entries: entries,
 		PreflightBlockHash: intent.View.BlockHash.Hex(), PreflightBlockNumber: intent.View.BlockNumber,
 		BackendFunding: string(evidence.Funding), BackendCapacity: string(evidence.Capacity),
-		Call: store.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},
+		Call: Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},
 	}
 	if intent.CreateNonce != nil {
 		createKey := a.nonceKey(intent.CreateNonce)
@@ -92,7 +91,7 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	op, err := a.db.Accept(stepCtx, accept)
 	stepDone(err)
 
-	if errors.Is(err, store.ErrConflict) {
+	if errors.Is(err, ErrConflict) {
 		return acceptedOperation{}, errNonceConflict
 	}
 	if err != nil {
@@ -101,7 +100,7 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	return acceptedIdentity(op), nil
 }
 
-func acceptedIdentity(op store.Admission) acceptedOperation {
+func acceptedIdentity(op Admission) acceptedOperation {
 	accepted := acceptedOperation{id: op.ID}
 	if op.Signed != nil {
 		accepted.hash = op.Signed.Hash
@@ -110,14 +109,17 @@ func acceptedIdentity(op store.Admission) acceptedOperation {
 	return accepted
 }
 
-func (a *service) nonceKey(nonce *big.Int) store.NonceKey {
-	return store.NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce.String()}
+func (a *service) nonceKey(nonce *big.Int) NonceKey {
+	return NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce.String()}
 }
 
 func (a *service) checkBackendEvidence() (BackendEvidence, error) {
 	var evidence BackendEvidence
 	if a.cfg.BackendEvidence != nil {
 		evidence = a.cfg.BackendEvidence()
+	}
+	if a.cfg.Assessment != nil && a.cfg.Assessment.ConfiguredReplicaCount() < 3 {
+		evidence.Capacity = KnownShortfall
 	}
 	if evidence.Funding == KnownShortfall {
 		return evidence, errBackendFunds
@@ -134,9 +136,9 @@ func (a *service) checkBackendEvidence() (BackendEvidence, error) {
 	return evidence, nil
 }
 
-func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key store.NonceKey) (acceptedOperation, error) {
+func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key NonceKey) (acceptedOperation, error) {
 	prior, err := a.db.FindByNonce(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, ErrNotFound) {
 		return acceptedOperation{}, err
 	}
 	if err != nil {
@@ -166,9 +168,9 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key stor
 }
 
 // Another caller may have accepted the same request while a check was running.
-func (a *service) recoverAcceptedOrFail(ctx context.Context, req evm.Request, key store.NonceKey, failure error) (acceptedOperation, error) {
+func (a *service) recoverAcceptedOrFail(ctx context.Context, req evm.Request, key NonceKey, failure error) (acceptedOperation, error) {
 	prior, err := a.recoverAccepted(ctx, req, key)
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, ErrNotFound) {
 		return acceptedOperation{}, failure
 	}
 	return prior, err

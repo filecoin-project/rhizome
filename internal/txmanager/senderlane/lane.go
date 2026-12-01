@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/db/sender"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/txmanager/internal/sender"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -42,7 +42,7 @@ func Lock(ctx context.Context, tx pgx.Tx, chainID, address string) (*Locked, err
 	}
 	lane.owner = row.HolderID
 	if row.NonceFloor.Valid {
-		n, err := db.NumericToUint64(row.NonceFloor)
+		n, err := postgres.NumericToUint64(row.NonceFloor)
 		if err != nil {
 			return nil, fmt.Errorf("read sender nonce floor: %w", err)
 		}
@@ -77,7 +77,7 @@ func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce pgtype.Nu
 	if l.owner != owner {
 		return nil
 	}
-	n, err := db.NumericToUint64(nonce)
+	n, err := postgres.NumericToUint64(nonce)
 	if err != nil {
 		return fmt.Errorf("read assigned sender nonce: %w", err)
 	}

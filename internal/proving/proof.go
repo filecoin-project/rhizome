@@ -10,9 +10,9 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/filecoin-project/rhizome/internal/contractevents"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/witness"
+	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
+	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 )
 
 type target struct {
@@ -129,7 +129,7 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 	type group struct {
 		id     uint64
 		leaves []uint64
-		proofs []witness.Proof
+		proofs []devnetwitness.Proof
 	}
 	type binding struct{ group, leaf int }
 	bindings := make([]binding, len(targets))

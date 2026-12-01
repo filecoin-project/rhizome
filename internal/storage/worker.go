@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -45,18 +46,15 @@ type Operations interface {
 type Provider struct {
 	ID           string
 	Operations   Operations
-	Ineligible   bool   // Retain the adapter for existing work; exclude new destinations.
 	RetrievalURL string // Trusted base, without a PieceCID appended.
 	Scope        string // Exact operator-bound service and payee identity, stable across retries.
 }
 
 type Config struct {
-	Binding   Binding
-	Providers []Provider
-	// ClaimFWSS claims the nonce in the shared owner API, in the same local
-	// transaction as the frozen unsigned intent. It must not perform I/O.
-	ClaimFWSS func(ctx context.Context, tx pgx.Tx, id string, nonce uint64, pieces []string, digest []byte) error
-	Logger    *slog.Logger
+	Binding    Binding
+	Providers  []Provider
+	Assessment *provider.Policy
+	Logger     *slog.Logger
 }
 
 type PullRequest struct {
@@ -112,13 +110,12 @@ type Observation struct {
 var errLostClaim = errors.New("storage I/O lease lost")
 
 type Worker struct {
-	store          *Store
-	binding        Binding
-	providers      map[string]Provider
-	eligible       []string
-	eligibleScopes []string
-	claimFWSS      func(context.Context, pgx.Tx, string, uint64, []string, []byte) error
-	logger         *slog.Logger
+	store       *Store
+	binding     Binding
+	providers   map[string]Provider
+	providerIDs []string
+	assessment  *provider.Policy
+	logger      *slog.Logger
 }
 
 func NewWorker(s *Store, cfg Config) (*Worker, error) {
@@ -126,16 +123,16 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.ClaimFWSS == nil {
-		return nil, errors.New("storage needs the shared FWSS nonce claim API")
+	if cfg.Assessment == nil {
+		return nil, errors.New("storage provider assessment is required")
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	w := &Worker{store: s, binding: binding, claimFWSS: cfg.ClaimFWSS, logger: logger,
+	w := &Worker{store: s, binding: binding, logger: logger, assessment: cfg.Assessment,
 		providers: make(map[string]Provider, len(cfg.Providers)),
-		eligible:  make([]string, 0, len(cfg.Providers))}
+		providerIDs: make([]string, 0, len(cfg.Providers))}
 	for _, p := range cfg.Providers {
 		if p.ID == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
 			return nil, fmt.Errorf("invalid or duplicate storage provider %q", p.ID)
@@ -144,16 +141,22 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 			return nil, fmt.Errorf("invalid retrieval route for storage provider %q", p.ID)
 		}
 		w.providers[p.ID] = p
-		if !p.Ineligible {
-			w.eligible = append(w.eligible, p.ID)
+		w.providerIDs = append(w.providerIDs, p.ID)
+	}
+	slices.Sort(w.providerIDs)
+	return w, nil
+}
+
+// eligibleIDs snapshots the configured assessment before acquiring SQL locks.
+// The provider list and policy are immutable after worker startup.
+func (w *Worker) eligibleIDs() []string {
+	ids := make([]string, 0, len(w.providerIDs))
+	for _, id := range w.providerIDs {
+		if w.assessment.EligibleReplica(provider.ID(id)) {
+			ids = append(ids, id)
 		}
 	}
-	slices.Sort(w.eligible)
-	w.eligibleScopes = make([]string, len(w.eligible))
-	for i, id := range w.eligible {
-		w.eligibleScopes[i] = w.providers[id].Scope
-	}
-	return w, nil
+	return ids
 }
 
 // Run stops starting work at claimCtx cancellation. SQL planning and freezing

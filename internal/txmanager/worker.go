@@ -9,9 +9,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/fulfillmentstore/proofwake"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.opentelemetry.io/otel/trace"
@@ -171,7 +170,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.broadcast(ctx, claim, claim.replacement.Raw)
 	}
 
-	isProof := claim.caller == proofwake.Module
+	isProof := claim.caller == callerProving
 	if isProof {
 		valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
 		if err != nil {
@@ -266,7 +265,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim, value *big.
 	defer func() { done(err) }()
 	signed := claim.Signed
 	hash := common.HexToHash(signed.Hash)
-	isProof := claim.caller == proofwake.Module
+	isProof := claim.caller == callerProving
 	var included *evm.Inclusion
 	var originalErr error
 	if isProof {

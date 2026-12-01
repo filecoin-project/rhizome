@@ -17,10 +17,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/chainevidence"
-	"github.com/filecoin-project/rhizome/internal/providerio"
+	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/storage"
-	"github.com/filecoin-project/rhizome/internal/witness"
 )
 
 type backendConfig struct {
@@ -48,12 +48,6 @@ type providerConfig struct {
 	RefreshURL, PullURL, PullStatusURL      string
 	MaxSize                                 uint64
 	Approved, Endorsed, AllowApprovedUpload bool
-}
-
-func (p providerConfig) eligible() bool { return p.Approved || p.Endorsed }
-
-func (p providerConfig) uploadEligible() bool {
-	return p.CreationURL != "" && (p.Endorsed || p.Approved && p.AllowApprovedUpload)
 }
 
 // Scope fences persisted work from being sent to a different provider
@@ -100,19 +94,19 @@ func loadProviders() ([]providerConfig, error) {
 				return nil, fmt.Errorf("provider %q requires HTTPS PDP, retrieval, refresh, pull and pull status endpoints", p.ID)
 			}
 		}
-		if p.CreationURL != "" && (!validURL(p.CreationURL, true) || p.MaxSize < 127 || p.MaxSize > witness.MaxRawSize) {
-			return nil, fmt.Errorf("provider %q requires HTTPS tus creation and a size limit in [127, %d]", p.ID, witness.MaxRawSize)
+		if p.CreationURL != "" && (!validURL(p.CreationURL, true) || p.MaxSize < 127 || p.MaxSize > devnetwitness.MaxRawSize) {
+			return nil, fmt.Errorf("provider %q requires HTTPS tus creation and a size limit in [127, %d]", p.ID, devnetwitness.MaxRawSize)
 		}
 	}
 	return providers, nil
 }
 
-func loadGrantSigner() (*providerio.Signer, error) {
+func loadGrantSigner() (*staging.Signer, error) {
 	seed, err := base64.StdEncoding.DecodeString(os.Getenv("RHIZOME_GRANT_SIGNING_SEED"))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("RHIZOME_GRANT_SIGNING_SEED must encode a 32-byte Ed25519 seed as base64")
 	}
-	return providerio.NewSigner(os.Getenv("RHIZOME_GRANT_ISSUER"), os.Getenv("RHIZOME_GRANT_KEY_ID"), ed25519.NewKeyFromSeed(seed))
+	return staging.NewSigner(os.Getenv("RHIZOME_GRANT_ISSUER"), os.Getenv("RHIZOME_GRANT_KEY_ID"), ed25519.NewKeyFromSeed(seed))
 }
 
 func readJSONEnv(name string, dst any) error {

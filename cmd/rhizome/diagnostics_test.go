@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5/pgconn"
 )

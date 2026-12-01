@@ -21,7 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/filecoin-project/rhizome/internal/signerrpc"
+	"github.com/filecoin-project/rhizome/internal/platform/signer/signerrpc"
 )
 
 func main() {

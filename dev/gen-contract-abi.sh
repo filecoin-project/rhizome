@@ -42,5 +42,5 @@ jq -n \
   }}' > "$work/contracts.json"
 
 cd -- "$root"
-mv -- "$work/contracts.json" internal/contractevents/contracts.json
-go generate ./internal/contractevents
+mv -- "$work/contracts.json" internal/protocol/contractevents/contracts.json
+go generate ./internal/protocol/contractevents

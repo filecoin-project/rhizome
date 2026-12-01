@@ -5,11 +5,11 @@ import (
 	"errors"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/pdphttp"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/providerio"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/witness"
+	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+
+	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 )
 
 var (
@@ -37,21 +37,21 @@ func (a *service) pieceSource(retrievalURL string) (*pdphttp.PieceSource, error)
 	return cached.(*pdphttp.PieceSource), nil
 }
 
-func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string) ([]store.Entry, error) {
+func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string) ([]Entry, error) {
 	if a.cfg.Refresh == nil || a.cfg.MinimumRetention <= 0 {
 		return nil, errSourceUnconfirmed
 	}
 	type sourceKey struct {
-		provider store.ProviderID
+		provider ProviderID
 		url, cid string
 	}
 	type observation struct{ at, until time.Time }
-	entries := make([]store.Entry, len(pieces))
+	entries := make([]Entry, len(pieces))
 	checked := make(map[sourceKey]observation, len(pieces))
-	uploads := make(map[string]store.Upload, len(pieces))
+	uploads := make(map[string]Upload, len(pieces))
 	for i, piece := range pieces {
 		size := uint64(piece.RawSize())
-		if size < 127 || size > witness.MaxRawSize {
+		if size < 127 || size > devnetwitness.MaxRawSize {
 			return nil, errPieceSize
 		}
 		if len(ids[i]) != 36 {
@@ -61,7 +61,7 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 		if !ok {
 			var err error
 			upload, err = a.db.GetDeploymentUpload(ctx, a.deployment, a.client, ids[i])
-			if errors.Is(err, store.ErrNotFound) {
+			if errors.Is(err, ErrNotFound) {
 				return nil, errUnknownUpload
 			}
 			if err != nil {
@@ -90,7 +90,7 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 			if err != nil {
 				return nil, errSourceUnconfirmed
 			}
-			request := providerio.RefreshRequest{
+			request := staging.RefreshRequest{
 				PieceCID: cid, RetainUntil: time.Now().UTC().Add(a.cfg.MinimumRetention + commitWait + retentionClockMargin),
 			}
 			result, err := a.cfg.Refresh(ctx, key.provider, upload.Route, request)
@@ -101,7 +101,7 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 			evidence = observation{observedAt, result.RetainedUntil.UTC()}
 			checked[key] = evidence
 		}
-		entries[i] = store.Entry{
+		entries[i] = Entry{
 			UploadID: upload.ID, PieceCID: cid, ObservedAt: evidence.at, RetainedUntil: evidence.until, WitnessReady: true,
 		}
 	}

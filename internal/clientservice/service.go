@@ -7,19 +7,20 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/providerio"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/provider"
+
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
 
 type clientStore interface {
-	CreateDeploymentUpload(context.Context, store.Deployment, string, store.ProviderID, store.ProviderRoute, store.UploadConstraints) (store.Upload, error)
-	GetDeploymentUpload(context.Context, store.Deployment, string, string) (store.Upload, error)
-	FindByNonce(context.Context, store.NonceKey) (store.Admission, error)
-	Accept(context.Context, store.Acceptance) (store.Admission, error)
+	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, ProviderRoute, UploadConstraints) (Upload, error)
+	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
+	FindByNonce(context.Context, NonceKey) (Admission, error)
+	Accept(context.Context, Acceptance) (Admission, error)
 	FirstHash(context.Context, string) (string, error)
-	DeploymentStatusByHash(context.Context, store.Deployment, string) (store.AdmissionStatus, error)
+	DeploymentStatusByHash(context.Context, Deployment, string) (AdmissionStatus, error)
 }
 
 type admissionChain interface {
@@ -32,19 +33,23 @@ type Config struct {
 	Chain            evm.Config
 	Client           common.Address
 	BasePath         string // Actual MSP ingress path, without the deployment suffix.
-	SelectUpload     func(context.Context) (UploadProvider, error)
-	GrantSigner      *providerio.Signer
+	Assessment       interface {
+		SelectUpload() (provider.ID, bool)
+		ConfiguredReplicaCount() int
+	}
+	LookupUpload     func(provider.ID) (UploadProvider, bool)
+	GrantSigner      *staging.Signer
 	GrantTTL         time.Duration
 	MinimumRetention time.Duration
-	Refresh          func(context.Context, store.ProviderID, store.ProviderRoute, providerio.RefreshRequest) (providerio.RefreshResult, error)
+	Refresh          func(context.Context, ProviderID, ProviderRoute, staging.RefreshRequest) (staging.RefreshResult, error)
 	// BackendEvidence reads an already available, scoped view. Missing, stale
 	// and incomplete evidence is unknown. The callback must not probe or do RPC.
 	BackendEvidence func() BackendEvidence
 }
 
 type UploadProvider struct {
-	ID          store.ProviderID
-	Route       store.ProviderRoute
+	ID          ProviderID
+	Route       ProviderRoute
 	CreationURL string
 	Audience    string
 	MaxSize     uint64
@@ -64,7 +69,7 @@ type BackendEvidence struct {
 
 type service struct {
 	cfg        Config
-	deployment store.Deployment
+	deployment Deployment
 	client     string
 	payer      common.Address
 	sources    sync.Map // trusted persisted retrieval prefix -> *pdphttp.PieceSource

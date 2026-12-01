@@ -8,24 +8,24 @@ import (
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/pdphttp"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
+
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
 
-func New(cfg Config, db *store.Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
-	return NewDeployments([]Deployment{{Config: cfg, Chain: chain}}, db, obs)
+func New(cfg Config, db *Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
+	return NewDeployments([]RouteDeployment{{Config: cfg, Chain: chain}}, db, obs)
 }
 
-// Deployment pairs one enabled client selector with its own chain adapter.
+// RouteDeployment pairs one enabled client selector with its own chain adapter.
 // Upload selection and backend admission evidence can be shared across them.
-type Deployment struct {
+type RouteDeployment struct {
 	Config Config
 	Chain  *evm.Adapter
 }
 
-func NewDeployments(enabled []Deployment, db *store.Store, obs *telemetry.Instruments) (http.Handler, error) {
+func NewDeployments(enabled []RouteDeployment, db *Store, obs *telemetry.Instruments) (http.Handler, error) {
 	if db == nil {
 		return nil, errors.New("client admission requires a store")
 	}
@@ -81,7 +81,7 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 		if _, exists := byBase[base][key]; exists {
 			return nil, fmt.Errorf("duplicate client deployment %s", canonical)
 		}
-		core.deployment = store.Deployment{ChainID: chainID, FWSS: fwss}
+		core.deployment = Deployment{ChainID: chainID, FWSS: fwss}
 		core.client, core.payer = cfg.Client.Hex(), cfg.Client
 		byBase[base][key] = pdphttp.NewHandler(canonical, &httpAdapter{core: core})
 	}

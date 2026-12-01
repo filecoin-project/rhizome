@@ -1,5 +1,5 @@
-// Package proving plans and revalidates PDP verifier work against canonical
-// Filecoin state. Callers own durable actions and the sender nonce lane.
+// Package proving owns client-facing PDP actions and their reconciliation.
+// Transaction management executes the retained calls and owns sender nonces.
 package proving
 
 import (
@@ -14,10 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/contractevents"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/witness"
+	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 )
 
 type Config struct {
@@ -30,7 +30,7 @@ type Adapter struct {
 	client *rpc.Client
 }
 
-func New(cfg Config, client *rpc.Client) (*Adapter, error) {
+func NewAdapter(cfg Config, client *rpc.Client) (*Adapter, error) {
 	if cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) || cfg.Sender == (common.Address{}) || client == nil {
 		return nil, errors.New("proving requires a verifier, FWSS listener, sender and chain RPC")
 	}
@@ -53,7 +53,7 @@ const (
 
 // Source retrieves one Merkle proof per requested leaf in request order.
 // pieceID is the on-chain dataset member, not a storage provider's local ID.
-type Source func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]witness.Proof, error)
+type Source func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]devnetwitness.Proof, error)
 
 type Plan struct {
 	Action    *Action

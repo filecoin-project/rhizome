@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -191,7 +192,7 @@ func lockBackend(ctx context.Context, tx pgx.Tx, work backendWork) (string, *Inc
 	return current, anchor, nil
 }
 
-func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork) (bool, *Inclusion, error) {
+func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, eligible bool) (bool, *Inclusion, error) {
 	slot, anchor, err := lockBackend(ctx, tx, work)
 	if err != nil {
 		return false, nil, err
@@ -214,7 +215,7 @@ func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work ba
 			 SELECT 1 FROM storage_interests i WHERE i.piece_cid = e.piece_cid AND i.protect)))`, c.id).Scan(&allReady); err != nil {
 			return false, nil, err
 		}
-		if !allReady || !slices.Contains(w.eligible, work.intent.ProviderID) {
+		if !allReady || !eligible {
 			return false, nil, cancelUnissuedBatch(ctx, tx, c)
 		}
 	}
@@ -232,11 +233,12 @@ func cancelUnissuedBatch(ctx context.Context, tx pgx.Tx, c ioClaim) error {
 }
 
 func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
+	eligible := w.assessment.EligibleReplica(provider.ID(work.intent.ProviderID))
 	var canPrepare bool
 	var anchor *Inclusion
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
-		canPrepare, anchor, err = w.issueContext(ctx, tx, c, work)
+		canPrepare, anchor, err = w.issueContext(ctx, tx, c, work, eligible)
 		return err
 	}); err != nil || !canPrepare {
 		return err
@@ -262,12 +264,13 @@ func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork
 }
 
 func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
+	eligible := w.assessment.EligibleReplica(provider.ID(work.intent.ProviderID))
 	var canSubmit bool
 	var anchor *Inclusion
 	attempt := work.attempt + 1
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
-		canSubmit, anchor, err = w.issueContext(ctx, tx, c, work)
+		canSubmit, anchor, err = w.issueContext(ctx, tx, c, work, eligible)
 		if err != nil || !canSubmit {
 			return err
 		}

@@ -7,11 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/testdb"
-	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type controlledPullSP struct {
@@ -25,7 +23,7 @@ func (p *controlledPullSP) Pull(ctx context.Context, req PullRequest) (PullResul
 
 func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	if err := db.Migrate(ctx, pools[0]); err != nil {
+	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	left, right := New(pools[0]), New(pools[1])
@@ -70,19 +68,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		close(returned)
 		return resultFor(req, "stale"), nil
 	}}
-	cfg := Config{Binding: binding, Providers: []Provider{{ID: "B", Scope: "test-B", Operations: held}},
-		ClaimFWSS: func(ctx context.Context, tx pgx.Tx, id string, nonce uint64, pieces []string, digest []byte) error {
-			var operation pgtype.UUID
-			if err := operation.Scan(id); err != nil {
-				return err
-			}
-			role := "create"
-			if len(pieces) > 0 {
-				role = "add"
-			}
-			return txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{ChainID: binding.ChainID,
-				FWSS: binding.FWSS, Payer: binding.Payer, Nonce: number(nonce), Role: role, AuthorizationDigest: digest}})
-		}}
+	cfg := Config{Binding: binding, Assessment: testAssessment("B"), Providers: []Provider{{ID: "B", Scope: "test-B", Operations: held}}}
 	worker, err := NewWorker(left, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +167,8 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		t.Fatalf("stale pull must leave the new lease untouched and the backend operation unclaimed: untouched=%t queued=%t, %v", untouched, queued, err)
 	}
 
+	// Issued work remains recoverable even after the destination loses eligibility.
+	cfg.Assessment = testAssessment()
 	cfg.Providers[0].Operations = &controlledPullSP{protectionSP: protectionSP{id: "B"}, pull: func(_ context.Context, req PullRequest) (PullResult, error) {
 		if req != original {
 			return PullResult{}, errors.New("takeover changed the issued pull request")

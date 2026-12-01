@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/jackc/pgx/v5"
 )
 
 func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
+	eligible := w.eligibleIDs()
 	var cid, encoded []byte
 	var placement string
 	if err := w.store.pool.QueryRow(ctx, `SELECT p.piece_cid, p.id::text, t.intent
@@ -45,7 +46,7 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 			FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
 			LEFT JOIN storage_staged_sources s ON s.id = t.source_id
 			LEFT JOIN storage_placements committed ON committed.id = t.source_placement_id
-			WHERE t.id = $1::text::uuid`, c.id, w.eligible, req.SourceURL).
+			WHERE t.id = $1::text::uuid`, c.id, eligible, req.SourceURL).
 			Scan(&prior, &canIssue); err != nil {
 			return err
 		}
@@ -91,7 +92,7 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 			var now time.Time
 			if err := tx.QueryRow(ctx, `SELECT clock_timestamp(), count(DISTINCT provider_id)
 				FROM storage_placements WHERE piece_cid = $1 AND state = 'committed' AND provider_id = ANY($2::text[])`,
-				cid, w.eligible).Scan(&now, &established); err != nil {
+				cid, eligible).Scan(&now, &established); err != nil {
 				return err
 			}
 			deadline = commitDeadline(now, result.RetainedUntil, established)
@@ -144,6 +145,7 @@ func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []
 }
 
 func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
+	eligible := w.eligibleIDs()
 	var cid []byte
 	var source string
 	req := RefreshRequest{ID: c.id}
@@ -174,7 +176,7 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 			(SELECT count(DISTINCT p.provider_id) FROM storage_placements p WHERE p.piece_cid = s.piece_cid
 			 AND p.state = 'committed' AND p.provider_id = ANY($2::text[])) < $3
 			FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $1::text::uuid`,
-			c.id, w.eligible, protectionTarget).Scan(&prior, &scope, &needed); err != nil {
+			c.id, eligible, protectionTarget).Scan(&prior, &scope, &needed); err != nil {
 			return err
 		}
 		if prior != nil {

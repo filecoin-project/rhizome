@@ -14,16 +14,17 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/fulfillment"
-	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/proving"
+
+	"github.com/filecoin-project/rhizome/internal/platform/signer"
+
 	"github.com/filecoin-project/rhizome/internal/storage"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
+
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
@@ -78,7 +79,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return diagnostic("could not verify client network identity", err)
 	}
 	if !serve {
-		if err := db.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
+		if err := postgres.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
 			if err := chainevidence.InstallDeployment(ctx, tx, clientDeployment); err != nil {
 				return err
 			}
@@ -90,7 +91,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			return diagnostic("PostgreSQL migration failed", err)
 		}
 	}
-	if err := db.Ready(startup, pool); err != nil {
+	if err := postgres.Ready(startup, pool); err != nil {
 		return diagnostic("database not ready (check PostgreSQL and run rhizome migrate)", err)
 	}
 	if err := storageDB.VerifyBinding(startup, backendBinding); err != nil {
@@ -119,9 +120,9 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return diagnostic("could not initialize proving chain access", err)
 	}
 	defer proofRPC.Close()
-	prover, err := proving.New(proving.Config{Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Sender: cfg.chain.Sender}, proofRPC)
+	prover, err := proving.NewAdapter(proving.Config{Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Sender: cfg.chain.Sender}, proofRPC)
 	if err != nil {
-		// proving.New validates local configuration using literal errors.
+		// NewAdapter validates local configuration using literal errors.
 		return err
 	}
 	if cfg.exportTrace {
@@ -141,8 +142,12 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
-	admissions := store.New(pool, storageDB)
-	workDB := fulfillmentstore.New(pool)
+	transactions := txmanager.NewStore(pool, txmanager.Wakes{
+		Client:  clientservice.WakeAdmissionOutcome,
+		Proving: proving.WakeProofOutcome,
+	})
+	admissions := clientservice.NewStore(pool, transactions, storageDB)
+	workDB := proving.NewStore(pool)
 	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg)
 	defer closeProviders()
 	if err != nil {
@@ -157,26 +162,27 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	transactions := txmanager.NewStore(pool)
-	proofWorker := fulfillment.New(workDB, admissions, transactions, prover, cfg.chain, obs, logger)
+	proofWorker := proving.NewWorker(workDB, admissions, transactions, prover, cfg.chain, obs, logger)
 	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger, proofWorker)
 	return serveHTTP(ctx, cfg, pool, api, worker, proofWorker, admissions, storageDB, protection, obs, logger)
 }
 
-func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
-	signer, err := evm.DialSigner(ctx, cfg.signerURL)
+func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
+	client, err := signer.Dial(ctx, cfg.signerURL)
 	if err != nil {
 		return nil, diagnostic("could not initialize signer connection", err)
 	}
-	if err := signer.CheckTransactionScope(ctx, cfg.chain); err != nil {
-		signer.Close()
+	if err := client.CheckScope(ctx, signer.Scope{
+		ChainID: cfg.chain.ChainID, Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
+	}); err != nil {
+		client.Close()
 		return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
 	}
-	return signer, nil
+	return client, nil
 }
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
-	worker *txmanager.Worker, proofWorker *fulfillment.Worker, admissions *store.Store,
+	worker *txmanager.Worker, proofWorker *proving.Worker, admissions *clientservice.Store,
 	storageDB *storage.Store, protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
@@ -184,7 +190,7 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 	admin.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		probe, cancel := context.WithTimeout(r.Context(), 600*time.Millisecond)
 		defer cancel()
-		if draining.Load() || db.Ready(probe, pool) != nil {
+		if draining.Load() || postgres.Ready(probe, pool) != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

@@ -21,13 +21,13 @@ For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests st
 Run the same focused durable-work tests as CI with embedded PostgreSQL:
 
 ```sh
-env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)' ./internal/db ./internal/store ./internal/txmanager ./internal/fulfillmentstore ./internal/storage
+env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)' ./internal/platform/postgres ./internal/platform/evm/chainevidence ./internal/clientservice ./internal/txmanager ./internal/proving ./internal/storage
 ```
 
 The Kubernetes manifests in [`deploy/`](deploy/) install the baseline separately from the service replicas. The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 The private `/storage/protection/{pieceCID}` endpoint reports planned and established providers separately from client inclusion.
 
-After changing the schema or named SQL queries under `internal/db`, run `go generate ./internal/db` and check in the generated Go files. The command runs a pinned sqlc version via Go.
+After changing the schema or named SQL queries (which live with their owners), run `go generate ./internal/platform/postgres` and check in the generated Go files. The command runs a pinned sqlc version via Go.
 
 The existing client-facing prover still derives proof witnesses locally from public test pieces of at most 64 KiB. It is not the production witness client. Full-size proving and measured deadline behavior remain separate deployment gates. Transaction management sends both client AddPieces and proof transactions; Proving still owns proof validity and deadlines. The private `/devnet/fulfillment` endpoint reports the prover's receipts only.
 
@@ -37,7 +37,7 @@ Use a dedicated MSP sender for each transaction lane. A backend receipt and Curi
 
 Run `bash dev/gen-contract-abi.sh` (requires `curl`, `jq`, and Go) to fetch the published ABIs and rebuild the checked-in JSON input and Go bindings. The devnet and this command use the same [`dev/fwss.rev`](dev/fwss.rev) pin; to update, change that pin and rerun the command.
 
-To use published files already on disk, run `bash dev/gen-contract-abi.sh /path/to/service_contracts/abi`. `go generate ./internal/contractevents` rebuilds just the Go bindings from the checked-in JSON.
+To use published files already on disk, run `bash dev/gen-contract-abi.sh /path/to/service_contracts/abi`. `go generate ./internal/protocol/contractevents` rebuilds just the Go bindings from the checked-in JSON.
 
 ## Design
 

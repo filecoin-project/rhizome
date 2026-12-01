@@ -10,19 +10,19 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/storage"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
-	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
 func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	requests := txmanager.NewStore(pools[0])
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	requests := newTxStore(pools[0])
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	admissionSigned := txmanager.SignedTx{Hash: common.HexToHash("0x02").Hex(), Raw: []byte{2}}
@@ -50,7 +50,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 			return false
 		},
 	}
-	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
 	pass := func(calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -67,7 +67,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	dueProof()
 	pass()
 
-	admissions := store.New(pools[0], storage.New(pools[0]))
+	admissions := clientservice.NewStore(pools[0], requests, storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, admissions), "91")
 	input.Call.Sender, input.Call.Target = call.Sender, call.Target
 	admission := must(admissions.Accept(ctx, input))(t)

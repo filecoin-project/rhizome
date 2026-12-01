@@ -18,17 +18,18 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/filecoin-project/rhizome/internal/contractevents"
-	dbschema "github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/fwsshash"
-	"github.com/filecoin-project/rhizome/internal/pdphttp"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/providerio"
+	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	dbschema "github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
+	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/storage"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
-	"github.com/filecoin-project/rhizome/internal/testdb"
+
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
@@ -92,7 +93,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	const fwss = "0x1111111111111111111111111111111111111111"
 	const providerID = "eligible-provider"
 	const creation = "https://provider.example/deployment/tus"
-	signer, err := providerio.NewSigner("msp", "test-key", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	signer, err := staging.NewSigner("msp", "test-key", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,21 +102,24 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := &preflightStore{}
+	var policy provider.Policy
+	policy.AddConfigured(provider.Configured{ID: providerID, Endorsed: true, HasCreationEndpoint: true})
 	selections := 0
 	core := &service{
 		cfg: Config{
 			Chain: evm.Config{ChainID: big.NewInt(314), FWSS: common.HexToAddress(fwss)},
-			SelectUpload: func(context.Context) (UploadProvider, error) {
+			Assessment: &policy,
+			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
 				selections++
 				return UploadProvider{
-					ID: providerID, CreationURL: creation, Audience: "provider", MaxSize: 1024,
-					Route: store.ProviderRoute{ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public"},
-				}, nil
+					ID: ProviderID(id), CreationURL: creation, Audience: "provider", MaxSize: 1024,
+					Route: ProviderRoute{ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public"},
+				}, true
 			},
 			GrantSigner: signer, GrantTTL: time.Minute, MinimumRetention: time.Hour,
-			Refresh: func(context.Context, store.ProviderID, store.ProviderRoute, providerio.RefreshRequest) (providerio.RefreshResult, error) {
+			Refresh: func(context.Context, ProviderID, ProviderRoute, staging.RefreshRequest) (staging.RefreshResult, error) {
 				t.Fatal("preflight contacted provider instead of returning staging authority")
-				return providerio.RefreshResult{}, nil
+				return staging.RefreshResult{}, nil
 			},
 		},
 		db: db, obs: obs,
@@ -133,6 +137,36 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		t.Fatalf("unknown deployment response = %d, selections = %d", w.Code, selections)
 	}
 	path := "/deployments/314/" + fwss + "/uploads/preflight"
+	lookup := core.cfg.LookupUpload
+	core.cfg.Assessment = &provider.Policy{}
+	if w := post(path, `{}`); w.Code != http.StatusServiceUnavailable || selections != 0 || db.upload.ID != "" {
+		t.Fatalf("no eligible provider response = %d, lookups = %d, upload = %+v", w.Code, selections, db.upload)
+	}
+	core.cfg.Assessment = &policy
+	for _, tc := range []struct {
+		name string
+		lookup func(provider.ID) (UploadProvider, bool)
+	}{
+		{"missing", func(provider.ID) (UploadProvider, bool) { return UploadProvider{}, false }},
+		{"wrong identity", func(id provider.ID) (UploadProvider, bool) {
+			p, ok := lookup(id)
+			p.ID = "another-provider"
+			return p, ok
+		}},
+		{"invalid route", func(id provider.ID) (UploadProvider, bool) {
+			p, ok := lookup(id)
+			p.Route.RetrievalURL = "http://insecure.example"
+			return p, ok
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core.cfg.LookupUpload = tc.lookup
+			if w := post(path, `{}`); w.Code != http.StatusServiceUnavailable || db.upload.ID != "" {
+				t.Fatalf("invalid provider response = %d, upload = %+v", w.Code, db.upload)
+			}
+		})
+	}
+	core.cfg.LookupUpload = lookup
 	if w := post(path, `{"size":1025}`); w.Code != http.StatusBadRequest || db.upload.ID != "" {
 		t.Fatalf("oversized preflight response = %d, upload = %+v", w.Code, db.upload)
 	}
@@ -141,7 +175,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &grant); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("preflight = %d %q, decode error = %v", w.Code, w.Body, err)
 	}
-	if db.deployment != (store.Deployment{ChainID: "314", FWSS: fwss}) ||
+	if db.deployment != (Deployment{ChainID: "314", FWSS: fwss}) ||
 		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.Route.CreationURL != creation ||
 		grant.UploadID != db.upload.ID || grant.CreationURL != creation || grant.UploadGrant == "" ||
 		grant.MaxSize != 1024 || !grant.CreationExpiresAt.Equal(db.upload.Constraints.CreationDeadline) {
@@ -149,16 +183,47 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	}
 }
 
-type preflightStore struct {
-	clientStore
-	deployment store.Deployment
-	upload     store.Upload
+func TestConfiguredReplicaShortfallCombinesWithEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		count int
+		funding, capacity EvidenceState
+		wantCapacity EvidenceState
+		wantErr error
+	}{
+		{"configured shortfall", 2, Unknown, Sufficient, KnownShortfall, errBackendSPs},
+		{"observed shortfall", 3, Unknown, KnownShortfall, KnownShortfall, errBackendSPs},
+		{"unknown remains unknown", 3, Unknown, Unknown, Unknown, nil},
+		{"observed sufficient", 3, Sufficient, Sufficient, Sufficient, nil},
+		{"funding remains distinct", 2, KnownShortfall, Unknown, KnownShortfall, errBackendFunds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var policy provider.Policy
+			for range tc.count {
+				policy.AddConfigured(provider.Configured{Endorsed: true})
+			}
+			s := service{cfg: Config{Assessment: &policy, BackendEvidence: func() BackendEvidence {
+				return BackendEvidence{Funding: tc.funding, Capacity: tc.capacity}
+			}}}
+			evidence, err := s.checkBackendEvidence()
+			if !errors.Is(err, tc.wantErr) || evidence.Capacity != tc.wantCapacity || evidence.Funding != tc.funding {
+				t.Fatalf("evidence = %+v, error = %v; want capacity %q, funding %q, error %v",
+					evidence, err, tc.wantCapacity, tc.funding, tc.wantErr)
+			}
+		})
+	}
 }
 
-func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment store.Deployment, client string, provider store.ProviderID,
-	route store.ProviderRoute, constraints store.UploadConstraints) (store.Upload, error) {
+type preflightStore struct {
+	clientStore
+	deployment Deployment
+	upload     Upload
+}
+
+func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment Deployment, client string, provider ProviderID,
+	route ProviderRoute, constraints UploadConstraints) (Upload, error) {
 	s.deployment = deployment
-	s.upload = store.Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client, ProviderID: provider, Route: route, Constraints: constraints}
+	s.upload = Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client, ProviderID: provider, Route: route, Constraints: constraints}
 	return s.upload, nil
 }
 
@@ -209,20 +274,22 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
-	admissions := store.New(pools[0], storage.New(pools[0]))
-	reader := store.New(pools[1], storage.New(pools[1]))
+	wakes := txmanager.Wakes{Client: WakeAdmissionOutcome}
+	writerWork, worker := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
+	admissions := NewStore(pools[0], writerWork, storage.New(pools[0]))
+	reader := NewStore(pools[1], worker, storage.New(pools[1]))
 	db := &disconnectStore{Store: admissions, disconnect: disconnect}
-	deployment := store.Deployment{ChainID: cfg.ChainID.String(), FWSS: cfg.FWSS.Hex()}
-	nonceKey := store.NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: nonce.String()}
-	route := store.ProviderRoute{ServiceURL: provider.URL, RetrievalURL: provider.URL, CreationURL: provider.URL + "/tus"}
+	deployment := Deployment{ChainID: cfg.ChainID.String(), FWSS: cfg.FWSS.Hex()}
+	nonceKey := NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: nonce.String()}
+	route := ProviderRoute{ServiceURL: provider.URL, RetrievalURL: provider.URL, CreationURL: provider.URL + "/tus"}
 	upload, err := admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "selected", route,
-		store.UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)})
+		UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	witnessReady, sufficientRetention := true, true
 	funding, capacity := Unknown, Unknown
-	refresh := func(_ context.Context, provider store.ProviderID, selected store.ProviderRoute, req providerio.RefreshRequest) (providerio.RefreshResult, error) {
+	refresh := func(_ context.Context, provider ProviderID, selected ProviderRoute, req staging.RefreshRequest) (staging.RefreshResult, error) {
 		if provider != upload.ProviderID || selected != upload.Route || req.PieceCID != cid || req.StagingRef != "" {
 			t.Fatalf("incorrect source refresh provider=%q route=%+v request=%+v", provider, selected, req)
 		}
@@ -230,7 +297,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		if !sufficientRetention {
 			until = time.Now().Add(time.Minute)
 		}
-		return providerio.RefreshResult{PieceCID: cid, WitnessReady: witnessReady, RetainedUntil: until}, nil
+		return staging.RefreshResult{PieceCID: cid, WitnessReady: witnessReady, RetainedUntil: until}, nil
 	}
 	core := &service{
 		cfg: Config{
@@ -264,7 +331,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != message {
 			t.Fatalf("response = %d %q; want 503 %q", w.Code, w.Body, message)
 		}
-		if _, err := reader.FindByNonce(ctx, nonceKey); !errors.Is(err, store.ErrNotFound) {
+		if _, err := reader.FindByNonce(ctx, nonceKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("rejected admission left a nonce owner: %v", err)
 		}
 	}
@@ -310,7 +377,6 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	// staging endpoint nor the original upload ID is needed for a replay.
 	provider.Close()
 	funding = KnownShortfall
-	worker := txmanager.NewStore(pools[1])
 	claim, err := worker.ClaimDue(ctx, time.Minute)
 	if err != nil || claim.ID != saved.ID {
 		t.Fatalf("accepted work not discoverable: %+v, %v", claim, err)
@@ -371,11 +437,11 @@ func (appendAdmissionChain) EstimateGasLimit(context.Context, []byte, *big.Int, 
 }
 
 type disconnectStore struct {
-	*store.Store
+	*Store
 	disconnect context.CancelFunc
 }
 
-func (s *disconnectStore) Accept(ctx context.Context, intent store.Acceptance) (store.Admission, error) {
+func (s *disconnectStore) Accept(ctx context.Context, intent Acceptance) (Admission, error) {
 	saved, err := s.Store.Accept(ctx, intent)
 	if err == nil {
 		s.disconnect()

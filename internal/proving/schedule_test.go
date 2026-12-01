@@ -3,7 +3,7 @@ package proving
 import (
 	"testing"
 
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 )
 
 func TestChooseTransitionUsesInclusionAndListenerAlignment(t *testing.T) {

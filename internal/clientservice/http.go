@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/pdphttp"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/providerio"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
-	"github.com/filecoin-project/rhizome/internal/witness"
+	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+
+	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
 
 type httpAdapter struct {
@@ -33,14 +33,18 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	}
 	core := a.core
 	cfg := core.cfg
-	if cfg.SelectUpload == nil || cfg.GrantSigner == nil || cfg.GrantTTL <= time.Second ||
+	if cfg.Assessment == nil || cfg.LookupUpload == nil || cfg.GrantSigner == nil || cfg.GrantTTL <= time.Second ||
 		cfg.Refresh == nil || cfg.MinimumRetention <= 0 {
 		return response, apiError(http.StatusServiceUnavailable, "direct upload is not configured")
 	}
-	provider, err := cfg.SelectUpload(ctx)
-	if err != nil || provider.ID == "" || provider.Audience == "" ||
-		!providerio.ValidHTTPSURL(provider.CreationURL) || !providerio.ValidHTTPSURL(provider.Route.RetrievalURL) ||
-		provider.MaxSize < 127 || provider.MaxSize > witness.MaxRawSize {
+	id, eligible := cfg.Assessment.SelectUpload()
+	if !eligible {
+		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
+	}
+	provider, found := cfg.LookupUpload(id)
+	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Audience == "" ||
+		!staging.ValidHTTPSURL(provider.CreationURL) || !staging.ValidHTTPSURL(provider.Route.RetrievalURL) ||
+		provider.MaxSize < 127 || provider.MaxSize > devnetwitness.MaxRawSize {
 		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
 	}
 	if constraints.Size != nil && *constraints.Size > provider.MaxSize {
@@ -53,7 +57,7 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
-	grant, err := cfg.GrantSigner.UploadCreationGrant(providerio.CreationGrant{
+	grant, err := cfg.GrantSigner.UploadCreationGrant(staging.CreationGrant{
 		Audience: provider.Audience, UploadID: upload.ID, MaxSize: upload.Constraints.MaxSize,
 		Size: upload.Constraints.Size, PieceCID: upload.Constraints.PieceCID, ExpiresAt: upload.Constraints.CreationDeadline,
 	})
@@ -66,21 +70,21 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	}, nil
 }
 
-func uploadConstraints(req pdphttp.PreflightRequest) (store.UploadConstraints, error) {
-	constraints := store.UploadConstraints{Size: req.Size}
+func uploadConstraints(req pdphttp.PreflightRequest) (UploadConstraints, error) {
+	constraints := UploadConstraints{Size: req.Size}
 	if req.PieceCID != "" {
 		piece, err := piececid.ParseText(req.PieceCID)
 		if err != nil {
-			return store.UploadConstraints{}, apiError(http.StatusBadRequest, "expected a PieceCIDv2")
+			return UploadConstraints{}, apiError(http.StatusBadRequest, "expected a PieceCIDv2")
 		}
 		size := uint64(piece.RawSize())
 		if req.Size != nil && *req.Size != size {
-			return store.UploadConstraints{}, apiError(http.StatusBadRequest, "size does not match PieceCID")
+			return UploadConstraints{}, apiError(http.StatusBadRequest, "size does not match PieceCID")
 		}
 		constraints.PieceCID, constraints.Size = piece.String(), &size
 	}
-	if constraints.Size != nil && (*constraints.Size < 127 || *constraints.Size > witness.MaxRawSize) {
-		return store.UploadConstraints{}, apiError(http.StatusBadRequest, errPieceSize.Error())
+	if constraints.Size != nil && (*constraints.Size < 127 || *constraints.Size > devnetwitness.MaxRawSize) {
+		return UploadConstraints{}, apiError(http.StatusBadRequest, errPieceSize.Error())
 	}
 	return constraints, nil
 }
@@ -214,9 +218,9 @@ func (a *httpAdapter) AddStatus(ctx context.Context, dataset uint64, hash string
 	return out, nil
 }
 
-func (a *httpAdapter) status(ctx context.Context, hash string) (store.AdmissionStatus, error) {
+func (a *httpAdapter) status(ctx context.Context, hash string) (AdmissionStatus, error) {
 	op, err := a.core.db.DeploymentStatusByHash(ctx, a.core.deployment, hash)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && op.Client != a.core.client) {
+	if errors.Is(err, ErrNotFound) || (err == nil && op.Client != a.core.client) {
 		return op, apiError(http.StatusNotFound, "operation not found")
 	}
 	if err != nil {

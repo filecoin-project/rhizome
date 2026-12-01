@@ -7,38 +7,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/testdb"
-	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 3)
-	if err := db.Migrate(ctx, pools[0]); err != nil {
+	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	writer, freezer := New(pools[0]), New(pools[1])
 	binding := Binding{ChainID: "314159", Genesis: hash(1), FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	w, err := NewWorker(freezer, Config{
-		Binding: binding,
+		Binding: binding, Assessment: testAssessment("A"),
 		Providers: []Provider{{ID: "A", Scope: "scope-a", RetrievalURL: "https://a.test/piece",
 			Operations: &protectionSP{id: "A", dataset: 21}}},
-		ClaimFWSS: func(ctx context.Context, tx pgx.Tx, id string, nonce uint64, pieces []string, digest []byte) error {
-			var operation pgtype.UUID
-			if err := operation.Scan(id); err != nil {
-				return err
-			}
-			role := "add"
-			if len(pieces) == 0 {
-				role = "create"
-			}
-			return txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{ChainID: binding.ChainID,
-				FWSS: binding.FWSS, Payer: binding.Payer, Nonce: number(nonce), Role: role, AuthorizationDigest: digest}})
-		},
 	})
 	if err != nil {
 		t.Fatal(err)

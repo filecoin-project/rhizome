@@ -11,11 +11,11 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
-	"github.com/filecoin-project/rhizome/internal/testdb"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -27,7 +27,7 @@ const testProofScope = "test-proof"
 func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *txmanager.Store) (pgtype.UUID, txmanager.Call) {
 	t.Helper()
 	const dataset = uint64(21)
-	requireError(t, fulfillmentstore.New(pool).RegisterDataset(ctx, testProofScope, dataset), nil)
+	requireError(t, proving.NewStore(pool).RegisterDataset(ctx, testProofScope, dataset), nil)
 	var wake, id pgtype.UUID
 	requireError(t, pool.QueryRow(ctx, `SELECT id FROM fulfillment_datasets WHERE scope = $1 AND dataset = 21`, testProofScope).Scan(&wake), nil)
 	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&id), nil)
@@ -41,8 +41,8 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 
 func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	first, next := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	first, next := newTxStore(pools[0]), newTxStore(pools[1])
 	id, call := enqueueProof(t, ctx, pools[0], first)
 	cfg := proofConfig(call)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -150,8 +150,8 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 
 func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	store := txmanager.NewStore(pools[0])
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)
@@ -176,8 +176,8 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 
 func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	store := txmanager.NewStore(pools[0])
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)

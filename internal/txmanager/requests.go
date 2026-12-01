@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/filecoin-project/rhizome/internal/chainevidence"
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/db/transactions"
-	"github.com/filecoin-project/rhizome/internal/fulfillmentstore/proofwake"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -33,7 +32,7 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 // EnqueueProof retains the original Proving call in its action transaction.
 // The action and the request share a stable ID; wake identifies the dataset.
 func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, scope string) error {
-	_, err := s.enqueue(ctx, tx, id, proofwake.Module, scope, id, wake, call, 0, "")
+	_, err := s.enqueue(ctx, tx, id, callerProving, scope, id, wake, call, 0, "")
 	return err
 }
 
@@ -48,7 +47,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 	}
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerScope: scope, CallerOperationID: operation, WakeKey: wake,
 		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
-		GasLimit: db.NumericFromUint64(call.GasLimit), ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
+		GasLimit: postgres.NumericFromUint64(call.GasLimit), ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	retained, err := q.Enqueue(ctx, args)
 	if errors.Is(err, pgx.ErrNoRows) {
 		retained, err = q.MatchEnqueue(ctx, transactions.MatchEnqueueParams(args))
@@ -62,7 +61,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 // FWSSClaim binds an on-chain nonce to the exact authorized create or add role.
 type FWSSClaim struct {
 	ChainID, FWSS, Payer, Nonce, Role string
-	AuthorizationDigest             []byte
+	AuthorizationDigest               []byte
 }
 
 // ClaimFWSS claims the shared on-chain FWSS nonce space in key order. The
@@ -200,7 +199,7 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
-	gas, err := db.NumericToUint64(row.GasLimit)
+	gas, err := postgres.NumericToUint64(row.GasLimit)
 	if err != nil {
 		return Request{}, fmt.Errorf("read gas limit: %w", err)
 	}
@@ -236,7 +235,7 @@ func readOutcome(row transactions.ReadRequestRow) (Outcome, error) {
 	if row.ValidatedBranch.Int64 != row.Branch {
 		return Outcome{RevalidationRequired: true}, nil
 	}
-	number, err := db.NumericToUint64(row.BlockNumber)
+	number, err := postgres.NumericToUint64(row.BlockNumber)
 	if err != nil {
 		return Outcome{}, fmt.Errorf("read receipt block number: %w", err)
 	}

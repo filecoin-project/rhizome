@@ -9,8 +9,10 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/filecoin-project/rhizome/internal/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // Batch discovery and freezing share these facts. Each decision applies its
@@ -29,6 +31,11 @@ type readyPlacement struct {
 }
 
 func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
+	eligible := w.eligibleIDs()
+	scopes := make([]string, len(eligible))
+	for i, id := range eligible {
+		scopes[i] = w.providers[id].Scope
+	}
 	var work bool
 	err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var provider string
@@ -43,7 +50,7 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 			GROUP BY p.provider_id, slot.current_id
 			HAVING slot.current_id IS NULL OR min(p.commit_by) <= statement_timestamp() OR
 				count(DISTINCT p.commitment_root) >= $4
-			ORDER BY min(p.commit_by), p.provider_id LIMIT 1`, w.eligible, readyMargin.Milliseconds(), w.eligibleScopes, batchLimit).Scan(&provider)
+			ORDER BY min(p.commit_by), p.provider_id LIMIT 1`, eligible, readyMargin.Milliseconds(), scopes, batchLimit).Scan(&provider)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -76,7 +83,7 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 				return err
 			}
 		}
-		ready, due, err := w.stillReady(ctx, tx, candidates)
+		ready, due, err := w.stillReady(ctx, tx, candidates, eligible)
 		if err != nil || len(ready) == 0 {
 			return err
 		}
@@ -122,7 +129,7 @@ func (w *Worker) batchCandidates(ctx context.Context, tx pgx.Tx, provider string
 	return placements, rows.Err()
 }
 
-func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPlacement) ([]readyPlacement, bool, error) {
+func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPlacement, eligible []string) ([]readyPlacement, bool, error) {
 	ids := make([]string, len(candidates))
 	for i, p := range candidates {
 		ids[i] = p.id
@@ -135,7 +142,7 @@ func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPl
 		AND NOT EXISTS (SELECT 1 FROM storage_placements x WHERE x.piece_cid = p.piece_cid AND x.provider_id = p.provider_id AND x.state = 'committed')
 		AND (SELECT count(DISTINCT x.provider_id) FROM storage_placements x WHERE x.piece_cid = p.piece_cid
 			AND x.provider_id = ANY($2::text[]) AND x.state = 'committed') < $3
-		ORDER BY candidate.entry_index`, ids, w.eligible, protectionTarget, readyMargin.Milliseconds())
+		ORDER BY candidate.entry_index`, ids, eligible, protectionTarget, readyMargin.Milliseconds())
 	if err != nil {
 		return nil, false, err
 	}
@@ -272,7 +279,14 @@ func (w *Worker) freezeIntent(ctx context.Context, tx pgx.Tx, provider string, c
 		return "", err
 	}
 	digest := sha256.Sum256(semantic)
-	if err := w.claimFWSS(ctx, tx, id, nonce, pieces, digest[:]); err != nil {
+	var operation pgtype.UUID
+	if err := operation.Scan(id); err != nil {
+		return "", err
+	}
+	if err := txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{
+		ChainID: w.binding.ChainID, FWSS: w.binding.FWSS, Payer: w.binding.Payer,
+		Nonce: number(nonce), Role: kind, AuthorizationDigest: digest[:],
+	}}); err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO storage_backend_operations (id, provider_id, kind, nonce, intent)

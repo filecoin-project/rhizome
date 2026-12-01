@@ -6,11 +6,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/jackc/pgx/v5"
 )
 
 func (w *Worker) planOne(ctx context.Context) (bool, error) {
+	eligible := w.eligibleIDs()
 	var planned bool
 	err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var cid []byte
@@ -23,12 +24,12 @@ func (w *Worker) planOne(ctx context.Context) (bool, error) {
 			return err
 		}
 		planned = true
-		return w.planPiece(ctx, tx, cid)
+		return w.planPiece(ctx, tx, cid, eligible)
 	})
 	return planned, err
 }
 
-func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte) error {
+func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte, eligible []string) error {
 	var needed bool
 	var now time.Time
 	if err := tx.QueryRow(ctx, `SELECT clock_timestamp(),
@@ -43,7 +44,7 @@ func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte) error {
 			EXISTS (SELECT 1 FROM storage_placements x WHERE x.piece_cid = p.piece_cid
 				AND x.provider_id = p.provider_id AND x.state = 'committed') OR
 			p.state = 'ready' AND NOT EXISTS (SELECT 1 FROM storage_staged_sources s WHERE s.id = p.source_id
-				AND s.unavailable_at IS NULL AND s.retained_until > $4))`, cid, needed, w.eligible, now); err != nil {
+				AND s.unavailable_at IS NULL AND s.retained_until > $4))`, cid, needed, eligible, now); err != nil {
 		return err
 	}
 	if !needed {
@@ -53,7 +54,7 @@ func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte) error {
 	var established, covered int
 	if err := tx.QueryRow(ctx, `SELECT count(DISTINCT provider_id) FILTER (WHERE state = 'committed'), count(DISTINCT provider_id)
 		FROM storage_placements WHERE piece_cid = $1 AND provider_id = ANY($2::text[]) AND
-		state IN ('waiting', 'ready', 'frozen', 'committed')`, cid, w.eligible).Scan(&established, &covered); err != nil {
+		state IN ('waiting', 'ready', 'frozen', 'committed')`, cid, eligible).Scan(&established, &covered); err != nil {
 		return err
 	}
 	if established >= protectionTarget {
@@ -70,7 +71,7 @@ func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := w.planDeficit(ctx, tx, piece, now, protectionTarget-covered, established); err != nil {
+		if err := w.planDeficit(ctx, tx, piece, now, protectionTarget-covered, established, eligible); err != nil {
 			return err
 		}
 	}
@@ -107,7 +108,7 @@ func commitDeadline(now, retained time.Time, established int) time.Time {
 	return deadline
 }
 
-func (w *Worker) planDeficit(ctx context.Context, tx pgx.Tx, piece piececid.Piece, now time.Time, missing, established int) error {
+func (w *Worker) planDeficit(ctx context.Context, tx pgx.Tx, piece piececid.Piece, now time.Time, missing, established int, eligible []string) error {
 	// Prefer a local parked copy, then a retained remote staged copy. An
 	// exact committed relationship is also a source when staging expires.
 	rows, err := tx.Query(ctx, `SELECT destination.id, source.id::text, source.provider_id, source.retrieval_url, source.retained_until
@@ -128,7 +129,7 @@ func (w *Worker) planDeficit(ctx context.Context, tx pgx.Tx, piece piececid.Piec
 		WHERE NOT EXISTS (SELECT 1 FROM storage_placements p
 			WHERE p.piece_cid = $2 AND p.provider_id = destination.id AND p.state IN ('waiting', 'ready', 'frozen', 'committed'))
 		ORDER BY (source.provider_id = destination.id) DESC, source.retained_until DESC NULLS LAST, destination.id LIMIT $5`,
-		w.eligible, piece.Bytes, now.Add(readyMargin), now.Add(-5*planRetry), missing)
+		eligible, piece.Bytes, now.Add(readyMargin), now.Add(-5*planRetry), missing)
 	if err != nil {
 		return err
 	}

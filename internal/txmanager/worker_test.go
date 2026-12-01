@@ -13,19 +13,19 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/storage"
-	"github.com/filecoin-project/rhizome/internal/store"
-	"github.com/filecoin-project/rhizome/internal/telemetry"
-	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
 func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	acceptor := store.New(pools[0], storage.New(pools[0]))
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	acceptor := clientservice.NewStore(pools[0], newTxStore(pools[0]), storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, acceptor), "81")
 	input.Call.Value = "7"
 	admission := must(acceptor.Accept(ctx, input))(t)
@@ -56,13 +56,14 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	requireError(t, err, nil)
 
 	// No request, operation ID, or wake is handed to the fresh worker.
-	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
+	work := newTxStore(pools[1])
+	worker := txmanager.New(work, chain, scope, obs, logger, nil)
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
 
-	reader := store.New(pools[1], storage.New(pools[1]))
+	reader := clientservice.NewStore(pools[1], work, storage.New(pools[1]))
 	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
-	if saved.State != store.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
+	if saved.State != clientservice.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
 		t.Fatalf("original admission %s did not publish the submitted hash %s: state=%s signed=%+v",
 			admission.ID, signed.Hash, saved.State, saved.Signed)
 	}
@@ -70,8 +71,9 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 
 func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	one, two := store.New(pools[0], storage.New(pools[0])), store.New(pools[1], storage.New(pools[1]))
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
+	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
 	input := acceptance(scopedUploads(t, ctx, one), "81")
 	input.Call.Value = "7"
 	admission := must(one.Accept(ctx, input))(t)
@@ -93,7 +95,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	assertSaved := func(ctx context.Context) int64 {
 		t.Helper()
 		saved := must(two.GetAdmission(ctx, admission.ID))(t)
-		if saved.State != store.StateSigned || saved.Receipt != nil || saved.Signed == nil ||
+		if saved.State != clientservice.StateSigned || saved.Receipt != nil || saved.Signed == nil ||
 			saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) {
 			t.Fatalf("admission %s not durably signed and unresolved: state=%s signed=%+v receipt=%+v", admission.ID, saved.State, saved.Signed, saved.Receipt)
 		}
@@ -147,8 +149,8 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 		},
 	}
 
-	a := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger, nil)
-	b := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
+	a := txmanager.New(workOne, chain, scope, obs, logger, nil)
+	b := txmanager.New(workTwo, chain, scope, obs, logger, nil)
 	if err := a.ReconcileOne(ctx, drainA); err != nil {
 		t.Fatalf("worker A reconcile: %v", err)
 	}
@@ -176,8 +178,9 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 
 func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	reader := store.New(pools[0], storage.New(pools[0]))
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	initialWork := newTxStore(pools[0])
+	reader := clientservice.NewStore(pools[0], initialWork, storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, reader), "81")
 	admission := must(reader.Accept(ctx, input))(t)
 	scope := evm.Config{
@@ -231,8 +234,8 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 			return mined != nil
 		},
 	}
-	initial := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger, nil)
-	recovery := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
+	initial := txmanager.New(initialWork, chain, scope, obs, logger, nil)
+	recovery := txmanager.New(newTxStore(pools[1]), chain, scope, obs, logger, nil)
 	reconcile := func(worker *txmanager.Worker, calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -260,13 +263,13 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 			t.Fatalf("transaction identity changed: signed=%+v nonce=%q status=%+v", saved.Signed, assigned, status)
 		}
 		if want == nil {
-			if saved.State != store.StateSubmitted || saved.Receipt != nil || status.Success != nil ||
+			if saved.State != clientservice.StateSubmitted || saved.Receipt != nil || status.Success != nil ||
 				status.DatasetID != input.DatasetID || len(status.PieceIDs) != 0 {
 				t.Fatalf("orphaned outcome still current: state=%s receipt=%+v status=%+v", saved.State, saved.Receipt, status)
 			}
 			return
 		}
-		if saved.State != store.StateConfirmed || saved.Receipt == nil ||
+		if saved.State != clientservice.StateConfirmed || saved.Receipt == nil ||
 			saved.Receipt.BlockHash != want.BlockHash.Hex() || saved.Receipt.BlockNumber != want.BlockNumber ||
 			!bytes.Equal(saved.Receipt.Raw, want.Raw) || status.Success == nil || !*status.Success ||
 			status.DatasetID != input.DatasetID || !slices.Equal(status.PieceIDs, ids) {

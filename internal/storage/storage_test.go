@@ -10,12 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/db"
-	"github.com/filecoin-project/rhizome/internal/piececid"
-	"github.com/filecoin-project/rhizome/internal/testdb"
-	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 var errLostProviderResponse = errors.New("provider applied the request but its response was lost")
@@ -144,9 +143,17 @@ func testPiece(t *testing.T, root byte) string {
 	return piece.String()
 }
 
+func testAssessment(ids ...string) *provider.Policy {
+	policy := new(provider.Policy)
+	for _, id := range ids {
+		policy.AddConfigured(provider.Configured{ID: provider.ID(id), Approved: true})
+	}
+	return policy
+}
+
 func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	if err := db.Migrate(ctx, pools[0]); err != nil {
+	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	left, right := New(pools[0]), New(pools[1])
@@ -164,21 +171,10 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	a := &protectionSP{id: "A", dataset: 21, pulls: make(map[string]PullRequest)}
 	b := &protectionSP{id: "B", dataset: 22, pulls: make(map[string]PullRequest)}
 	c := &protectionSP{id: "C", dataset: 23, pulls: make(map[string]PullRequest)}
-	cfg := Config{Binding: binding, Providers: []Provider{
+	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), Providers: []Provider{
 		{ID: "A", Operations: a, RetrievalURL: "https://a.test/piece"},
 		{ID: "B", Operations: b, RetrievalURL: "https://b.test/piece"},
 		{ID: "C", Operations: c, RetrievalURL: "https://c.test/piece"},
-	}, ClaimFWSS: func(ctx context.Context, tx pgx.Tx, id string, nonce uint64, pieces []string, digest []byte) error {
-		var operation pgtype.UUID
-		if err := operation.Scan(id); err != nil {
-			return err
-		}
-		role := "add"
-		if len(pieces) == 0 {
-			role = "create"
-		}
-		return txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{ChainID: binding.ChainID,
-			FWSS: binding.FWSS, Payer: binding.Payer, Nonce: number(nonce), Role: role, AuthorizationDigest: digest}})
 	}}
 	w, err := NewWorker(left, cfg)
 	if err != nil {
@@ -359,7 +355,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	// With the staging guarantees exhausted and B no longer eligible for
 	// protection, D can still pull directly from a trusted committed copy.
 	d := &protectionSP{id: "D", dataset: 24, pulls: make(map[string]PullRequest)}
-	cfg.Providers[1].Ineligible = true
+	cfg.Assessment = testAssessment("A", "C", "D")
 	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Operations: d, RetrievalURL: "https://d.test/piece"})
 	future, err := NewWorker(right, cfg)
 	if err != nil {
