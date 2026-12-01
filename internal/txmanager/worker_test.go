@@ -56,7 +56,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	requireError(t, err, nil)
 
 	// No request, operation ID, or wake is handed to the fresh worker.
-	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
 
@@ -147,8 +147,8 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 		},
 	}
 
-	a := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger)
-	b := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	a := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger, nil)
+	b := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
 	if err := a.ReconcileOne(ctx, drainA); err != nil {
 		t.Fatalf("worker A reconcile: %v", err)
 	}
@@ -231,8 +231,8 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 			return mined != nil
 		},
 	}
-	initial := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger)
-	recovery := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	initial := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger, nil)
+	recovery := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
 	reconcile := func(worker *txmanager.Worker, calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -336,6 +336,11 @@ func (c *takeoverChain) SenderNonce(context.Context) (uint64, error) {
 func (c *takeoverChain) Sign(_ context.Context, nonce uint64, data []byte, value *big.Int, gas uint64) (evm.Signed, error) {
 	c.step("sign")
 	return c.sign(nonce, data, value, gas), nil
+}
+
+func (c *takeoverChain) SignReplacement(context.Context, []byte, []byte, uint64) (evm.Signed, error) {
+	c.t.Fatal("unexpected replacement signing")
+	return evm.Signed{}, nil
 }
 
 func (c *takeoverChain) Broadcast(ctx context.Context, raw []byte) error {

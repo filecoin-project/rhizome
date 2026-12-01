@@ -18,7 +18,7 @@ func TestBaselineInstall(t *testing.T) {
 	}
 
 	// Force a DDL failure after the admission tables have been created.
-	if _, err := first.Exec(ctx, `CREATE TABLE fulfillment_proofs ()`); err != nil {
+	if _, err := first.Exec(ctx, `CREATE TABLE fulfillment_actions ()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := Migrate(ctx, first); err == nil {
@@ -27,7 +27,7 @@ func TestBaselineInstall(t *testing.T) {
 	if err := Ready(ctx, second); !errors.Is(err, errNotInstalled) {
 		t.Fatalf("readiness after failed installation: %v", err)
 	}
-	if _, err := first.Exec(ctx, `DROP TABLE fulfillment_proofs`); err != nil {
+	if _, err := first.Exec(ctx, `DROP TABLE fulfillment_actions`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -112,6 +112,10 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
+		VALUES ($1, 1, 1, 'hash', '\x01', true)`, requestID); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name                        string
@@ -121,7 +125,7 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 		{"success_with_both", true, true, true, true},
 		{"success_with_dataset_only", true, true, false, false},
 		{"success_with_piece_only", true, false, true, false},
-		{"success_with_neither", true, false, false, false},
+		{"proof_success_without_membership_ids", true, false, false, true},
 		{"revert_with_both", false, true, true, false},
 		{"revert_with_dataset_only", false, true, false, false},
 		{"revert_with_piece_only", false, false, true, false},
@@ -132,8 +136,8 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 			if tc.hasIDs {
 				pieces = []string{"1"}
 			}
-			_, err := pool.Exec(ctx, `INSERT INTO tx_receipts (request_id, block_hash, block_number, success, dataset_id, piece_ids)
-				VALUES ($1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
+			_, err := pool.Exec(ctx, `INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids)
+				VALUES ($1, 1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
 			if tc.wantValid {
 				if err != nil {
 					t.Fatal(err)

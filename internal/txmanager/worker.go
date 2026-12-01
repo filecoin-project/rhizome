@@ -10,8 +10,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/fulfillmentstore/proofwake"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/jackc/pgx/v5/pgtype"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -26,8 +28,18 @@ type transactionChain interface {
 	Canonical(ctx context.Context, blockNumber uint64, blockHash common.Hash) (bool, error)
 	SenderNonce(ctx context.Context) (uint64, error)
 	Sign(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64) (evm.Signed, error)
+	SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (evm.Signed, error)
 	Broadcast(ctx context.Context, raw []byte) error
 	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value *big.Int) (*evm.Inclusion, error)
+}
+
+// ProofPolicy interprets retained Proving actions. All calls run outside
+// database transactions; the executor owns the signed attempts and nonce.
+type ProofPolicy interface {
+	ProofScope() string
+	CheckProof(context.Context, pgtype.UUID, Call) (valid bool, err error)
+	ProofReceipt(context.Context, pgtype.UUID, Call, common.Hash, bool) (*evm.Inclusion, error)
+	ProofCancellation(context.Context, pgtype.UUID, Call) (data []byte, gas uint64, err error)
 }
 
 type Worker struct {
@@ -36,10 +48,11 @@ type Worker struct {
 	scope  evm.Config
 	obs    *telemetry.Instruments
 	logger *slog.Logger
+	proof  ProofPolicy
 }
 
-func New(db *Store, chain transactionChain, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
-	return &Worker{db: db, chain: chain, scope: scope, obs: obs, logger: logger}
+func New(db *Store, chain transactionChain, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger, proof ProofPolicy) *Worker {
+	return &Worker{db: db, chain: chain, scope: scope, obs: obs, logger: logger, proof: proof}
 }
 
 // Run stops making new claims on claimCtx cancellation; already claimed work
@@ -83,8 +96,12 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 // claim errors (including ErrNotFound); the worker handles execution retries.
 func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
 	ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+	var proofScope string
+	if a.proof != nil {
+		proofScope = a.proof.ProofScope()
+	}
 	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: a.scope.ChainID.String(),
-		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex())})
+		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex()), proofScope: proofScope})
 	cancel()
 	if err != nil {
 		return err
@@ -140,21 +157,62 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.db.validateReceiptBranch(ctx, claim, recheckAfter)
 	}
 
-	var raw []byte
-	if claim.Signed == nil {
-		var err error
-		raw, err = a.signAndSave(ctx, &claim, value)
-		if err != nil {
-			return err
-		}
-	} else {
-		found, err := a.reconcileReceipt(ctx, &claim, value)
+	if claim.issued {
+		found, err := a.reconcileReceipts(ctx, claim, value)
 		if err != nil || found {
 			return err
 		}
-		raw = claim.Signed.Raw
 	}
 
+	if claim.replacement != nil {
+		if err := a.db.issue(ctx, claim, true); err != nil {
+			return err
+		}
+		return a.broadcast(ctx, claim, claim.replacement.Raw)
+	}
+
+	isProof := claim.caller == proofwake.Module
+	if isProof {
+		valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			if claim.issued {
+				return a.cancelObsoleteProof(ctx, claim)
+			}
+			return a.db.stopBeforeIssue(ctx, claim)
+		}
+	}
+	if claim.Signed == nil {
+		signed, err := a.sign(ctx, claim, value)
+		if err != nil {
+			return err
+		}
+		if isProof {
+			// Signing may take time inside the original inclusion window.
+			valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return a.db.stopBeforeIssue(ctx, claim)
+			}
+		}
+		// First proof bytes become durable only at the final fence. An
+		// unissued obsolete action may release its nonce and hash identity.
+		if err := a.db.issueFirst(ctx, claim, signed); err != nil {
+			return err
+		}
+		return a.broadcast(ctx, claim, signed.Raw)
+	}
+	if err := a.db.issue(ctx, claim, false); err != nil {
+		return err
+	}
+	return a.broadcast(ctx, claim, claim.Signed.Raw)
+}
+
+func (a *Worker) broadcast(ctx context.Context, claim Claim, raw []byte) error {
 	broadcastCtx, done := a.obs.StartStep(ctx, "broadcast_transaction")
 	err := a.chain.Broadcast(broadcastCtx, raw)
 	done(err)
@@ -164,7 +222,22 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	return a.db.MarkSubmitted(ctx, claim, retryDelay)
 }
 
-func (a *Worker) signAndSave(ctx context.Context, claim *Claim, value *big.Int) (_ []byte, err error) {
+func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
+	data, gas, err := a.proof.ProofCancellation(ctx, claim.operationID, claim.Call)
+	if err != nil {
+		return err
+	}
+	signed, err := a.chain.SignReplacement(ctx, claim.Signed.Raw, data, gas)
+	if err != nil {
+		return err
+	}
+	if err := a.db.issueCancellation(ctx, claim, SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}); err != nil {
+		return err
+	}
+	return a.broadcast(ctx, claim, signed.Raw)
+}
+
+func (a *Worker) sign(ctx context.Context, claim Claim, value *big.Int) (_ SignedTx, err error) {
 	signingCtx, done := a.obs.StartStep(ctx, "sign_transaction")
 	defer func() { done(err) }()
 	var assigned uint64
@@ -173,45 +246,59 @@ func (a *Worker) signAndSave(ctx context.Context, claim *Claim, value *big.Int) 
 	} else {
 		next, err := a.chain.SenderNonce(signingCtx)
 		if err != nil {
-			return nil, err
+			return SignedTx{}, err
 		}
-		assigned, err = a.db.ReserveNonce(signingCtx, *claim, next)
+		assigned, err = a.db.ReserveNonce(signingCtx, claim, next)
 		if err != nil {
-			return nil, err
+			return SignedTx{}, err
 		}
 	}
 
 	tx, err := a.chain.Sign(signingCtx, assigned, claim.Call.Data, value, claim.Call.GasLimit)
 	if err != nil {
-		return nil, err
+		return SignedTx{}, err
 	}
-	if err := a.db.SaveSigned(signingCtx, *claim, SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}); err != nil {
-		return nil, err
-	}
-	return tx.Raw, nil
+	return SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}, nil
 }
 
-func (a *Worker) reconcileReceipt(ctx context.Context, claim *Claim, value *big.Int) (bool, error) {
+func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim, value *big.Int) (found bool, err error) {
 	receiptCtx, done := a.obs.StartStep(ctx, "reconcile_receipt")
-	receipt, err := a.chain.Receipt(receiptCtx, common.HexToHash(claim.Signed.Hash), claim.Call.Data, value)
-	if err != nil || receipt == nil {
-		done(err)
-		return false, err
+	defer func() { done(err) }()
+	signed := claim.Signed
+	hash := common.HexToHash(signed.Hash)
+	isProof := claim.caller == proofwake.Module
+	var included *evm.Inclusion
+	var originalErr error
+	if isProof {
+		included, originalErr = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, hash, false)
+	} else {
+		included, originalErr = a.chain.Receipt(receiptCtx, hash, claim.Call.Data, value)
 	}
-
-	result := Receipt{BlockHash: receipt.BlockHash.Hex(), BlockNumber: receipt.BlockNumber, Success: receipt.Success, Raw: receipt.Raw}
-	if receipt.Success {
-		result.DatasetID = receipt.DataSetID.String()
-		result.PieceIDs = make([]string, len(receipt.PieceIDs))
-		for i, id := range receipt.PieceIDs {
+	if originalErr != nil || included == nil {
+		if claim.replacement == nil {
+			return false, originalErr
+		}
+		// A canonical cancellation also rules out original inclusion at
+		// this nonce, even if interpreting the original receipt failed.
+		signed = claim.replacement
+		included, err = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, common.HexToHash(signed.Hash), true)
+		if err != nil || included == nil {
+			return false, errors.Join(originalErr, err)
+		}
+	}
+	result := Receipt{TxHash: signed.Hash, BlockHash: included.BlockHash.Hex(), BlockNumber: included.BlockNumber,
+		Success: included.Success, Raw: included.Raw}
+	if result.Success && !isProof {
+		result.DatasetID = included.DataSetID.String()
+		result.PieceIDs = make([]string, len(included.PieceIDs))
+		for i, id := range included.PieceIDs {
 			result.PieceIDs[i] = id.String()
 		}
 	}
-
-	err = a.db.RecordReceipt(receiptCtx, *claim, result, recheckAfter)
-	done(err)
+	err = a.db.RecordReceipt(receiptCtx, claim, result, recheckAfter)
 	if err == nil {
-		a.logger.InfoContext(ctx, "transaction outcome", "operation_id", claim.ID, "tx_hash", claim.Signed.Hash, "success", result.Success)
+		a.logger.InfoContext(ctx, "transaction outcome", "operation_id", claim.ID, "tx_hash", signed.Hash, "success", result.Success,
+			"cancellation", signed == claim.replacement)
 	}
 	return true, err
 }

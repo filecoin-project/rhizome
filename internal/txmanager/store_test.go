@@ -152,7 +152,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, err, senderlane.ErrBusy)
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
 
-	receipt := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: math.MaxUint64 - 1, Success: true,
+	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: math.MaxUint64 - 1, Success: true,
 		DatasetID: "21", PieceIDs: []string{"500", "501", "502"}, Raw: []byte("attributed receipt")}
 	wrongRoute := receipt
 	wrongRoute.DatasetID = "22"
@@ -257,7 +257,7 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	}
 	assertStatus("", false)
 
-	receipt := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
+	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
 		DatasetID: "21", PieceIDs: []string{"1", "2", "3"}}
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, 0), nil)
 	assertStatus("21", true)

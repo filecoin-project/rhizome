@@ -7,75 +7,212 @@ package fulfillment
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const acquireLease = `-- name: AcquireLease :one
-INSERT INTO fulfillment_leases AS l (scope, generation, lease_until)
-VALUES ($1, 1, clock_timestamp() + ($2::bigint * interval '1 microsecond'))
-ON CONFLICT (scope) DO UPDATE SET generation = l.generation + 1,
-    lease_until = clock_timestamp() + ($2::bigint * interval '1 microsecond')
-WHERE l.lease_until <= clock_timestamp()
-RETURNING generation
+const addOutcomeHint = `-- name: AddOutcomeHint :exec
+INSERT INTO fulfillment_outcome_hints (dataset_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING
 `
 
-type AcquireLeaseParams struct {
-	Scope string
-	TtlUs int64
+type AddOutcomeHintParams struct {
+	DatasetID pgtype.UUID
+	ActionID  pgtype.UUID
 }
 
-func (q *Queries) AcquireLease(ctx context.Context, arg AcquireLeaseParams) (int64, error) {
-	row := q.db.QueryRow(ctx, acquireLease, arg.Scope, arg.TtlUs)
-	var generation int64
-	err := row.Scan(&generation)
-	return generation, err
+func (q *Queries) AddOutcomeHint(ctx context.Context, arg AddOutcomeHintParams) error {
+	_, err := q.db.Exec(ctx, addOutcomeHint, arg.DatasetID, arg.ActionID)
+	return err
 }
 
-const insertRecord = `-- name: InsertRecord :one
-INSERT INTO fulfillment_records (scope, key, revision, value)
-VALUES ($1, $2, 1, $3) ON CONFLICT (scope, key) DO NOTHING RETURNING revision
+const applyOutcome = `-- name: ApplyOutcome :exec
+UPDATE fulfillment_actions SET
+    resolved_at = CASE WHEN $1::boolean THEN coalesce(resolved_at, clock_timestamp()) ELSE resolved_at END,
+    awaiting_outcome = NOT $1::boolean,
+    applied_revision = $2::bigint, applied_success = $3::boolean
+WHERE id = $4
 `
 
-type InsertRecordParams struct {
-	Scope string
-	Key   string
-	Value []byte
-}
-
-func (q *Queries) InsertRecord(ctx context.Context, arg InsertRecordParams) (int64, error) {
-	row := q.db.QueryRow(ctx, insertRecord, arg.Scope, arg.Key, arg.Value)
-	var revision int64
-	err := row.Scan(&revision)
-	return revision, err
-}
-
-const listRecords = `-- name: ListRecords :many
-SELECT key, revision, value FROM fulfillment_records
-WHERE scope = $1 AND key LIKE $2::text ESCAPE '!'
-ORDER BY key LIMIT $3
-`
-
-type ListRecordsParams struct {
-	Scope      string
-	Pattern    string
-	MaxRecords int32
-}
-
-type ListRecordsRow struct {
-	Key      string
+type ApplyOutcomeParams struct {
+	Resolved bool
 	Revision int64
-	Value    []byte
+	Success  bool
+	ID       pgtype.UUID
 }
 
-func (q *Queries) ListRecords(ctx context.Context, arg ListRecordsParams) ([]ListRecordsRow, error) {
-	rows, err := q.db.Query(ctx, listRecords, arg.Scope, arg.Pattern, arg.MaxRecords)
+func (q *Queries) ApplyOutcome(ctx context.Context, arg ApplyOutcomeParams) error {
+	_, err := q.db.Exec(ctx, applyOutcome,
+		arg.Resolved,
+		arg.Revision,
+		arg.Success,
+		arg.ID,
+	)
+	return err
+}
+
+const claimDataset = `-- name: ClaimDataset :one
+WITH due AS (
+    SELECT w.id FROM fulfillment_dataset_work w
+    WHERE w.scope = $1 AND w.claim_at <= statement_timestamp()
+    ORDER BY w.claim_at, w.id LIMIT 1 FOR UPDATE SKIP LOCKED
+), claimed AS (
+    UPDATE fulfillment_dataset_work AS w SET generation = w.generation + 1,
+        lease_until = clock_timestamp() + ($2::bigint * interval '1 microsecond'),
+        due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
+    FROM due WHERE w.id = due.id RETURNING w.id, w.generation
+)
+SELECT c.id, c.generation, d.dataset FROM claimed c JOIN fulfillment_datasets d ON d.id = c.id
+`
+
+type ClaimDatasetParams struct {
+	Scope   string
+	LeaseUs int64
+}
+
+type ClaimDatasetRow struct {
+	ID         pgtype.UUID
+	Generation int64
+	Dataset    pgtype.Numeric
+}
+
+func (q *Queries) ClaimDataset(ctx context.Context, arg ClaimDatasetParams) (ClaimDatasetRow, error) {
+	row := q.db.QueryRow(ctx, claimDataset, arg.Scope, arg.LeaseUs)
+	var i ClaimDatasetRow
+	err := row.Scan(&i.ID, &i.Generation, &i.Dataset)
+	return i, err
+}
+
+const fenceDataset = `-- name: FenceDataset :one
+WITH locked AS MATERIALIZED (
+    SELECT generation, lease_until FROM fulfillment_dataset_work WHERE id = $2 FOR NO KEY UPDATE
+)
+SELECT (generation = $1::bigint AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked
+`
+
+type FenceDatasetParams struct {
+	Generation int64
+	ID         pgtype.UUID
+}
+
+func (q *Queries) FenceDataset(ctx context.Context, arg FenceDatasetParams) (bool, error) {
+	row := q.db.QueryRow(ctx, fenceDataset, arg.Generation, arg.ID)
+	var current_lease bool
+	err := row.Scan(&current_lease)
+	return current_lease, err
+}
+
+const finishDataset = `-- name: FinishDataset :exec
+UPDATE fulfillment_dataset_work SET lease_until = NULL,
+    due_at = least(due_at, CASE WHEN $1::bigint >= 0
+        THEN clock_timestamp() + ($1::bigint * interval '1 microsecond') END)
+WHERE id = $2
+`
+
+type FinishDatasetParams struct {
+	DelayUs int64
+	ID      pgtype.UUID
+}
+
+func (q *Queries) FinishDataset(ctx context.Context, arg FinishDatasetParams) error {
+	_, err := q.db.Exec(ctx, finishDataset, arg.DelayUs, arg.ID)
+	return err
+}
+
+const getAction = `-- name: GetAction :one
+SELECT a.semantic_key, a.expected, d.dataset
+FROM fulfillment_actions a JOIN fulfillment_datasets d ON d.id = a.dataset_id
+WHERE a.id = $1 AND d.scope = $2
+`
+
+type GetActionParams struct {
+	ID    pgtype.UUID
+	Scope string
+}
+
+type GetActionRow struct {
+	SemanticKey string
+	Expected    []byte
+	Dataset     pgtype.Numeric
+}
+
+func (q *Queries) GetAction(ctx context.Context, arg GetActionParams) (GetActionRow, error) {
+	row := q.db.QueryRow(ctx, getAction, arg.ID, arg.Scope)
+	var i GetActionRow
+	err := row.Scan(&i.SemanticKey, &i.Expected, &i.Dataset)
+	return i, err
+}
+
+const hasOutcomeHint = `-- name: HasOutcomeHint :one
+SELECT EXISTS (SELECT 1 FROM fulfillment_outcome_hints WHERE dataset_id = $1)::boolean
+`
+
+func (q *Queries) HasOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasOutcomeHint, datasetID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const hasOutstandingAction = `-- name: HasOutstandingAction :one
+SELECT EXISTS (SELECT 1 FROM fulfillment_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean
+`
+
+func (q *Queries) HasOutstandingAction(ctx context.Context, datasetID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasOutstandingAction, datasetID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const insertAction = `-- name: InsertAction :one
+INSERT INTO fulfillment_actions (id, dataset_id, semantic_key, expected, is_proof)
+VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING id
+`
+
+type InsertActionParams struct {
+	DatasetID   pgtype.UUID
+	SemanticKey string
+	Expected    []byte
+	IsProof     bool
+}
+
+func (q *Queries) InsertAction(ctx context.Context, arg InsertActionParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, insertAction,
+		arg.DatasetID,
+		arg.SemanticKey,
+		arg.Expected,
+		arg.IsProof,
+	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const latestAppliedProofs = `-- name: LatestAppliedProofs :many
+SELECT d.dataset, proof.id, proof.applied_revision FROM fulfillment_datasets d
+JOIN LATERAL (
+    SELECT a.id, a.applied_revision FROM fulfillment_actions a WHERE a.dataset_id = d.id AND a.is_proof AND a.applied_success
+    ORDER BY a.created_at DESC, a.id LIMIT 1
+) AS proof ON true
+WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128
+`
+
+type LatestAppliedProofsRow struct {
+	Dataset         pgtype.Numeric
+	ID              pgtype.UUID
+	AppliedRevision int64
+}
+
+func (q *Queries) LatestAppliedProofs(ctx context.Context, scope string) ([]LatestAppliedProofsRow, error) {
+	rows, err := q.db.Query(ctx, latestAppliedProofs, scope)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListRecordsRow
+	var items []LatestAppliedProofsRow
 	for rows.Next() {
-		var i ListRecordsRow
-		if err := rows.Scan(&i.Key, &i.Revision, &i.Value); err != nil {
+		var i LatestAppliedProofsRow
+		if err := rows.Scan(&i.Dataset, &i.ID, &i.AppliedRevision); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -86,124 +223,70 @@ func (q *Queries) ListRecords(ctx context.Context, arg ListRecordsParams) ([]Lis
 	return items, nil
 }
 
-const loadRecord = `-- name: LoadRecord :one
-SELECT revision, value FROM fulfillment_records WHERE scope = $1 AND key = $2
+const lockDataset = `-- name: LockDataset :one
+SELECT id FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE
 `
 
-type LoadRecordParams struct {
-	Scope string
-	Key   string
+func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockDataset, id)
+	err := row.Scan(&id)
+	return id, err
 }
 
-type LoadRecordRow struct {
-	Revision int64
-	Value    []byte
+const nextOutcomeHint = `-- name: NextOutcomeHint :one
+SELECT h.action_id FROM fulfillment_outcome_hints h
+JOIN fulfillment_actions a ON a.id = h.action_id AND a.dataset_id = h.dataset_id
+WHERE h.dataset_id = $1 ORDER BY a.created_at, h.action_id LIMIT 1 FOR NO KEY UPDATE OF a
+`
+
+func (q *Queries) NextOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, nextOutcomeHint, datasetID)
+	var action_id pgtype.UUID
+	err := row.Scan(&action_id)
+	return action_id, err
 }
 
-func (q *Queries) LoadRecord(ctx context.Context, arg LoadRecordParams) (LoadRecordRow, error) {
-	row := q.db.QueryRow(ctx, loadRecord, arg.Scope, arg.Key)
-	var i LoadRecordRow
-	err := row.Scan(&i.Revision, &i.Value)
-	return i, err
-}
-
-const lockLease = `-- name: LockLease :one
-WITH locked AS MATERIALIZED (
-    SELECT generation, lease_until FROM fulfillment_leases WHERE scope = $2 FOR UPDATE
+const registerDataset = `-- name: RegisterDataset :exec
+WITH dataset AS (
+    INSERT INTO fulfillment_datasets (scope, dataset)
+    VALUES ($1, $2::numeric)
+    ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
-SELECT (generation = $1 AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked
+INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
 `
 
-type LockLeaseParams struct {
-	Generation int64
-	Scope      string
+type RegisterDatasetParams struct {
+	Scope   string
+	Dataset pgtype.Numeric
 }
 
-func (q *Queries) LockLease(ctx context.Context, arg LockLeaseParams) (bool, error) {
-	row := q.db.QueryRow(ctx, lockLease, arg.Generation, arg.Scope)
-	var current_lease bool
-	err := row.Scan(&current_lease)
-	return current_lease, err
-}
-
-const nextRecord = `-- name: NextRecord :one
-SELECT key, revision, value FROM fulfillment_records
-WHERE scope = $1 AND key >= $2 AND key > $3
-    AND key LIKE $4::text ESCAPE '!'
-ORDER BY key LIMIT 1
-`
-
-type NextRecordParams struct {
-	Scope    string
-	Prefix   string
-	AfterKey string
-	Pattern  string
-}
-
-type NextRecordRow struct {
-	Key      string
-	Revision int64
-	Value    []byte
-}
-
-func (q *Queries) NextRecord(ctx context.Context, arg NextRecordParams) (NextRecordRow, error) {
-	row := q.db.QueryRow(ctx, nextRecord,
-		arg.Scope,
-		arg.Prefix,
-		arg.AfterKey,
-		arg.Pattern,
-	)
-	var i NextRecordRow
-	err := row.Scan(&i.Key, &i.Revision, &i.Value)
-	return i, err
-}
-
-const releaseLease = `-- name: ReleaseLease :exec
-UPDATE fulfillment_leases SET lease_until = '-infinity' WHERE scope = $1
-`
-
-func (q *Queries) ReleaseLease(ctx context.Context, scope string) error {
-	_, err := q.db.Exec(ctx, releaseLease, scope)
+func (q *Queries) RegisterDataset(ctx context.Context, arg RegisterDatasetParams) error {
+	_, err := q.db.Exec(ctx, registerDataset, arg.Scope, arg.Dataset)
 	return err
 }
 
-const renewLease = `-- name: RenewLease :exec
-UPDATE fulfillment_leases
-SET lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond')
-WHERE scope = $2
+const removeOutcomeHint = `-- name: RemoveOutcomeHint :exec
+DELETE FROM fulfillment_outcome_hints WHERE dataset_id = $1 AND action_id = $2
 `
 
-type RenewLeaseParams struct {
-	TtlUs int64
-	Scope string
+type RemoveOutcomeHintParams struct {
+	DatasetID pgtype.UUID
+	ActionID  pgtype.UUID
 }
 
-func (q *Queries) RenewLease(ctx context.Context, arg RenewLeaseParams) error {
-	_, err := q.db.Exec(ctx, renewLease, arg.TtlUs, arg.Scope)
+func (q *Queries) RemoveOutcomeHint(ctx context.Context, arg RemoveOutcomeHintParams) error {
+	_, err := q.db.Exec(ctx, removeOutcomeHint, arg.DatasetID, arg.ActionID)
 	return err
 }
 
-const updateRecord = `-- name: UpdateRecord :one
-UPDATE fulfillment_records SET revision = revision + 1, value = $1
-WHERE scope = $2 AND key = $3 AND revision = $4
-RETURNING revision
+const wakeDataset = `-- name: WakeDataset :execrows
+UPDATE fulfillment_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE id = $1
 `
 
-type UpdateRecordParams struct {
-	Value            []byte
-	Scope            string
-	Key              string
-	ExpectedRevision int64
-}
-
-func (q *Queries) UpdateRecord(ctx context.Context, arg UpdateRecordParams) (int64, error) {
-	row := q.db.QueryRow(ctx, updateRecord,
-		arg.Value,
-		arg.Scope,
-		arg.Key,
-		arg.ExpectedRevision,
-	)
-	var revision int64
-	err := row.Scan(&revision)
-	return revision, err
+func (q *Queries) WakeDataset(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, wakeDataset, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

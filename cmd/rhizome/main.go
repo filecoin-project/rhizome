@@ -157,9 +157,9 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	proofWorker := fulfillment.New(workDB, admissions, chain, prover, cfg.chain, obs, logger)
 	transactions := txmanager.NewStore(pool)
-	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger)
+	proofWorker := fulfillment.New(workDB, admissions, transactions, prover, cfg.chain, obs, logger)
+	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger, proofWorker)
 	return serveHTTP(ctx, cfg, pool, api, worker, proofWorker, admissions, storageDB, protection, obs, logger)
 }
 

@@ -13,7 +13,7 @@ import (
 
 const consumeLane = `-- name: ConsumeLane :exec
 UPDATE senders SET next_nonce = greatest(next_nonce, $1::numeric + 1),
-    holder_kind = NULL, holder_id = NULL
+    holder_id = NULL
 WHERE chain_id = $2::text::numeric AND sender = $3
 `
 
@@ -44,7 +44,7 @@ func (q *Queries) EnsureLane(ctx context.Context, arg EnsureLaneParams) error {
 }
 
 const lockLane = `-- name: LockLane :one
-SELECT next_nonce AS nonce_floor, holder_kind, holder_id
+SELECT next_nonce AS nonce_floor, holder_id
 FROM senders WHERE chain_id = $1::text::numeric AND sender = $2
 FOR NO KEY UPDATE
 `
@@ -56,7 +56,6 @@ type LockLaneParams struct {
 
 type LockLaneRow struct {
 	NonceFloor pgtype.Numeric
-	HolderKind pgtype.Text
 	HolderID   pgtype.UUID
 }
 
@@ -64,12 +63,12 @@ type LockLaneRow struct {
 func (q *Queries) LockLane(ctx context.Context, arg LockLaneParams) (LockLaneRow, error) {
 	row := q.db.QueryRow(ctx, lockLane, arg.ChainID, arg.Sender)
 	var i LockLaneRow
-	err := row.Scan(&i.NonceFloor, &i.HolderKind, &i.HolderID)
+	err := row.Scan(&i.NonceFloor, &i.HolderID)
 	return i, err
 }
 
 const releaseLane = `-- name: ReleaseLane :exec
-UPDATE senders SET holder_kind = NULL, holder_id = NULL
+UPDATE senders SET holder_id = NULL
 WHERE chain_id = $1::text::numeric AND sender = $2
 `
 
@@ -84,23 +83,17 @@ func (q *Queries) ReleaseLane(ctx context.Context, arg ReleaseLaneParams) error 
 }
 
 const reserveLane = `-- name: ReserveLane :exec
-UPDATE senders SET holder_kind = $1, holder_id = $2
-WHERE chain_id = $3::text::numeric AND sender = $4
+UPDATE senders SET holder_id = $1
+WHERE chain_id = $2::text::numeric AND sender = $3
 `
 
 type ReserveLaneParams struct {
-	HolderKind pgtype.Text
-	HolderID   pgtype.UUID
-	ChainID    string
-	Sender     string
+	HolderID pgtype.UUID
+	ChainID  string
+	Sender   string
 }
 
 func (q *Queries) ReserveLane(ctx context.Context, arg ReserveLaneParams) error {
-	_, err := q.db.Exec(ctx, reserveLane,
-		arg.HolderKind,
-		arg.HolderID,
-		arg.ChainID,
-		arg.Sender,
-	)
+	_, err := q.db.Exec(ctx, reserveLane, arg.HolderID, arg.ChainID, arg.Sender)
 	return err
 }

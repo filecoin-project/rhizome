@@ -1,44 +1,79 @@
--- name: AcquireLease :one
-INSERT INTO fulfillment_leases AS l (scope, generation, lease_until)
-VALUES (sqlc.arg(scope), 1, clock_timestamp() + (sqlc.arg(ttl_us)::bigint * interval '1 microsecond'))
-ON CONFLICT (scope) DO UPDATE SET generation = l.generation + 1,
-    lease_until = clock_timestamp() + (sqlc.arg(ttl_us)::bigint * interval '1 microsecond')
-WHERE l.lease_until <= clock_timestamp()
-RETURNING generation;
-
--- name: RenewLease :exec
-UPDATE fulfillment_leases
-SET lease_until = clock_timestamp() + (sqlc.arg(ttl_us)::bigint * interval '1 microsecond')
-WHERE scope = sqlc.arg(scope);
-
--- name: ReleaseLease :exec
-UPDATE fulfillment_leases SET lease_until = '-infinity' WHERE scope = $1;
-
--- name: LockLease :one
-WITH locked AS MATERIALIZED (
-    SELECT generation, lease_until FROM fulfillment_leases WHERE scope = sqlc.arg(scope) FOR UPDATE
+-- name: RegisterDataset :exec
+WITH dataset AS (
+    INSERT INTO fulfillment_datasets (scope, dataset)
+    VALUES (sqlc.arg(scope), sqlc.arg(dataset)::numeric)
+    ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
-SELECT (generation = sqlc.arg(generation) AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked;
+INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset;
 
--- name: LoadRecord :one
-SELECT revision, value FROM fulfillment_records WHERE scope = $1 AND key = $2;
+-- name: ClaimDataset :one
+WITH due AS (
+    SELECT w.id FROM fulfillment_dataset_work w
+    WHERE w.scope = sqlc.arg(scope) AND w.claim_at <= statement_timestamp()
+    ORDER BY w.claim_at, w.id LIMIT 1 FOR UPDATE SKIP LOCKED
+), claimed AS (
+    UPDATE fulfillment_dataset_work AS w SET generation = w.generation + 1,
+        lease_until = clock_timestamp() + (sqlc.arg(lease_us)::bigint * interval '1 microsecond'),
+        due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
+    FROM due WHERE w.id = due.id RETURNING w.id, w.generation
+)
+SELECT c.id, c.generation, d.dataset FROM claimed c JOIN fulfillment_datasets d ON d.id = c.id;
 
--- name: ListRecords :many
-SELECT key, revision, value FROM fulfillment_records
-WHERE scope = sqlc.arg(scope) AND key LIKE sqlc.arg(pattern)::text ESCAPE '!'
-ORDER BY key LIMIT sqlc.arg(max_records);
+-- name: LockDataset :one
+SELECT id FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE;
 
--- name: NextRecord :one
-SELECT key, revision, value FROM fulfillment_records
-WHERE scope = sqlc.arg(scope) AND key >= sqlc.arg(prefix) AND key > sqlc.arg(after_key)
-    AND key LIKE sqlc.arg(pattern)::text ESCAPE '!'
-ORDER BY key LIMIT 1;
+-- name: FenceDataset :one
+WITH locked AS MATERIALIZED (
+    SELECT generation, lease_until FROM fulfillment_dataset_work WHERE id = sqlc.arg(id) FOR NO KEY UPDATE
+)
+SELECT (generation = sqlc.arg(generation)::bigint AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked;
 
--- name: InsertRecord :one
-INSERT INTO fulfillment_records (scope, key, revision, value)
-VALUES ($1, $2, 1, $3) ON CONFLICT (scope, key) DO NOTHING RETURNING revision;
+-- name: FinishDataset :exec
+UPDATE fulfillment_dataset_work SET lease_until = NULL,
+    due_at = least(due_at, CASE WHEN sqlc.arg(delay_us)::bigint >= 0
+        THEN clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond') END)
+WHERE id = sqlc.arg(id);
 
--- name: UpdateRecord :one
-UPDATE fulfillment_records SET revision = revision + 1, value = sqlc.arg(value)
-WHERE scope = sqlc.arg(scope) AND key = sqlc.arg(key) AND revision = sqlc.arg(expected_revision)
-RETURNING revision;
+-- name: WakeDataset :execrows
+UPDATE fulfillment_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE id = $1;
+
+-- name: AddOutcomeHint :exec
+INSERT INTO fulfillment_outcome_hints (dataset_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING;
+
+-- name: NextOutcomeHint :one
+SELECT h.action_id FROM fulfillment_outcome_hints h
+JOIN fulfillment_actions a ON a.id = h.action_id AND a.dataset_id = h.dataset_id
+WHERE h.dataset_id = $1 ORDER BY a.created_at, h.action_id LIMIT 1 FOR NO KEY UPDATE OF a;
+
+-- name: HasOutcomeHint :one
+SELECT EXISTS (SELECT 1 FROM fulfillment_outcome_hints WHERE dataset_id = $1)::boolean;
+
+-- name: RemoveOutcomeHint :exec
+DELETE FROM fulfillment_outcome_hints WHERE dataset_id = $1 AND action_id = $2;
+
+-- name: HasOutstandingAction :one
+SELECT EXISTS (SELECT 1 FROM fulfillment_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean;
+
+-- name: GetAction :one
+SELECT a.semantic_key, a.expected, d.dataset
+FROM fulfillment_actions a JOIN fulfillment_datasets d ON d.id = a.dataset_id
+WHERE a.id = sqlc.arg(id) AND d.scope = sqlc.arg(scope);
+
+-- name: InsertAction :one
+INSERT INTO fulfillment_actions (id, dataset_id, semantic_key, expected, is_proof)
+VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING id;
+
+-- name: ApplyOutcome :exec
+UPDATE fulfillment_actions SET
+    resolved_at = CASE WHEN sqlc.arg(resolved)::boolean THEN coalesce(resolved_at, clock_timestamp()) ELSE resolved_at END,
+    awaiting_outcome = NOT sqlc.arg(resolved)::boolean,
+    applied_revision = sqlc.arg(revision)::bigint, applied_success = sqlc.arg(success)::boolean
+WHERE id = sqlc.arg(id);
+
+-- name: LatestAppliedProofs :many
+SELECT d.dataset, proof.id, proof.applied_revision FROM fulfillment_datasets d
+JOIN LATERAL (
+    SELECT a.id, a.applied_revision FROM fulfillment_actions a WHERE a.dataset_id = d.id AND a.is_proof AND a.applied_success
+    ORDER BY a.created_at DESC, a.id LIMIT 1
+) AS proof ON true
+WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128;

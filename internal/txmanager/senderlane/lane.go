@@ -19,18 +19,6 @@ var (
 	ErrExhausted = errors.New("sender nonce exhausted")
 )
 
-type Kind string
-
-const (
-	Admission Kind = "admission"
-	Proof     Kind = "proof"
-)
-
-type Owner struct {
-	Kind Kind
-	ID   pgtype.UUID
-}
-
 // Ensure installs a lane key that work records can reference without reserving it.
 func Ensure(ctx context.Context, tx pgx.Tx, chainID, address string) error {
 	return sender.New(tx).EnsureLane(ctx, sender.EnsureLaneParams{ChainID: chainID, Sender: address})
@@ -43,7 +31,7 @@ type Locked struct {
 	queries         sender.Queries
 	chainID, sender string
 	floor           uint64
-	owner           Owner
+	owner           pgtype.UUID
 }
 
 func Lock(ctx context.Context, tx pgx.Tx, chainID, address string) (*Locked, error) {
@@ -52,7 +40,7 @@ func Lock(ctx context.Context, tx pgx.Tx, chainID, address string) (*Locked, err
 	if err != nil {
 		return nil, err
 	}
-	lane.owner.ID = row.HolderID
+	lane.owner = row.HolderID
 	if row.NonceFloor.Valid {
 		n, err := db.NumericToUint64(row.NonceFloor)
 		if err != nil {
@@ -60,25 +48,21 @@ func Lock(ctx context.Context, tx pgx.Tx, chainID, address string) (*Locked, err
 		}
 		lane.floor = n
 	}
-	if row.HolderKind.Valid {
-		lane.owner.Kind = Kind(row.HolderKind.String)
-	}
 	return &lane, nil
 }
 
 // Reserve assigns a fresh nonce. Work that already has an assigned nonce
 // replays that assignment without trying to acquire the lane again.
-func (l *Locked) Reserve(ctx context.Context, owner Owner, chainNext uint64) (uint64, error) {
-	if l.owner.ID.Valid {
+func (l *Locked) Reserve(ctx context.Context, owner pgtype.UUID, chainNext uint64) (uint64, error) {
+	if l.owner.Valid {
 		return 0, ErrBusy
 	}
 	nonce := max(chainNext, l.floor)
 	if nonce == math.MaxUint64 {
 		return nonce, ErrExhausted
 	}
-	kind := pgtype.Text{String: string(owner.Kind), Valid: true}
 	err := l.queries.ReserveLane(ctx, sender.ReserveLaneParams{
-		ChainID: l.chainID, Sender: l.sender, HolderKind: kind, HolderID: owner.ID,
+		ChainID: l.chainID, Sender: l.sender, HolderID: owner,
 	})
 	if err == nil {
 		l.owner = owner
@@ -89,7 +73,7 @@ func (l *Locked) Reserve(ctx context.Context, owner Owner, chainNext uint64) (ui
 // Consume retires an included owner's reservation and records the next nonce
 // floor. A historical attempt can be included again after a reorg, but it
 // already advanced the floor and must not clear the current holder.
-func (l *Locked) Consume(ctx context.Context, owner Owner, nonce pgtype.Numeric) error {
+func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce pgtype.Numeric) error {
 	if l.owner != owner {
 		return nil
 	}
@@ -99,21 +83,21 @@ func (l *Locked) Consume(ctx context.Context, owner Owner, nonce pgtype.Numeric)
 	}
 	err = l.queries.ConsumeLane(ctx, sender.ConsumeLaneParams{ChainID: l.chainID, Sender: l.sender, Nonce: nonce})
 	if err == nil {
-		l.owner = Owner{}
+		l.owner = pgtype.UUID{}
 		l.floor = max(l.floor, n+1)
 	}
 	return err
 }
 
 // Release retires an owner that definitely did not escape without advancing
-// the floor. No other owner may be released, including one of a different kind.
-func (l *Locked) Release(ctx context.Context, owner Owner) error {
+// the floor. No other request's reservation may be released.
+func (l *Locked) Release(ctx context.Context, owner pgtype.UUID) error {
 	if l.owner != owner {
 		return nil
 	}
 	err := l.queries.ReleaseLane(ctx, sender.ReleaseLaneParams{ChainID: l.chainID, Sender: l.sender})
 	if err == nil {
-		l.owner = Owner{}
+		l.owner = pgtype.UUID{}
 	}
 	return err
 }

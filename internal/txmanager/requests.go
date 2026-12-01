@@ -11,6 +11,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/transactions"
+	"github.com/filecoin-project/rhizome/internal/fulfillmentstore/proofwake"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -26,6 +27,18 @@ type Call struct {
 // Enqueue persists or recovers an exact call in the caller's acceptance transaction.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, operation, wake pgtype.UUID, call Call,
 	entryCount int32, datasetID string) (pgtype.UUID, error) {
+	return s.enqueue(ctx, tx, id, caller, "", operation, wake, call, entryCount, datasetID)
+}
+
+// EnqueueProof retains the original Proving call in its action transaction.
+// The action and the request share a stable ID; wake identifies the dataset.
+func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, scope string) error {
+	_, err := s.enqueue(ctx, tx, id, proofwake.Module, scope, id, wake, call, 0, "")
+	return err
+}
+
+func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, scope string, operation, wake pgtype.UUID,
+	call Call, entryCount int32, datasetID string) (pgtype.UUID, error) {
 	q := s.q.WithTx(tx)
 	if err := chainevidence.EnsureBasis(ctx, tx, call.ChainID); err != nil {
 		return pgtype.UUID{}, err
@@ -33,7 +46,7 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	if err := senderlane.Ensure(ctx, tx, call.ChainID, call.Sender); err != nil {
 		return pgtype.UUID{}, err
 	}
-	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerOperationID: operation, WakeKey: wake,
+	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerScope: scope, CallerOperationID: operation, WakeKey: wake,
 		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: db.NumericFromUint64(call.GasLimit), ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	retained, err := q.Enqueue(ctx, args)
@@ -134,6 +147,7 @@ func (s *Store) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {
 type Outcome struct {
 	Revision, InclusionRevision int64
 	Receipt                     *Receipt
+	Stopped, Canceled           bool
 	RevalidationRequired        bool
 }
 
@@ -141,6 +155,13 @@ type Outcome struct {
 type Basis struct {
 	chainID string
 	branch  int64
+}
+
+// CurrentBasis captures a branch token before external planning. LockBasis
+// must return the same token before the caller persists its plan.
+func (s *Store) CurrentBasis(ctx context.Context, chainID string) (Basis, error) {
+	branch, err := s.q.CurrentBasis(ctx, chainID)
+	return Basis{chainID: chainID, branch: branch}, err
 }
 
 // LockBasis must precede caller domain locks and the request lock.
@@ -208,7 +229,7 @@ func (s *Store) RequestByHash(ctx context.Context, chainID, hash string) (Reques
 }
 
 func readOutcome(row transactions.ReadRequestRow) (Outcome, error) {
-	o := Outcome{Revision: row.OutcomeRevision, InclusionRevision: row.InclusionRevision.Int64}
+	o := Outcome{Revision: row.OutcomeRevision, InclusionRevision: row.InclusionRevision.Int64, Stopped: row.State == "stopped"}
 	if !row.BlockHash.Valid {
 		return o, nil
 	}
@@ -219,7 +240,8 @@ func readOutcome(row transactions.ReadRequestRow) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, fmt.Errorf("read receipt block number: %w", err)
 	}
-	o.Receipt = &Receipt{BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
+	o.Canceled = row.State == "canceled"
+	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash.String, BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
 		DatasetID: row.DatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
 	return o, nil
 }

@@ -8,6 +8,8 @@ The service needs PostgreSQL, a client-facing chain deployment, a pinned backend
 
 Run `rhizome migrate` against a fresh database before `rhizome serve`. Both commands take `RHIZOME_DATABASE_URL`, `RHIZOME_BACKEND`, and the client network variables below. `RHIZOME_BACKEND` is a JSON object with `ChainID` (canonical decimal string), `Genesis`, `RPCURL`, `FWSS`, `Verifier`, `FilecoinPay`, `Payer`, and `CreationDepth`. Installation pins both deployments and selects the shared backend. Serving fails if a configured deployment or RPC network differs from the pin.
 
+For the proof transport cutover, use a fresh disposable database with a fresh chain/sender scope, or resolve outstanding sends on the old baseline before retiring it. Do not copy pending proofs into the new database as new requests.
+
 For `serve`:
 
 - Set `RHIZOME_CHAIN_ID`, `RHIZOME_CHAIN_GENESIS`, `RHIZOME_RPC_URL`, `RHIZOME_PDP_ADDRESS`, `RHIZOME_FWSS_ADDRESS`, and `RHIZOME_FILECOIN_PAY_ADDRESS` for the client-facing network. Serving additionally requires `RHIZOME_SENDER_ADDRESS`, `RHIZOME_PAYEE_ADDRESS`, `RHIZOME_CLIENT_ADDRESS`, and `RHIZOME_SIGNER_URL`. Commit, status, and upload preflight are served under `/deployments/{chainId}/{fwssAddress}`.
@@ -27,7 +29,7 @@ The private `/storage/protection/{pieceCID}` endpoint reports planned and establ
 
 After changing the schema or named SQL queries under `internal/db`, run `go generate ./internal/db` and check in the generated Go files. The command runs a pinned sqlc version via Go.
 
-The existing client-facing prover still derives proof witnesses locally from public test pieces of at most 64 KiB. It is not the production witness client. Full-size proving and measured deadline behavior remain separate deployment gates. The private `/devnet/fulfillment` endpoint reports the spike prover's receipts only.
+The existing client-facing prover still derives proof witnesses locally from public test pieces of at most 64 KiB. It is not the production witness client. Full-size proving and measured deadline behavior remain separate deployment gates. Transaction management sends both client AddPieces and proof transactions; Proving still owns proof validity and deadlines. The private `/devnet/fulfillment` endpoint reports the prover's receipts only.
 
 Use a dedicated MSP sender for each transaction lane. A backend receipt and Curio tracking are separate evidence: Rhizome reconciles the saved authorization and does not recreate provider-local tracking. Ordinary client AddPieces transactions do not yet have fee replacement.
 

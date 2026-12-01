@@ -15,10 +15,8 @@ CREATE TABLE senders (
     -- Protect against a chain observation made before another claim finished.
     next_nonce uint64,
     -- A reservation survives lease loss, signing and ambiguous submission.
-    holder_kind text CHECK (holder_kind IN ('admission', 'proof')),
     holder_id uuid,
-    PRIMARY KEY (chain_id, sender),
-    CHECK ((holder_kind IS NULL) = (holder_id IS NULL))
+    PRIMARY KEY (chain_id, sender)
 );
 
 CREATE TABLE client_uploads (
@@ -120,6 +118,7 @@ CREATE TABLE chain_reconciliation_basis (
 CREATE TABLE tx_requests (
     id uuid PRIMARY KEY,
     caller_module text NOT NULL,
+    caller_scope text NOT NULL DEFAULT '',
     caller_operation_id uuid NOT NULL,
     wake_key uuid NOT NULL,
     chain_id uint256 NOT NULL REFERENCES chain_reconciliation_basis (chain_id),
@@ -128,10 +127,11 @@ CREATE TABLE tx_requests (
     value uint256 NOT NULL,
     gas_limit uint64 NOT NULL CHECK (gas_limit > 0),
     calldata bytea NOT NULL CHECK (octet_length(calldata) > 0),
-    expected_entry_count integer NOT NULL CHECK (expected_entry_count > 0),
+    expected_entry_count integer NOT NULL CHECK (expected_entry_count >= 0),
     expected_dataset_id uint256,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    state text NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted', 'signed', 'submitted', 'confirmed', 'reverted')),
+    state text NOT NULL DEFAULT 'accepted'
+        CHECK (state IN ('accepted', 'signed', 'submitted', 'confirmed', 'reverted', 'stopped', 'canceled')),
     sender_nonce assignable_sender_nonce,
     receipt_block_hash text,
     outcome_revision bigint NOT NULL DEFAULT 0 CHECK (outcome_revision >= 0),
@@ -145,7 +145,10 @@ CREATE TABLE tx_requests (
     UNIQUE (caller_module, caller_operation_id),
     UNIQUE (id, chain_id),
     FOREIGN KEY (chain_id, sender) REFERENCES senders (chain_id, sender),
-    CHECK ((state IN ('confirmed', 'reverted')) = (receipt_block_hash IS NOT NULL)),
+    CHECK ((caller_module = 'proving') = (caller_scope <> '') AND
+           (caller_module = 'proving') = (expected_entry_count = 0)),
+    CHECK ((state IN ('confirmed', 'reverted', 'canceled')) = (receipt_block_hash IS NOT NULL)),
+    CHECK (state <> 'stopped' OR sender_nonce IS NULL),
     CHECK ((state = 'confirmed') = (inclusion_revision IS NOT NULL)),
     CHECK (receipt_block_hash IS NULL OR validated_branch IS NOT NULL)
 );
@@ -161,10 +164,11 @@ CREATE INDEX tx_receipt_revalidation ON tx_requests (chain_id, validated_branch)
 
 CREATE TABLE tx_attempts (
     request_id uuid NOT NULL,
-    attempt_number integer NOT NULL CHECK (attempt_number > 0),
+    attempt_number integer NOT NULL CHECK (attempt_number IN (1, 2)),
     chain_id uint256 NOT NULL,
     signed_hash text NOT NULL,
     signed_bytes bytea NOT NULL CHECK (octet_length(signed_bytes) > 0),
+    issued boolean NOT NULL DEFAULT false,
     PRIMARY KEY (request_id, attempt_number),
     UNIQUE (chain_id, signed_hash),
     FOREIGN KEY (request_id, chain_id) REFERENCES tx_requests (id, chain_id)
@@ -184,7 +188,8 @@ CREATE TABLE tx_fwss_nonce_claims (
 );
 
 CREATE TABLE tx_receipts (
-    request_id uuid NOT NULL REFERENCES tx_requests (id),
+    request_id uuid NOT NULL,
+    attempt_number integer NOT NULL,
     block_hash text NOT NULL,
     block_number uint64 NOT NULL,
     success boolean NOT NULL,
@@ -192,83 +197,57 @@ CREATE TABLE tx_receipts (
     piece_ids text[] NOT NULL,
     raw bytea,
     PRIMARY KEY (request_id, block_hash),
+    FOREIGN KEY (request_id, attempt_number) REFERENCES tx_attempts (request_id, attempt_number),
     CONSTRAINT receipts_outcome_ids_check CHECK (
-        success = (dataset_id IS NOT NULL) AND success = (cardinality(piece_ids) > 0)
+        (dataset_id IS NOT NULL) = (cardinality(piece_ids) > 0) AND (success OR dataset_id IS NULL)
     )
 );
 
 ALTER TABLE tx_requests ADD FOREIGN KEY (id, receipt_block_hash)
     REFERENCES tx_receipts (request_id, block_hash);
 
-CREATE TABLE fulfillment_leases (
-    scope text PRIMARY KEY CHECK (scope <> ''),
-    generation bigint NOT NULL CHECK (generation > 0),
-    lease_until timestamptz NOT NULL
+CREATE TABLE fulfillment_datasets (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    scope text NOT NULL CHECK (scope <> ''),
+    dataset uint64 NOT NULL CHECK (dataset > 0),
+    UNIQUE (scope, dataset)
 );
 
-CREATE TABLE fulfillment_records (
-    scope text NOT NULL REFERENCES fulfillment_leases (scope),
-    key text COLLATE "C" NOT NULL CHECK (key <> ''),
-    revision bigint NOT NULL CHECK (revision > 0),
-    value bytea NOT NULL,
-    PRIMARY KEY (scope, key)
+CREATE TABLE fulfillment_dataset_work (
+    id uuid PRIMARY KEY REFERENCES fulfillment_datasets (id),
+    -- Duplicated to make each deployment's due scan bounded without a domain lock.
+    scope text NOT NULL,
+    due_at timestamptz DEFAULT clock_timestamp(),
+    lease_until timestamptz,
+    generation bigint NOT NULL DEFAULT 0,
+    claim_at timestamptz GENERATED ALWAYS AS (coalesce(lease_until, due_at)) STORED
 );
+CREATE INDEX fulfillment_due_datasets ON fulfillment_dataset_work (scope, claim_at, id) WHERE claim_at IS NOT NULL;
 
-CREATE TABLE fulfillment_proofs (
-    id uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
-    scope text NOT NULL REFERENCES fulfillment_leases (scope),
-    key text NOT NULL CHECK (key <> ''),
-    chain_id uint256 NOT NULL,
-    sender text NOT NULL,
-    target text NOT NULL,
-    value uint256 NOT NULL,
-    gas_limit uint64 NOT NULL CHECK (gas_limit > 0),
-    calldata bytea NOT NULL CHECK (octet_length(calldata) > 0),
+CREATE TABLE fulfillment_actions (
+    id uuid PRIMARY KEY REFERENCES tx_requests (id) DEFERRABLE INITIALLY DEFERRED,
+    dataset_id uuid NOT NULL REFERENCES fulfillment_datasets (id),
+    semantic_key text NOT NULL,
     expected bytea NOT NULL,
-    sender_nonce assignable_sender_nonce,
-    signed_hash text,
-    signed_bytes bytea,
-    broadcast boolean NOT NULL DEFAULT false,
-    cancellation_hash text UNIQUE,
-    cancellation_bytes bytea,
-    receipt_tx_hash text,
-    receipt_block_hash text,
-    canceled boolean NOT NULL DEFAULT false,
-    PRIMARY KEY (scope, key),
-    FOREIGN KEY (chain_id, sender) REFERENCES senders (chain_id, sender),
-    CHECK ((signed_hash IS NULL) = (signed_bytes IS NULL)),
-    CHECK (signed_bytes IS NULL OR (octet_length(signed_bytes) > 0 AND sender_nonce IS NOT NULL)),
-    CHECK (NOT broadcast OR (signed_hash IS NOT NULL AND NOT canceled)),
-    CHECK ((cancellation_hash IS NULL) = (cancellation_bytes IS NULL)),
-    CHECK (cancellation_bytes IS NULL OR (broadcast AND octet_length(cancellation_bytes) > 0 AND cancellation_hash <> signed_hash)),
-    CHECK ((receipt_tx_hash IS NULL) = (receipt_block_hash IS NULL)),
-    CHECK (receipt_tx_hash IS NULL OR (broadcast AND
-        (receipt_tx_hash = signed_hash OR receipt_tx_hash IS NOT DISTINCT FROM cancellation_hash)))
+    is_proof boolean NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    resolved_at timestamptz,
+    awaiting_outcome boolean NOT NULL DEFAULT true,
+    applied_revision bigint NOT NULL DEFAULT 0 CHECK (applied_revision >= 0),
+    applied_success boolean NOT NULL DEFAULT false
 );
+CREATE UNIQUE INDEX fulfillment_one_open_action ON fulfillment_actions (dataset_id) WHERE resolved_at IS NULL;
+CREATE INDEX fulfillment_outstanding_actions ON fulfillment_actions (dataset_id) WHERE awaiting_outcome;
+CREATE INDEX fulfillment_applied_proofs ON fulfillment_actions (dataset_id, created_at DESC, id)
+    WHERE is_proof AND applied_success;
 
-CREATE UNIQUE INDEX fulfillment_escaped_nonce_assignments
-    ON fulfillment_proofs (chain_id, sender, sender_nonce) WHERE broadcast;
-CREATE UNIQUE INDEX fulfillment_escaped_hashes
-    ON fulfillment_proofs (signed_hash) WHERE broadcast;
-
-CREATE TABLE fulfillment_proof_receipts (
-    proof_id uuid NOT NULL REFERENCES fulfillment_proofs (id),
-    tx_hash text NOT NULL,
-    block_hash text NOT NULL,
-    block_number uint64 NOT NULL,
-    success boolean NOT NULL,
-    raw bytea,
-    PRIMARY KEY (proof_id, tx_hash, block_hash)
+-- Register one hint per changed request: a dataset wake may cover many actions.
+-- This has no action FK so publication takes neither the dataset nor action lock.
+CREATE TABLE fulfillment_outcome_hints (
+    dataset_id uuid NOT NULL REFERENCES fulfillment_dataset_work (id),
+    action_id uuid NOT NULL,
+    PRIMARY KEY (dataset_id, action_id)
 );
-
-ALTER TABLE fulfillment_proofs ADD FOREIGN KEY (id, receipt_tx_hash, receipt_block_hash)
-    REFERENCES fulfillment_proof_receipts (proof_id, tx_hash, block_hash);
-
-CREATE INDEX fulfillment_resolved_proofs
-    ON fulfillment_proofs (scope, key) WHERE receipt_block_hash IS NOT NULL;
-CREATE INDEX fulfillment_unresolved_proofs
-    ON fulfillment_proofs (scope, chain_id, sender, sender_nonce)
-    WHERE broadcast AND receipt_block_hash IS NULL;
 
 CREATE TABLE schema_version (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),

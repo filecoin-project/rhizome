@@ -47,18 +47,19 @@ func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, er
 }
 
 const enqueue = `-- name: Enqueue :one
-INSERT INTO tx_requests (id, caller_module, caller_operation_id, wake_key, chain_id, sender, target,
+INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, sender, target,
     value, gas_limit, calldata, expected_entry_count, expected_dataset_id)
-VALUES ($1, $2, $3, $4,
-    $5::text::numeric, $6, $7, $8::text::numeric,
-    $9::numeric, $10, $11,
-    nullif($12::text, '')::numeric)
+VALUES ($1, $2, $3, $4, $5,
+    $6::text::numeric, $7, $8, $9::text::numeric,
+    $10::numeric, $11, $12,
+    nullif($13::text, '')::numeric)
 ON CONFLICT (caller_module, caller_operation_id) DO NOTHING RETURNING id
 `
 
 type EnqueueParams struct {
 	ID                 pgtype.UUID
 	CallerModule       string
+	CallerScope        string
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
 	ChainID            string
@@ -75,6 +76,7 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 	row := q.db.QueryRow(ctx, enqueue,
 		arg.ID,
 		arg.CallerModule,
+		arg.CallerScope,
 		arg.CallerOperationID,
 		arg.WakeKey,
 		arg.ChainID,
@@ -131,17 +133,19 @@ func (q *Queries) FWSSOwner(ctx context.Context, arg FWSSOwnerParams) (FWSSOwner
 const matchEnqueue = `-- name: MatchEnqueue :one
 SELECT id FROM tx_requests
 WHERE id = $1 AND caller_module = $2
-    AND caller_operation_id = $3 AND wake_key = $4
-    AND chain_id = $5::text::numeric
-    AND sender = $6 AND target = $7 AND value = $8::text::numeric
-    AND gas_limit = $9::numeric AND calldata = $10
-    AND expected_entry_count = $11
-    AND expected_dataset_id IS NOT DISTINCT FROM nullif($12::text, '')::numeric
+    AND caller_scope = $3
+    AND caller_operation_id = $4 AND wake_key = $5
+    AND chain_id = $6::text::numeric
+    AND sender = $7 AND target = $8 AND value = $9::text::numeric
+    AND gas_limit = $10::numeric AND calldata = $11
+    AND expected_entry_count = $12
+    AND expected_dataset_id IS NOT DISTINCT FROM nullif($13::text, '')::numeric
 `
 
 type MatchEnqueueParams struct {
 	ID                 pgtype.UUID
 	CallerModule       string
+	CallerScope        string
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
 	ChainID            string
@@ -158,6 +162,7 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 	row := q.db.QueryRow(ctx, matchEnqueue,
 		arg.ID,
 		arg.CallerModule,
+		arg.CallerScope,
 		arg.CallerOperationID,
 		arg.WakeKey,
 		arg.ChainID,

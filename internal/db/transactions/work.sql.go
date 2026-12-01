@@ -63,8 +63,10 @@ WITH due AS (
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND ($2::text = '' OR
            a.chain_id = nullif($2::text, '')::numeric AND a.sender = $3::text
-           AND a.target = $4::text)
-    ORDER BY a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
+           AND a.target = $4::text
+           AND (a.caller_module <> 'proving' OR a.caller_scope = $5::text))
+    ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
+             a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
 UPDATE tx_requests AS a SET generation = a.generation + 1,
     lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond'),
@@ -78,6 +80,7 @@ type ClaimDueParams struct {
 	ScopeChain  string
 	ScopeSender string
 	ScopeTarget string
+	ProofScope  string
 }
 
 type ClaimDueRow struct {
@@ -92,6 +95,7 @@ func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow
 		arg.ScopeChain,
 		arg.ScopeSender,
 		arg.ScopeTarget,
+		arg.ProofScope,
 	)
 	var i ClaimDueRow
 	err := row.Scan(&i.ID, &i.Generation, &i.SenderNonce)
@@ -113,6 +117,42 @@ type ClearReceiptParams struct {
 func (q *Queries) ClearReceipt(ctx context.Context, arg ClearReceiptParams) error {
 	_, err := q.db.Exec(ctx, clearReceipt, arg.DelayUs, arg.ID)
 	return err
+}
+
+const currentBasis = `-- name: CurrentBasis :one
+SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::text::numeric
+`
+
+func (q *Queries) CurrentBasis(ctx context.Context, chainID string) (int64, error) {
+	row := q.db.QueryRow(ctx, currentBasis, chainID)
+	var branch int64
+	err := row.Scan(&branch)
+	return branch, err
+}
+
+const earlierUnsettled = `-- name: EarlierUnsettled :one
+SELECT EXISTS (
+    SELECT 1 FROM tx_requests prior JOIN tx_requests current
+      ON prior.chain_id = current.chain_id AND prior.sender = current.sender
+    WHERE current.id = $1
+      AND prior.id <> current.id
+      AND prior.sender_nonce < coalesce(current.sender_nonce, 18446744073709551615::numeric)
+      AND (prior.receipt_block_hash IS NULL OR prior.validated_branch < $2::bigint)
+)::boolean
+`
+
+type EarlierUnsettledParams struct {
+	ID     pgtype.UUID
+	Branch int64
+}
+
+// Held under the chain basis and sender lane. Reservations are strictly
+// sequential, but a fork can reopen a consumed nonce ahead of the live holder.
+func (q *Queries) EarlierUnsettled(ctx context.Context, arg EarlierUnsettledParams) (bool, error) {
+	row := q.db.QueryRow(ctx, earlierUnsettled, arg.ID, arg.Branch)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const findRequestByHash = `-- name: FindRequestByHash :one
@@ -165,25 +205,27 @@ func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (string, error)
 }
 
 const insertReceipt = `-- name: InsertReceipt :execrows
-INSERT INTO tx_receipts (request_id, block_hash, block_number, success, dataset_id, piece_ids, raw)
-VALUES ($1, $2, $3::numeric,
-        $4, nullif($5::text, '')::numeric, $6, $7)
+INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids, raw)
+VALUES ($1, $2, $3, $4::numeric,
+        $5, nullif($6::text, '')::numeric, $7, $8)
 ON CONFLICT (request_id, block_hash) DO NOTHING
 `
 
 type InsertReceiptParams struct {
-	RequestID   pgtype.UUID
-	BlockHash   string
-	BlockNumber pgtype.Numeric
-	Success     bool
-	DatasetID   string
-	PieceIds    []string
-	Raw         []byte
+	RequestID     pgtype.UUID
+	AttemptNumber int32
+	BlockHash     string
+	BlockNumber   pgtype.Numeric
+	Success       bool
+	DatasetID     string
+	PieceIds      []string
+	Raw           []byte
 }
 
 func (q *Queries) InsertReceipt(ctx context.Context, arg InsertReceiptParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertReceipt,
 		arg.RequestID,
+		arg.AttemptNumber,
 		arg.BlockHash,
 		arg.BlockNumber,
 		arg.Success,
@@ -204,9 +246,11 @@ WITH locked AS MATERIALIZED (
     FROM tx_requests WHERE id = $2 FOR UPDATE
 )
 SELECT l.caller_module, l.wake_key, l.sender_nonce, (s.request_id IS NOT NULL)::boolean AS signed,
+    coalesce(s.issued, false)::boolean AS issued, (replacement.request_id IS NOT NULL)::boolean AS has_cancellation,
     l.receipt_block_hash, l.validated_branch, l.expected_entry_count,
     coalesce(l.expected_dataset_id::text, '')::text AS dataset_id
 FROM locked l LEFT JOIN tx_attempts s ON s.request_id = l.id AND s.attempt_number = 1
+LEFT JOIN tx_attempts replacement ON replacement.request_id = l.id AND replacement.attempt_number = 2
 WHERE l.generation = $1::bigint AND l.lease_until > clock_timestamp()
 `
 
@@ -220,6 +264,8 @@ type LockClaimRow struct {
 	WakeKey            pgtype.UUID
 	SenderNonce        pgtype.Numeric
 	Signed             bool
+	Issued             bool
+	HasCancellation    bool
 	ReceiptBlockHash   pgtype.Text
 	ValidatedBranch    pgtype.Int8
 	ExpectedEntryCount int32
@@ -234,6 +280,8 @@ func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaim
 		&i.WakeKey,
 		&i.SenderNonce,
 		&i.Signed,
+		&i.Issued,
+		&i.HasCancellation,
 		&i.ReceiptBlockHash,
 		&i.ValidatedBranch,
 		&i.ExpectedEntryCount,
@@ -250,6 +298,21 @@ func (q *Queries) LockOutcomeRequest(ctx context.Context, id pgtype.UUID) (pgtyp
 	row := q.db.QueryRow(ctx, lockOutcomeRequest, id)
 	err := row.Scan(&id)
 	return id, err
+}
+
+const markAttemptIssued = `-- name: MarkAttemptIssued :exec
+UPDATE tx_attempts SET issued = true
+WHERE request_id = $1 AND attempt_number = $2 AND NOT issued
+`
+
+type MarkAttemptIssuedParams struct {
+	ID            pgtype.UUID
+	AttemptNumber int32
+}
+
+func (q *Queries) MarkAttemptIssued(ctx context.Context, arg MarkAttemptIssuedParams) error {
+	_, err := q.db.Exec(ctx, markAttemptIssued, arg.ID, arg.AttemptNumber)
+	return err
 }
 
 const markSubmitted = `-- name: MarkSubmitted :exec
@@ -289,12 +352,16 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 const readRequest = `-- name: ReadRequest :one
 SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
-       b.branch, s.signed_hash, s.signed_bytes,
+       b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
+       replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
+       mined.signed_hash AS receipt_tx_hash,
        r.block_hash, r.block_number, r.success, coalesce(r.dataset_id::text, '')::text AS dataset_id, r.piece_ids, r.raw
 FROM tx_requests a
 JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
+LEFT JOIN tx_attempts replacement ON replacement.request_id = a.id AND replacement.attempt_number = 2
 LEFT JOIN tx_receipts r ON r.request_id = a.id AND r.block_hash = a.receipt_block_hash
+LEFT JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
 WHERE a.id = $1
 `
 
@@ -315,6 +382,10 @@ type ReadRequestRow struct {
 	Branch            int64
 	SignedHash        pgtype.Text
 	SignedBytes       []byte
+	Issued            bool
+	ReplacementHash   pgtype.Text
+	ReplacementBytes  []byte
+	ReceiptTxHash     pgtype.Text
 	BlockHash         pgtype.Text
 	BlockNumber       pgtype.Numeric
 	Success           pgtype.Bool
@@ -343,6 +414,10 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 		&i.Branch,
 		&i.SignedHash,
 		&i.SignedBytes,
+		&i.Issued,
+		&i.ReplacementHash,
+		&i.ReplacementBytes,
+		&i.ReceiptTxHash,
 		&i.BlockHash,
 		&i.BlockNumber,
 		&i.Success,
@@ -353,24 +428,43 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 	return i, err
 }
 
+const receiptAttempt = `-- name: ReceiptAttempt :one
+SELECT attempt_number FROM tx_attempts WHERE request_id = $1
+    AND (signed_hash = $2::text OR ($2::text = '' AND attempt_number = 1))
+`
+
+type ReceiptAttemptParams struct {
+	ID   pgtype.UUID
+	Hash string
+}
+
+func (q *Queries) ReceiptAttempt(ctx context.Context, arg ReceiptAttemptParams) (int32, error) {
+	row := q.db.QueryRow(ctx, receiptAttempt, arg.ID, arg.Hash)
+	var attempt_number int32
+	err := row.Scan(&attempt_number)
+	return attempt_number, err
+}
+
 const receiptMatches = `-- name: ReceiptMatches :one
-SELECT (block_number = $1::numeric AND success = $2::boolean
-    AND dataset_id IS NOT DISTINCT FROM nullif($3::text, '')::numeric
-    AND piece_ids = $4::text[])::boolean AS matches
-FROM tx_receipts WHERE request_id = $5 AND block_hash = $6
+SELECT (attempt_number = $1 AND block_number = $2::numeric AND success = $3::boolean
+    AND dataset_id IS NOT DISTINCT FROM nullif($4::text, '')::numeric
+    AND piece_ids = $5::text[])::boolean AS matches
+FROM tx_receipts WHERE request_id = $6 AND block_hash = $7
 `
 
 type ReceiptMatchesParams struct {
-	BlockNumber pgtype.Numeric
-	Success     bool
-	DatasetID   string
-	PieceIds    []string
-	RequestID   pgtype.UUID
-	BlockHash   string
+	AttemptNumber int32
+	BlockNumber   pgtype.Numeric
+	Success       bool
+	DatasetID     string
+	PieceIds      []string
+	RequestID     pgtype.UUID
+	BlockHash     string
 }
 
 func (q *Queries) ReceiptMatches(ctx context.Context, arg ReceiptMatchesParams) (bool, error) {
 	row := q.db.QueryRow(ctx, receiptMatches,
+		arg.AttemptNumber,
 		arg.BlockNumber,
 		arg.Success,
 		arg.DatasetID,
@@ -414,6 +508,23 @@ func (q *Queries) RequestSender(ctx context.Context, id pgtype.UUID) (RequestSen
 	return i, err
 }
 
+const saveCancellation = `-- name: SaveCancellation :exec
+INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
+SELECT id, 2, chain_id, $1::text, $2::bytea, true
+FROM tx_requests WHERE id = $3
+`
+
+type SaveCancellationParams struct {
+	Hash string
+	Raw  []byte
+	ID   pgtype.UUID
+}
+
+func (q *Queries) SaveCancellation(ctx context.Context, arg SaveCancellationParams) error {
+	_, err := q.db.Exec(ctx, saveCancellation, arg.Hash, arg.Raw, arg.ID)
+	return err
+}
+
 const saveSigned = `-- name: SaveSigned :exec
 WITH signed AS (
     UPDATE tx_requests SET state = 'signed' WHERE id = $3 RETURNING id, chain_id
@@ -449,6 +560,17 @@ func (q *Queries) SignedMatches(ctx context.Context, arg SignedMatchesParams) (b
 	var matches bool
 	err := row.Scan(&matches)
 	return matches, err
+}
+
+const stopBeforeIssue = `-- name: StopBeforeIssue :exec
+UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL,
+    outcome_revision = outcome_revision + 1, lease_until = NULL, due_at = NULL
+WHERE id = $1
+`
+
+func (q *Queries) StopBeforeIssue(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, stopBeforeIssue, id)
+	return err
 }
 
 const validateReceiptBranch = `-- name: ValidateReceiptBranch :exec

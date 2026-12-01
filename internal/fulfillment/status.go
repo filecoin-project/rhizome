@@ -3,13 +3,9 @@ package fulfillment
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
-
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
 )
 
 type status struct {
@@ -38,40 +34,20 @@ func (w *Worker) Status(rw http.ResponseWriter, req *http.Request) {
 
 func (w *Worker) readStatus(ctx context.Context) (status, error) {
 	out := status{Proofs: []proofStatus{}}
-	rows, err := w.saved.List(ctx, w.scope, proofDatasetPrefix, 128)
+	rows, err := w.saved.LatestAppliedProofs(ctx, w.scope)
 	if err != nil {
 		return out, err
 	}
 	for _, row := range rows {
-		var progress proofProgress
-		if err := json.Unmarshal(row.Value, &progress); err != nil {
-			return out, err
-		}
-		if progress.LastProof == "" {
-			continue
-		}
-		op, err := w.saved.GetProof(ctx, w.scope, progress.LastProof)
-		if errors.Is(err, fulfillmentstore.ErrNotFound) {
-			continue
-		}
+		req, err := w.transactions.GetRequest(ctx, row.RequestID)
 		if err != nil {
 			return out, err
 		}
-		if !intendedEffect(op) {
+		evidence := req.Outcome
+		if evidence.Revision != row.Revision || evidence.Receipt == nil || !evidence.Receipt.Success || evidence.Canceled {
 			continue
 		}
-		canonical, err := w.chain.Canonical(ctx, op.Receipt.BlockNumber, common.HexToHash(op.Receipt.BlockHash))
-		if err != nil {
-			return out, err
-		}
-		if !canonical {
-			continue
-		}
-		action, err := w.restoreProof(op)
-		if err != nil {
-			return out, err
-		}
-		out.Proofs = append(out.Proofs, proofStatus{DatasetID: strconv.FormatUint(action.Dataset(), 10), TxHash: op.Receipt.TxHash})
+		out.Proofs = append(out.Proofs, proofStatus{DatasetID: strconv.FormatUint(row.Dataset, 10), TxHash: evidence.Receipt.TxHash})
 	}
 	return out, nil
 }
