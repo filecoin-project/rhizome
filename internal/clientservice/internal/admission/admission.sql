@@ -1,7 +1,7 @@
 -- name: CreateUpload :one
 INSERT INTO client_uploads (client, chain_id, fwss, provider_id, service_url, retrieval_url,
                             creation_url, creation_deadline, max_size, piece_cid, piece_size)
-VALUES (sqlc.arg(client), sqlc.arg(chain_id)::text::numeric, sqlc.arg(fwss)::text,
+VALUES (sqlc.arg(client), sqlc.arg(chain_id)::text::bigint, sqlc.arg(fwss)::text,
         sqlc.arg(provider_id), sqlc.arg(service_url), sqlc.arg(retrieval_url),
         sqlc.arg(creation_url), sqlc.arg(creation_deadline), sqlc.arg(max_size)::numeric,
         nullif(sqlc.arg(piece_cid)::text, ''), sqlc.narg(piece_size))
@@ -9,7 +9,7 @@ RETURNING *;
 
 -- name: UploadByID :one
 SELECT * FROM client_uploads WHERE client = sqlc.arg(client) AND id = sqlc.arg(id)
-    AND chain_id = sqlc.arg(chain_id)::text::numeric AND fwss = sqlc.arg(fwss)::text;
+    AND chain_id = sqlc.arg(chain_id)::text::bigint AND fwss = sqlc.arg(fwss)::text;
 
 -- name: AllocateAdmissionIDs :one
 SELECT gen_random_uuid()::uuid AS admission_id, gen_random_uuid()::uuid AS transaction_request_id;
@@ -17,17 +17,17 @@ SELECT gen_random_uuid()::uuid AS admission_id, gen_random_uuid()::uuid AS trans
 -- name: CreateAdmission :exec
 INSERT INTO client_admissions
     (id, transaction_request_id, client, chain_id, fwss, payer, add_nonce, create_nonce, client_dataset_id, dataset_id,
-     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity)
+     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity, payee)
 VALUES (sqlc.arg(id), sqlc.arg(transaction_request_id), sqlc.arg(client),
-        sqlc.arg(chain_id)::text::numeric, sqlc.arg(fwss), sqlc.arg(payer),
+        sqlc.arg(chain_id)::text::bigint, sqlc.arg(fwss), sqlc.arg(payer),
         sqlc.arg(add_nonce)::text::numeric, nullif(sqlc.arg(create_nonce)::text, '')::numeric,
         sqlc.arg(client_dataset_id)::text::numeric, nullif(sqlc.arg(dataset_id)::text, '')::numeric,
         sqlc.arg(binding), sqlc.arg(entry_count), sqlc.arg(preflight_block_hash),
-        sqlc.arg(preflight_block_number)::numeric, sqlc.arg(backend_funding), sqlc.arg(backend_capacity));
+        sqlc.arg(preflight_block_number)::numeric, sqlc.arg(backend_funding), sqlc.arg(backend_capacity), sqlc.arg(payee));
 
 -- name: CreateEntries :execrows
-INSERT INTO client_entries (admission_id, client, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
-SELECT a.id, a.client, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
+INSERT INTO client_entries (admission_id, client, chain_id, fwss, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
+SELECT a.id, a.client, a.chain_id, a.fwss, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
 FROM client_admissions a
 CROSS JOIN ROWS FROM (unnest(sqlc.arg(upload_ids)::uuid[]), unnest(sqlc.arg(piece_cids)::text[]),
                       unnest(sqlc.arg(observed_times)::timestamptz[]), unnest(sqlc.arg(retention_times)::timestamptz[]))
@@ -40,7 +40,7 @@ WHERE a.id = sqlc.arg(admission_id) AND u.client = a.client
 SELECT id, transaction_request_id, client, chain_id::text AS chain_id, fwss, payer, add_nonce::text AS add_nonce,
        coalesce(create_nonce::text, '')::text AS create_nonce, client_dataset_id::text AS client_dataset_id,
        coalesce(dataset_id::text, '')::text AS dataset_id, binding, preflight_block_hash, preflight_block_number,
-       backend_funding, backend_capacity
+       backend_funding, backend_capacity, payee
 FROM client_admissions WHERE id = $1;
 
 -- name: AdmissionRequestID :one
@@ -49,7 +49,7 @@ SELECT transaction_request_id FROM client_admissions WHERE id = $1;
 -- name: StatusAdmission :one
 SELECT client, (create_nonce IS NOT NULL)::boolean AS is_create, entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
 FROM client_admissions WHERE id = sqlc.arg(id)
-    AND (sqlc.arg(chain_id)::text = '' OR chain_id = nullif(sqlc.arg(chain_id)::text, '')::numeric AND fwss = sqlc.arg(fwss)::text);
+    AND chain_id = sqlc.arg(chain_id)::text::bigint AND fwss = sqlc.arg(fwss)::text;
 
 -- name: AdmissionEntries :many
 SELECT upload_id::text, piece_cid, observed_at, retained_until, witness_ready
@@ -113,10 +113,12 @@ SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url, u.creation_ur
 FROM client_memberships m
 JOIN client_entries e ON e.admission_id = m.admission_id AND e.entry_index = m.entry_index
 JOIN client_uploads u ON u.id = e.upload_id
-WHERE m.chain_id = sqlc.arg(chain_id)::text::numeric
+WHERE m.chain_id = sqlc.arg(chain_id)::text::bigint
     AND m.dataset_id = sqlc.arg(dataset)::numeric AND m.piece_id = sqlc.arg(piece)::numeric;
 
 -- name: NextProvingDataset :one
-SELECT dataset_id FROM client_memberships
-WHERE chain_id = sqlc.arg(chain_id)::text::numeric AND dataset_id > sqlc.arg(after_dataset)::numeric
-ORDER BY dataset_id LIMIT 1;
+SELECT m.dataset_id FROM client_memberships m
+JOIN client_admissions a ON a.id = m.admission_id
+WHERE m.chain_id = sqlc.arg(chain_id)::text::bigint AND a.fwss = sqlc.arg(fwss)::text
+  AND m.dataset_id > sqlc.arg(after_dataset)::numeric
+ORDER BY m.dataset_id LIMIT 1;

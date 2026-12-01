@@ -5,7 +5,10 @@ import (
 	"math"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -97,6 +100,7 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: "1"})
 	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
 		t.Fatal(err)
 	}
@@ -149,5 +153,32 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 				t.Fatalf("want receipt outcome ID check violation, got %v", err)
 			}
 		})
+	}
+}
+
+func TestDeploymentRegistryIsImmutable(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 1)
+	pool := pools[0]
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	d := chainevidence.Deployment{ChainID: "314", Verifier: common.HexToAddress("0x1"),
+		FilecoinPay: common.HexToAddress("0x2"), FWSS: common.HexToAddress("0x3")}
+	replacement := d
+	replacement.FWSS = common.HexToAddress("0x4")
+	testdb.Deployments(t, ctx, pool, d, replacement)
+	conflict := replacement
+	conflict.Verifier = common.HexToAddress("0x5")
+	err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return chainevidence.InstallDeployment(ctx, tx, conflict)
+	})
+	if err == nil {
+		t.Fatal("allowed a different verifier for an existing chain")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE chain_networks SET verifier = 'changed' WHERE chain_id = 314`); err == nil {
+		t.Fatal("allowed a network binding to be changed")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM chain_deployments WHERE chain_id = 314`); err == nil {
+		t.Fatal("allowed a deployment binding to be deleted")
 	}
 }

@@ -10,13 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -45,6 +48,17 @@ func newTxStore(pool *pgxpool.Pool) *txmanager.Store {
 }
 
 var deployment = clientservice.Deployment{ChainID: "314159", FWSS: "0x" + strings.Repeat("a", 40)}
+
+func installDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fwss string) {
+	t.Helper()
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return chainevidence.InstallDeployment(ctx, tx, chainevidence.Deployment{
+			ChainID: deployment.ChainID, FWSS: common.HexToAddress(fwss),
+			Verifier:    common.HexToAddress("0x" + strings.Repeat("d", 40)),
+			FilecoinPay: common.HexToAddress("0x0000000000000000000000000000000000000003"),
+		})
+	}), nil)
+}
 
 func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.Store) [2]clientservice.Upload {
 	t.Helper()
@@ -77,6 +91,7 @@ func acceptance(uploads [2]clientservice.Upload, nonce string) clientservice.Acc
 	first := source(uploads[0])
 	return clientservice.Acceptance{
 		Client:               uploads[0].Client,
+		Payee:                "0x" + strings.Repeat("e", 40),
 		ClientDatasetID:      "54",
 		DatasetID:            "21",
 		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
@@ -103,6 +118,7 @@ func acceptance(uploads [2]clientservice.Upload, nonce string) clientservice.Acc
 func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
 	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
 	uploads := scopedUploads(t, ctx, one)
@@ -242,6 +258,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	work := newTxStore(pools[0])
 	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, admissions), "81")

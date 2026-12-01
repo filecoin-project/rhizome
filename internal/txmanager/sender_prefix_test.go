@@ -22,6 +22,7 @@ import (
 func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	requests := newTxStore(pools[0])
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}

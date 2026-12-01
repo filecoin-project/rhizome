@@ -11,7 +11,7 @@ import (
 type ClientUpload struct {
 	ID               pgtype.UUID
 	Client           string
-	ChainID          pgtype.Numeric
+	ChainID          int64
 	Fwss             string
 	ProviderID       string
 	ServiceUrl       string

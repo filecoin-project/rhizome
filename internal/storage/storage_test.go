@@ -10,11 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var errLostProviderResponse = errors.New("provider applied the request but its response was lost")
@@ -151,14 +154,23 @@ func testAssessment(ids ...string) *provider.Policy {
 	return policy
 }
 
+func installTestDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, binding Binding) {
+	t.Helper()
+	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{
+		ChainID: binding.ChainID, FWSS: common.HexToAddress(binding.FWSS),
+		Verifier: common.HexToAddress(binding.Verifier), FilecoinPay: common.HexToAddress(binding.FilecoinPay),
+	})
+}
+
 func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
 	left, right := New(pools[0]), New(pools[1])
-	binding := Binding{ChainID: "314159", Genesis: hash(1), FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
+	binding := Binding{ChainID: "314159", FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
+	installTestDeployment(t, ctx, pools[0], binding)
 	if err := left.VerifyBinding(ctx, binding); err == nil {
 		t.Fatal("startup silently installed a missing binding")
 	}

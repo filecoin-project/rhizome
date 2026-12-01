@@ -73,7 +73,7 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	}
 
 	accept := Acceptance{
-		Client: a.client, ClientDatasetID: intent.ClientDataSetID.String(), AddNonce: key, Binding: intent.Binding, Entries: entries,
+		Client: a.client, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID.String(), AddNonce: key, Binding: intent.Binding, Entries: entries,
 		PreflightBlockHash: intent.View.BlockHash.Hex(), PreflightBlockNumber: intent.View.BlockNumber,
 		BackendFunding: string(evidence.Funding), BackendCapacity: string(evidence.Capacity),
 		Call: Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},

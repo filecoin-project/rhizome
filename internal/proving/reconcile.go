@@ -19,14 +19,14 @@ import (
 const planPoll = 2 * time.Second
 
 func (w *Worker) discoverDataset(ctx context.Context) error {
-	dataset, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID.String(), w.datasetCursor)
+	dataset, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID.String(), strings.ToLower(w.chainCfg.FWSS.Hex()), w.datasetCursor)
 	if errors.Is(err, clientservice.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := w.saved.RegisterDataset(ctx, w.scope, dataset); err != nil {
+	if err := w.saved.RegisterDataset(ctx, w.scope, w.chainCfg.ChainID.String(), strings.ToLower(w.chainCfg.FWSS.Hex()), dataset); err != nil {
 		return err
 	}
 	w.datasetCursor = dataset
@@ -34,7 +34,7 @@ func (w *Worker) discoverDataset(ctx context.Context) error {
 }
 
 func (w *Worker) managesDataset(ctx context.Context, dataset uint64) (bool, error) {
-	current, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID.String(), dataset-1)
+	current, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID.String(), strings.ToLower(w.chainCfg.FWSS.Hex()), dataset-1)
 	if errors.Is(err, clientservice.ErrNotFound) {
 		return false, nil
 	}

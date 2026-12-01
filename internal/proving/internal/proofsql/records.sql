@@ -1,7 +1,7 @@
 -- name: RegisterDataset :exec
 WITH dataset AS (
-    INSERT INTO fulfillment_datasets (scope, dataset)
-    VALUES (sqlc.arg(scope), sqlc.arg(dataset)::numeric)
+    INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
+    VALUES (sqlc.arg(scope), sqlc.arg(chain_id)::text::bigint, sqlc.arg(fwss)::text, sqlc.arg(dataset)::numeric)
     ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
 INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset;
@@ -60,8 +60,9 @@ FROM fulfillment_actions a JOIN fulfillment_datasets d ON d.id = a.dataset_id
 WHERE a.id = sqlc.arg(id) AND d.scope = sqlc.arg(scope);
 
 -- name: InsertAction :one
-INSERT INTO fulfillment_actions (id, dataset_id, semantic_key, expected, is_proof)
-VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING id;
+INSERT INTO fulfillment_actions AS action (id, dataset_id, chain_id, semantic_key, expected, is_proof)
+SELECT gen_random_uuid(), dataset.id, dataset.chain_id, sqlc.arg(semantic_key), sqlc.arg(expected), sqlc.arg(is_proof)
+FROM fulfillment_datasets AS dataset WHERE dataset.id = sqlc.arg(dataset_id) RETURNING action.id;
 
 -- name: ApplyOutcome :exec
 UPDATE fulfillment_actions SET
@@ -77,3 +78,6 @@ JOIN LATERAL (
     ORDER BY a.created_at DESC, a.id LIMIT 1
 ) AS proof ON true
 WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128;
+
+-- name: RequiredDeployments :many
+SELECT DISTINCT chain_id::text AS chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope;

@@ -100,7 +100,8 @@ func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
 		proofScope = a.proof.ProofScope()
 	}
 	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: a.scope.ChainID.String(),
-		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex()), proofScope: proofScope})
+		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex()),
+		fwss: strings.ToLower(a.scope.FWSS.Hex()), proofScope: proofScope})
 	cancel()
 	if err != nil {
 		return err

@@ -3,17 +3,23 @@ From: Kubuxu <oss@kubuxu.com>
 Date: Mon, 30 Nov 2026 16:07:37 +0100
 Subject: [PATCH] feat(storage): support Rhizome-managed uploads
 
-- Route piece uploads directly to the provider selected by Rhizome.
-- Submit signed dataset creation and AddPieces through Rhizome and wait for chain inclusion.
+- Allow custom Filecoin chain configurations.
+- Submit ordered upload IDs with prepared commits to a deployment-scoped MSP.
 ---
- packages/synapse-core/src/sp/add-pieces.ts    |  15 +-
- packages/synapse-core/src/sp/commit.ts        |  11 +-
- .../src/sp/create-dataset-add-pieces.ts       |  15 +-
- packages/synapse-sdk/src/storage/index.ts     |   2 +
- packages/synapse-sdk/src/storage/manager.ts   | 143 +++++++++++++++++-
- .../src/test/storage-upload.test.ts           | 104 ++++++++++++-
- 6 files changed, 283 insertions(+), 7 deletions(-)
 
+diff --git a/packages/synapse-core/src/chains.ts b/packages/synapse-core/src/chains.ts
+--- a/packages/synapse-core/src/chains.ts
++++ b/packages/synapse-core/src/chains.ts
+@@ -387,8 +387,7 @@ export function asChain(chain: ViemChain): FilecoinChain {
+     'fwss' in chain.contracts &&
+     'genesisTimestamp' in chain &&
+     'legacyPieceStorageIdLimit' in chain &&
+-    typeof (chain as Partial<FilecoinChain>).legacyPieceStorageIdLimit === 'bigint' &&
+-    [mainnet.id, calibration.id, devnet.id].includes(chain.id)
++    typeof (chain as Partial<FilecoinChain>).legacyPieceStorageIdLimit === 'bigint'
+   ) {
+     return chain as FilecoinChain
+   }
 diff --git a/packages/synapse-core/src/sp/add-pieces.ts b/packages/synapse-core/src/sp/add-pieces.ts
 index bc9726e..94e9aad 100644
 --- a/packages/synapse-core/src/sp/add-pieces.ts
@@ -100,13 +106,15 @@ index 3a03ef5..16ed310 100644
      | addPiecesApiRequest.ErrorType
      | createDataSetAndAddPiecesApiRequest.ErrorType
      | asChain.ErrorType
-@@ -391,10 +394,15 @@ export async function submitCommit(
+@@ -391,10 +394,17 @@ export async function submitCommit(
      throw new ZodValidationError(parsed.error, 'Invalid commit.')
    }
    const commit = parsed.data
 +  const { rhizome } = options
-+  if (rhizome && (rhizome.uploadIds.length !== commit.pieces.length || rhizome.uploadIds.some((id) => !id))) {
-+    throw new ValidationError('Rhizome requires one upload ID per signed piece.')
++  if (rhizome) {
++    if (rhizome.uploadIds.length !== commit.pieces.length || rhizome.uploadIds.some((id) => !id)) {
++      throw new ValidationError('Rhizome requires one upload ID per signed piece.')
++    }
 +  }
    const pieces = commit.pieces.map((piece) => pieceCidFrom(piece.pieceCid))
    if (commit.kind === 'addPieces') {
@@ -116,7 +124,7 @@ index 3a03ef5..16ed310 100644
        dataSetId: BigInt(commit.dataSetId),
        pieces,
        extraData: commit.extraData,
-@@ -405,6 +413,7 @@ export async function submitCommit(
+@@ -405,6 +415,7 @@ export async function submitCommit(
    }
    return createDataSetAndAddPiecesApiRequest({
      serviceURL: options.serviceURL,
@@ -188,333 +196,49 @@ index 3d594a2..bf07675 100644
      throw new LocationHeaderError(location)
    }
  
-diff --git a/packages/synapse-sdk/src/storage/index.ts b/packages/synapse-sdk/src/storage/index.ts
-index eab5786..76905e3 100644
---- a/packages/synapse-sdk/src/storage/index.ts
-+++ b/packages/synapse-sdk/src/storage/index.ts
-@@ -12,6 +12,8 @@ export type { StorageContextOptions } from './context.ts'
- export { StorageContext } from './context.ts'
- export type {
-   CombinedCallbacks,
-+  RhizomeUploadOptions,
-+  RhizomeUploadResult,
-   StorageManagerDownloadOptions,
-   StorageManagerDownloadStreamOptions,
-   StorageManagerOptions,
-diff --git a/packages/synapse-sdk/src/storage/manager.ts b/packages/synapse-sdk/src/storage/manager.ts
-index 72295e6..b47fb25 100644
---- a/packages/synapse-sdk/src/storage/manager.ts
-+++ b/packages/synapse-sdk/src/storage/manager.ts
-@@ -29,7 +29,16 @@ import {
- } from '@filoz/synapse-core/pay'
- import { getDataSetLeafCounts } from '@filoz/synapse-core/pdp-verifier'
- import * as Piece from '@filoz/synapse-core/piece'
--import type { Commit, UploadPieceStreamingData } from '@filoz/synapse-core/sp'
-+import {
-+  type Commit,
-+  prepareAddPieces,
-+  prepareCreateDataSetAndAddPieces,
-+  submitCommit,
-+  type UploadPieceStreamingData,
-+  uploadPieceStreaming,
-+  waitForAddPieces,
-+  waitForCreateDataSetAddPieces,
-+} from '@filoz/synapse-core/sp'
- import { getPDPProviderByAddress } from '@filoz/synapse-core/sp-registry'
- import { calculateUploadCosts, readAllBytes } from '@filoz/synapse-core/utils'
- import {
-@@ -44,6 +53,7 @@ import { CommitError, StoreError } from '../errors/storage.ts'
- import { SPRegistryService } from '../sp-registry/index.ts'
- import type { Synapse } from '../synapse.ts'
- import type {
-+  CommitResult,
-   CopyResult,
-   CreateContextsOptions,
-   DownloadOptions,
-@@ -59,6 +69,8 @@ import type {
-   StorageContextCallbacks,
-   StorageInfo,
-   StorageServiceOptions,
-+  StoreOptions,
-+  StoreResult,
-   TerminateServiceOptions,
-   TerminateServiceResult,
-   UploadCallbacks,
-@@ -142,6 +154,20 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
-   pieceMetadata?: Record<string, string>
- }
- 
-+/** Rhizome handles provider selection and replication; only the client-facing commit is awaited. */
-+export type RhizomeUploadOptions = StoreOptions & {
-+  rhizomeEndpoint: string
-+  pieceMetadata?: Record<string, string>
-+  /** Persist the exact signed commit and ordered upload IDs here to replay via `SP.submitCommit`. */
-+  onCommitPrepared?: (commit: Commit, uploadIds: readonly string[]) => void | Promise<void>
-+} & (
-+    | { dataSetId: bigint; payee?: never; metadata?: never; withCDN?: never }
-+    | { dataSetId?: never; payee: Address; metadata?: Record<string, string>; withCDN?: boolean }
-+  )
-+
-+/** Confirmed client-facing membership, not a report of backend copies. */
-+export type RhizomeUploadResult = StoreResult & CommitResult & { uploadId: string }
-+
- export interface StorageManagerDownloadOptions extends DownloadOptions {
-   context?: StorageContext
-   providerAddress?: Address
-@@ -195,6 +221,112 @@ export class StorageManager {
-     return this._withCDN
-   }
- 
-+  /**
-+   * Stage a piece at the provider selected by Rhizome, without committing it on-chain.
-+   *
-+   * POSTs the known raw `size` and/or expected `pieceCid` to `uploads/preflight` under
-+   * `rhizomeEndpoint`. Rhizome returns `{ uploadId, serviceURL }`, where `serviceURL` is the
-+   * selected provider's absolute PDP service base URL (including any deployment prefix).
-+   */
-+  async storeWithRhizome(
-+    data: UploadPieceStreamingData,
-+    options: StoreOptions & { rhizomeEndpoint: string }
-+  ): Promise<StoreResult & { uploadId: string }> {
-+    const { rhizomeEndpoint, pieceCid, signal, onProgress } = options
-+    const base = rhizomeEndpoint.endsWith('/') ? rhizomeEndpoint : `${rhizomeEndpoint}/`
-+    const response = await fetch(new URL('uploads/preflight', base), {
-+      method: 'POST',
-+      headers: { 'Content-Type': 'application/json' },
-+      body: JSON.stringify({
-+        size: data instanceof Uint8Array ? data.length : undefined,
-+        pieceCid: pieceCid?.toString(),
-+      }),
-+      credentials: 'omit',
-+      redirect: 'error',
-+      signal,
-+    })
-+    if (!response.ok) {
-+      throw new Error(`Rhizome upload preflight failed: HTTP ${response.status}`)
-+    }
-+
-+    const route: { uploadId?: unknown; serviceURL?: unknown } | null = await response.json()
-+    if (typeof route?.uploadId !== 'string' || !route.uploadId || typeof route.serviceURL !== 'string') {
-+      throw new Error('Rhizome upload preflight did not return an upload ID and provider service URL')
-+    }
-+    const serviceURL = URL.parse(route.serviceURL)
-+    if (
-+      serviceURL == null ||
-+      (serviceURL.protocol !== 'https:' && serviceURL.protocol !== 'http:') ||
-+      serviceURL.username ||
-+      serviceURL.password ||
-+      serviceURL.search ||
-+      serviceURL.hash
-+    ) {
-+      throw new Error('Rhizome upload preflight returned an invalid provider service URL')
-+    }
-+
-+    const stored = await uploadPieceStreaming({
-+      serviceURL: serviceURL.href,
-+      data,
-+      pieceCid,
-+      signal,
-+      onProgress,
-+      waitForParked: true,
-+    })
-+    return { ...stored, uploadId: route.uploadId }
-+  }
-+
-+  private async _uploadWithRhizome(
-+    data: UploadPieceStreamingData,
-+    options: RhizomeUploadOptions
-+  ): Promise<RhizomeUploadResult> {
-+    const { dataSetId, rhizomeEndpoint, signal } = options
-+    const stored = await this.storeWithRhizome(data, options)
-+    const signer = this._synapse.sessionClient ?? this._synapse.client
-+    const pieces = [{ pieceCid: stored.pieceCid, metadata: options.pieceMetadata }]
-+    let commit: Commit
-+    if (options.dataSetId != null) {
-+      const dataSet = await this._warmStorageService.getDataSet({ dataSetId: options.dataSetId })
-+      if (dataSet == null) {
-+        throw new Error(`Data set ${options.dataSetId} not found`)
-+      }
-+      commit = await prepareAddPieces(signer, {
-+        dataSetId: options.dataSetId,
-+        clientDataSetId: dataSet.clientDataSetId,
-+        payer: dataSet.payer,
-+        pieces,
-+      })
-+    } else {
-+      commit = await prepareCreateDataSetAndAddPieces(signer, {
-+        payee: options.payee,
-+        payer: this._synapse.client.account.address,
-+        cdn: options.withCDN ?? this._withCDN,
-+        metadata: combineMetadata(options.metadata, { source: this._source }),
-+        pieces,
-+      })
-+    }
-+    const uploadIds = [stored.uploadId]
-+    await options.onCommitPrepared?.(commit, uploadIds)
-+    const submitted = await submitCommit(signer, {
-+      serviceURL: rhizomeEndpoint,
-+      commit,
-+      rhizome: { uploadIds },
-+      signal,
-+    })
-+    const wait = { client: this._synapse.readClient, ...submitted, signal }
-+    const confirmation =
-+      commit.kind === 'addPieces'
-+        ? await waitForAddPieces({ ...wait, payer: commit.payer })
-+        : await waitForCreateDataSetAddPieces(wait)
-+    if (confirmation.pieceIds.length !== 1 || (dataSetId != null && confirmation.dataSetId !== dataSetId)) {
-+      throw new Error('Rhizome commit confirmation does not match the uploaded piece or data set')
-+    }
-+    return { ...stored, ...confirmation, txHash: submitted.txHash, isNewDataSet: dataSetId == null }
-+  }
-+
-+  /** Stage at Rhizome's selected provider, then commit through Rhizome and wait for inclusion. */
-+  upload(data: UploadPieceStreamingData, options: RhizomeUploadOptions): Promise<RhizomeUploadResult>
-+
-   /**
-    * Upload data to Filecoin Onchain Cloud using a store->pull->commit flow across
-    * multiple providers.
-@@ -224,7 +356,14 @@ export class StorageManager {
-    * @throws StoreError if primary store fails (before any data is committed)
-    * @throws CommitError if all commit attempts fail (data stored but not on-chain)
-    */
--  async upload(data: UploadPieceStreamingData, options?: StorageManagerUploadOptions): Promise<UploadResult> {
-+  upload(data: UploadPieceStreamingData, options?: StorageManagerUploadOptions): Promise<UploadResult>
-+  async upload(
-+    data: UploadPieceStreamingData,
-+    options?: StorageManagerUploadOptions | RhizomeUploadOptions
-+  ): Promise<UploadResult | RhizomeUploadResult> {
-+    if (options && 'rhizomeEndpoint' in options) {
-+      return this._uploadWithRhizome(data, options)
-+    }
-     const batching = getPieceBatchingService(this._synapse)
-     if (batching != null) {
-       return this._uploadBatched(data, options, batching, batching.hold())
 diff --git a/packages/synapse-sdk/src/test/storage-upload.test.ts b/packages/synapse-sdk/src/test/storage-upload.test.ts
-index 5003670..f742a01 100644
 --- a/packages/synapse-sdk/src/test/storage-upload.test.ts
 +++ b/packages/synapse-sdk/src/test/storage-upload.test.ts
-@@ -4,10 +4,12 @@
-  * Basic tests for Synapse class
-  */
- 
-+import { rejects } from 'assert'
+@@ -7,7 +7,7 @@
  import type { AccountClient } from '@filoz/synapse-core'
  import { calibration } from '@filoz/synapse-core/chains'
  import * as Mocks from '@filoz/synapse-core/mocks'
 -import type { addPiecesApiRequest } from '@filoz/synapse-core/sp'
-+import * as Piece from '@filoz/synapse-core/piece'
-+import type { addPiecesApiRequest, Commit, createDataSetAndAddPiecesApiRequest } from '@filoz/synapse-core/sp'
++import { type addPiecesApiRequest, submitCommit } from '@filoz/synapse-core/sp'
  import { assert } from 'chai'
  import { setup } from 'iso-web/msw'
  import { HttpResponse, http } from 'msw'
-@@ -59,6 +61,106 @@ describe('Storage Upload', () => {
+@@ -59,6 +59,33 @@ describe('Storage Upload', () => {
      server.resetHandlers()
    })
  
-+  it('stages bytes directly at the Rhizome-selected provider', async () => {
-+    const data = new Uint8Array(127).fill(42)
-+    const pieceCid = (await Piece.calculate(data)).toString()
-+    const baseUrl = 'https://selected.example.com/curio'
-+    const requests: string[] = []
-+    server.use(
-+      http.post('https://rhizome.example.com/msp/uploads/preflight', async ({ request }) => {
-+        assert.deepEqual(await request.json(), { size: data.length })
-+        requests.push('preflight')
-+        return HttpResponse.json({ uploadId: 'upload-123', serviceURL: baseUrl })
-+      }),
-+      http.put(`${baseUrl}/pdp/piece/uploads/:uuid`, async ({ request }) => {
-+        assert.deepEqual(new Uint8Array(await request.arrayBuffer()), data)
-+        requests.push('provider PUT')
-+        return new HttpResponse(null, { status: 204 })
-+      }),
-+      ...Mocks.pdp.streamingUploadHandlers({ baseUrl }),
-+      Mocks.pdp.findPieceHandler(pieceCid, true, { baseUrl })
-+    )
-+
-+    const synapse = new Synapse({ client, source: null })
-+    const stored = await synapse.storage.storeWithRhizome(data, {
-+      rhizomeEndpoint: 'https://rhizome.example.com/msp',
-+    })
-+    assert.deepEqual(requests, ['preflight', 'provider PUT'])
-+    assert.equal(stored.uploadId, 'upload-123')
-+    assert.equal(stored.size, data.length)
-+    assert.equal(stored.pieceCid.toString(), pieceCid)
-+  })
-+
-+  it('does not start a provider upload when Rhizome rejects preflight', async () => {
-+    server.use(http.post('https://rhizome.example.com/uploads/preflight', () => new HttpResponse(null, { status: 503 })))
-+    const synapse = new Synapse({ client, source: null })
-+
-+    await rejects(
-+      synapse.storage.storeWithRhizome(new Uint8Array(127), { rhizomeEndpoint: 'https://rhizome.example.com' }),
-+      /Rhizome upload preflight failed: HTTP 503/
-+    )
-+  })
-+
 +  for (const create of [false, true]) {
-+    it(`stages at the selected provider and commits through Rhizome (${create ? 'new' : 'existing'} data set)`, async () => {
-+      const rhizomeEndpoint = 'https://rhizome.example.com/msp'
-+      const baseUrl = 'https://selected.example.com/curio'
-+      const payee = Mocks.ADDRESSES.serviceProvider1
-+      const data = new Uint8Array(127).fill(4)
-+      const txHash = numberToHex(4, { size: 32 })
-+      const pieceCid = (await Piece.calculate(data)).toString()
-+      const landed: Record<Hex, Mocks.LandedTransaction> = {}
-+      const dataSetId = create ? 23n : 1n
-+      let prepared: Commit | undefined
-+      let parked = false
-+      const path = create ? 'create-and-add' : '1/pieces'
++    it(`replays a prepared ${create ? 'create-and-add' : 'add-pieces'} request with ordered upload IDs`, async () => {
++      const base = `https://rhizome.example.com/msp/deployments/${calibration.id}/${calibration.contracts.fwss.address}`
++      const pieceCid = 'bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy'
++      const common = { clientDataSetId: '1', nonce: '2', payer: client.account.address, pieces: [{ pieceCid }, { pieceCid }], extraData: '0x1234' as const }
++      const commit = create
++        ? { ...common, kind: 'createDataSetAndAddPieces' as const, payee: client.account.address, cdn: false }
++        : { ...common, kind: 'addPieces' as const, dataSetId: '7' }
++      const bodies: unknown[] = []
++      const hash = numberToHex(4, { size: 32 })
 +      server.use(
-+        Mocks.JSONRPC({ ...Mocks.presets.basic, debug: false, ...Mocks.landedTransactions(landed) }),
-+        http.post(`${rhizomeEndpoint}/uploads/preflight`, () =>
-+          HttpResponse.json({ uploadId: 'upload-42', serviceURL: baseUrl })
-+        ),
-+        ...Mocks.pdp.streamingUploadHandlers({ baseUrl }),
-+        http.get(`${baseUrl}/pdp/piece`, ({ request }) => {
-+          assert.equal(new URL(request.url).searchParams.get('pieceCid'), pieceCid)
-+          parked = true
-+          return HttpResponse.json({ pieceCid })
-+        }),
-+        http.post<
-+          Record<string, never>,
-+          addPiecesApiRequest.RequestBody | createDataSetAndAddPiecesApiRequest.RequestBody
-+        >(`${rhizomeEndpoint}/pdp/data-sets/${path}`, async ({ request }) => {
-+          assert.isTrue(parked)
-+          const body = await request.json()
-+          assert.deepEqual(body.pieces, [{ pieceCid, subPieces: [{ subPieceCid: pieceCid }] }])
-+          assert.deepEqual(body.uploadIds, ['upload-42'])
-+          assert.equal(body.extraData, prepared?.extraData)
-+          if (create) {
-+            assert.propertyVal(body, 'recordKeeper', calibration.contracts.fwss.address)
-+          }
-+          landed[txHash] = { dataSetId, pieceIds: [7n], created: create }
-+          return new HttpResponse(null, { status: 201, headers: { Location: `/status/${txHash}` } })
++        http.post(`${base}/pdp/data-sets/${create ? 'create-and-add' : '7/pieces'}`, async ({ request }) => {
++          bodies.push(await request.json())
++          return new HttpResponse(null, { status: 201, headers: { Location: `${base}/status/${hash}` } })
 +        })
 +      )
-+
-+      const synapse = new Synapse({ client, source: null })
-+      const result = await synapse.storage.upload(data, {
-+        rhizomeEndpoint,
-+        ...(create ? { payee } : { dataSetId }),
-+        onCommitPrepared(commit, uploadIds) {
-+          assert.deepEqual(uploadIds, ['upload-42'])
-+          assert.equal(commit.kind, create ? 'createDataSetAndAddPieces' : 'addPieces')
-+          prepared = commit
-+        },
-+      })
-+      assert.equal(result.uploadId, 'upload-42')
-+      assert.equal(result.pieceCid.toString(), pieceCid)
-+      assert.equal(result.txHash, txHash)
-+      assert.equal(result.dataSetId, dataSetId)
-+      assert.deepEqual(result.pieceIds, [7n])
-+      assert.equal(result.isNewDataSet, create)
++      const saved = JSON.parse(JSON.stringify({ commit, uploadIds: ['first', 'second'], base }))
++      const first = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
++      const replay = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
++      const pieces = [{ pieceCid, subPieces: [{ subPieceCid: pieceCid }] }, { pieceCid, subPieces: [{ subPieceCid: pieceCid }] }]
++      const expected = { ...(create ? { recordKeeper: calibration.contracts.fwss.address } : {}), pieces, extraData: '0x1234', uploadIds: ['first', 'second'] }
++      assert.deepEqual(bodies, [expected, expected])
++      assert.equal(first.txHash, hash)
++      assert.equal(replay.txHash, hash)
 +    })
 +  }
 +
    it('should support parallel uploads', async () => {
      const landed: Record<Hex, Mocks.LandedTransaction> = {}
      let uploadCompleteCount = 0
--- 
-2.34.1
-

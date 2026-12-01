@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
@@ -20,11 +21,83 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 )
+
+func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	other := clientservice.Deployment{ChainID: deployment.ChainID, FWSS: "0x" + strings.Repeat("b", 40)}
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
+	installDeployment(t, ctx, pools[0], other.FWSS)
+	work := newTxStore(pools[0])
+	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
+	route := clientservice.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public", CreationURL: "http://curio/tus"}
+	size := uint64(127)
+	upload := must(admissions.CreateDeploymentUpload(ctx, other, "alice", "provider-A", route,
+		clientservice.UploadConstraints{PieceCID: "bafkzcibcaac542av3szurbbscwuu3zjssvfwbpsvbjf6y3tukvlgl2nf5rha6pa",
+			Size: &size, MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}))(t)
+	input := acceptance([2]clientservice.Upload{upload, upload}, "81")
+	input.AddNonce.FWSS = other.FWSS
+	admission := must(admissions.Accept(ctx, input))(t)
+	required := must(work.RequiredScopes(ctx))(t)
+	if len(required) != 1 || required[0] != (txmanager.ExecutionScope{
+		ChainID: other.ChainID, FWSS: other.FWSS, Sender: input.Call.Sender, Target: input.Call.Target,
+	}) {
+		t.Fatalf("retained execution scopes = %+v", required)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+	chain := &takeoverChain{t: t, nonce: 42, want: []string{"sender nonce", "sign", "broadcast"},
+		sign: func(nonce uint64, data []byte, value *big.Int, gas uint64) evm.Signed {
+			if nonce != 42 || !bytes.Equal(data, input.Call.Data) {
+				t.Fatalf("signed the wrong deployment's call: nonce=%d data=%x", nonce, data)
+			}
+			return evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
+		},
+		broadcast: func(context.Context, []byte) error { return nil },
+	}
+	cfg := evm.Config{ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender),
+		Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
+	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
+	cfg.FWSS = common.HexToAddress(other.FWSS)
+	right := txmanager.New(work, chain, cfg, obs, logger, nil)
+	requireError(t, right.ReconcileOne(ctx, ctx), nil)
+	chain.requireDone()
+	saved := must(admissions.GetAdmission(ctx, admission.ID))(t)
+	if saved.State != clientservice.StateSubmitted {
+		t.Fatalf("selected deployment's admission was not submitted: %s", saved.State)
+	}
+
+	// A second FWSS on the same chain shares the sender reservation, even
+	// though a different worker owns each admission.
+	firstInput := acceptance(scopedUploads(t, ctx, admissions), "81")
+	first := must(admissions.Accept(ctx, firstInput))(t)
+	firstClaim := must(work.ClaimDue(ctx, time.Minute))(t)
+	if firstClaim.ID != first.ID {
+		t.Fatalf("claimed admission %s, want %s", firstClaim.ID, first.ID)
+	}
+	_, err = work.ReserveNonce(ctx, firstClaim, 42)
+	requireError(t, err, senderlane.ErrBusy)
+	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, admission.ID)
+	requireError(t, err, nil)
+	secondClaim := must(work.ClaimDue(ctx, time.Minute))(t)
+	requireError(t, work.RecordReceipt(ctx, secondClaim, txmanager.Receipt{
+		TxHash: common.HexToHash("0x01").Hex(), BlockHash: common.HexToHash("0x02").Hex(), BlockNumber: 100,
+		Success: true, DatasetID: "21", PieceIDs: []string{"1", "2", "3"},
+	}, time.Hour), nil)
+	if nonce := must(work.ReserveNonce(ctx, firstClaim, 42))(t); nonce != 43 {
+		t.Fatalf("shared sender lane assigned nonce %d, want 43", nonce)
+	}
+}
 
 func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	acceptor := clientservice.NewStore(pools[0], newTxStore(pools[0]), storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, acceptor), "81")
 	input.Call.Value = "7"
@@ -49,7 +122,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 		},
 	}
 	scope := evm.Config{
-		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)
@@ -72,13 +145,14 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
 	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
 	input := acceptance(scopedUploads(t, ctx, one), "81")
 	input.Call.Value = "7"
 	admission := must(one.Accept(ctx, input))(t)
 	scope := evm.Config{
-		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)
@@ -179,12 +253,13 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	initialWork := newTxStore(pools[0])
 	reader := clientservice.NewStore(pools[0], initialWork, storage.New(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, reader), "81")
 	admission := must(reader.Accept(ctx, input))(t)
 	scope := evm.Config{
-		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)

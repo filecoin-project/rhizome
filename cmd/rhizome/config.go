@@ -15,21 +15,25 @@ import (
 )
 
 type config struct {
-	databaseURL                                     string
-	httpAddr, adminAddr, rpcURL, signerURL, genesis string
-	filecoinPay                                     common.Address
-	backend                                         backendConfig
-	providers                                       []providerConfig
-	client                                          common.Address
-	chain                                           evm.Config
-	exportTrace                                     bool
-	grantIssuer, grantKeyID                         string
-	grantSeed                                       []byte
+	databaseURL                    string
+	httpAddr, adminAddr, signerURL string
+	backend                        backendConfig
+	providers                      []providerConfig
+	clients                        []clientConfig
+	exportTrace                    bool
+	grantIssuer, grantKeyID        string
+	grantSeed                      []byte
+}
+
+type clientConfig struct {
+	rpcURL      string
+	filecoinPay common.Address
+	client      common.Address
+	chain       evm.Config
 }
 
 type chainFile struct {
 	ID          yaml.Node `yaml:"id"`
-	Genesis     string    `yaml:"genesis"`
 	RPCURL      string    `yaml:"rpc_url"`
 	PDP         string    `yaml:"pdp"`
 	FWSS        string    `yaml:"fwss"`
@@ -37,16 +41,17 @@ type chainFile struct {
 }
 
 type configFile struct {
-	Client struct {
-		Chain  chainFile `yaml:"chain"`
-		Sender string    `yaml:"sender"`
-		Payee  string    `yaml:"payee"`
-		Client string    `yaml:"client"`
-	} `yaml:"client"`
+	Deployments map[string]chainFile `yaml:"deployments"`
+	Clients     []struct {
+		Deployment string `yaml:"deployment"`
+		Sender     string `yaml:"sender"`
+		Payee      string `yaml:"payee"`
+		Client     string `yaml:"client"`
+	} `yaml:"clients"`
 	Backend struct {
-		Chain         chainFile `yaml:"chain"`
-		Payer         string    `yaml:"payer"`
-		CreationDepth uint64    `yaml:"creation_depth"`
+		Deployment    string `yaml:"deployment"`
+		Payer         string `yaml:"payer"`
+		CreationDepth uint64 `yaml:"creation_depth"`
 	} `yaml:"backend"`
 	SignerURL string           `yaml:"signer_url"`
 	Providers []providerConfig `yaml:"providers"`
@@ -101,42 +106,77 @@ func loadConfig(serve bool) (config, error) {
 	if err != nil {
 		return c, err
 	}
-	validateChain := func(ch chainFile, name string) (*big.Int, error) {
+	type deployment struct {
+		id       *big.Int
+		rpcURL   string
+		verifier common.Address
+		fwss     common.Address
+		pay      common.Address
+	}
+	type contracts struct{ verifier, pay common.Address }
+	deployments := make(map[string]deployment, len(file.Deployments))
+	networks := make(map[string]contracts)
+	deploymentSelectors := make(map[string]bool)
+	for name, ch := range file.Deployments {
+		if name == "" {
+			return c, errors.New("deployment name must not be empty")
+		}
 		id, ok := new(big.Int).SetString(ch.ID.Value, 10)
-		if ch.ID.Kind != yaml.ScalarNode || ch.ID.Tag != "!!str" || ch.ID.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0 || !ok || id.Sign() <= 0 || !id.IsUint64() || id.String() != ch.ID.Value {
-			return nil, fmt.Errorf("%s.id must be a quoted canonical positive uint64", name)
+		if ch.ID.Kind != yaml.ScalarNode || ch.ID.Tag != "!!str" || ch.ID.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0 || !ok || id.Sign() <= 0 || !id.IsInt64() || id.String() != ch.ID.Value {
+			return c, fmt.Errorf("deployments.%s.id must be a quoted canonical positive int64", name)
 		}
-		if !validHash(ch.Genesis) || !validURL(ch.RPCURL, false) || !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
-			return nil, fmt.Errorf("%s requires a valid genesis, RPC URL and contract addresses", name)
+		if !validURL(ch.RPCURL, false) || !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
+			return c, fmt.Errorf("deployments.%s requires a valid RPC URL and contract addresses", name)
 		}
-		return id, nil
+		d := deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS), common.HexToAddress(ch.FilecoinPay)}
+		binding := contracts{d.verifier, d.pay}
+		if previous, ok := networks[id.String()]; ok && previous != binding {
+			return c, errors.New("deployments on a chain must share verifier and filecoin_pay")
+		}
+		networks[id.String()] = binding
+		selector := id.String() + "/" + strings.ToLower(d.fwss.Hex())
+		if deploymentSelectors[selector] {
+			return c, errors.New("duplicate deployment selector")
+		}
+		deploymentSelectors[selector] = true
+		deployments[name] = d
 	}
-	clientID, err := validateChain(file.Client.Chain, "client.chain")
-	if err != nil {
-		return c, err
-	}
-	backendID, err := validateChain(file.Backend.Chain, "backend.chain")
-	if err != nil {
-		return c, err
+	bc, ok := deployments[file.Backend.Deployment]
+	if !ok {
+		return c, fmt.Errorf("unknown backend deployment %q", file.Backend.Deployment)
 	}
 	if !validAddress(file.Backend.Payer) || file.Backend.CreationDepth == 0 {
 		return c, errors.New("backend requires a valid payer and positive creation_depth")
 	}
-	cc, bc := file.Client.Chain, file.Backend.Chain
-	c.chain.ChainID = clientID
-	c.chain.Verifier, c.chain.FWSS = common.HexToAddress(cc.PDP), common.HexToAddress(cc.FWSS)
-	c.genesis, c.rpcURL, c.filecoinPay = cc.Genesis, cc.RPCURL, common.HexToAddress(cc.FilecoinPay)
-	c.backend = backendConfig{ChainID: backendID.String(), Genesis: strings.ToLower(bc.Genesis), RPCURL: bc.RPCURL, Verifier: strings.ToLower(common.HexToAddress(bc.PDP).Hex()), FWSS: strings.ToLower(common.HexToAddress(bc.FWSS).Hex()), FilecoinPay: strings.ToLower(common.HexToAddress(bc.FilecoinPay).Hex()), Payer: strings.ToLower(common.HexToAddress(file.Backend.Payer).Hex()), CreationDepth: file.Backend.CreationDepth}
+	c.backend = backendConfig{ChainID: bc.id.String(), RPCURL: bc.rpcURL, Verifier: strings.ToLower(bc.verifier.Hex()), FWSS: strings.ToLower(bc.fwss.Hex()), FilecoinPay: strings.ToLower(bc.pay.Hex()), Payer: strings.ToLower(common.HexToAddress(file.Backend.Payer).Hex()), CreationDepth: file.Backend.CreationDepth}
+	if len(file.Clients) == 0 {
+		return c, errors.New("at least one client deployment is required")
+	}
+	selectors := make(map[string]bool)
+	for _, entry := range file.Clients {
+		d, ok := deployments[entry.Deployment]
+		if !ok {
+			return c, fmt.Errorf("unknown client deployment %q", entry.Deployment)
+		}
+		if selectors[entry.Deployment] {
+			return c, errors.New("duplicate client deployment")
+		}
+		selectors[entry.Deployment] = true
+		if serve && (!validAddress(entry.Sender) || !validAddress(entry.Payee) || !validAddress(entry.Client)) {
+			return c, errors.New("client requires valid sender, payee and client addresses")
+		}
+		c.clients = append(c.clients, clientConfig{
+			rpcURL: d.rpcURL, filecoinPay: d.pay, client: common.HexToAddress(entry.Client),
+			chain: evm.Config{ChainID: d.id, Verifier: d.verifier, FWSS: d.fwss,
+				Sender: common.HexToAddress(entry.Sender), Payee: common.HexToAddress(entry.Payee)},
+		})
+	}
 	if !serve {
 		return c, nil
-	}
-	if !validAddress(file.Client.Sender) || !validAddress(file.Client.Payee) || !validAddress(file.Client.Client) {
-		return c, errors.New("client requires valid sender, payee and client addresses")
 	}
 	if !validURL(file.SignerURL, false) {
 		return c, errors.New("signer_url must be an absolute HTTP(S) URL")
 	}
-	c.chain.Sender, c.chain.Payee, c.client = common.HexToAddress(file.Client.Sender), common.HexToAddress(file.Client.Payee), common.HexToAddress(file.Client.Client)
 	c.signerURL = file.SignerURL
 	c.providers, err = loadProviders(file.Providers)
 	if err != nil {

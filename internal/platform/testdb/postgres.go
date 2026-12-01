@@ -11,6 +11,7 @@ import (
 
 	postgres "github.com/fergusstrange/embedded-postgres/v2"
 	"github.com/fergusstrange/embedded-postgres/v2/eptest"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -60,4 +61,20 @@ func Postgres(t *testing.T, n int) (context.Context, []*pgxpool.Pool) {
 		pools[i] = pool
 	}
 	return ctx, pools
+}
+
+// Deployments installs the immutable chain bindings needed by an isolated test.
+func Deployments(t *testing.T, ctx context.Context, pool *pgxpool.Pool, deployments ...chainevidence.Deployment) {
+	t.Helper()
+	err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		for _, d := range deployments {
+			if err := chainevidence.InstallDeployment(ctx, tx, d); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

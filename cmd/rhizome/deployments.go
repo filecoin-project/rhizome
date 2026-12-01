@@ -15,29 +15,61 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/storage"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
 type backendConfig struct {
-	ChainID, Genesis, FWSS, Verifier, FilecoinPay, Payer string
-	RPCURL                                               string
-	CreationDepth                                        uint64
+	ChainID, FWSS, Verifier, FilecoinPay, Payer string
+	RPCURL                                      string
+	CreationDepth                               uint64
 }
 
 func (c backendConfig) binding() storage.Binding {
-	return storage.Binding{ChainID: c.ChainID, Genesis: c.Genesis, FWSS: c.FWSS, Verifier: c.Verifier, FilecoinPay: c.FilecoinPay, Payer: c.Payer}
+	return storage.Binding{ChainID: c.ChainID, FWSS: c.FWSS, Verifier: c.Verifier, FilecoinPay: c.FilecoinPay, Payer: c.Payer}
 }
 
-func (c config) deployments() (client, backend chainevidence.Deployment) {
-	client = chainevidence.Deployment{ChainID: c.chain.ChainID.String(), Genesis: common.HexToHash(c.genesis),
+func (c clientConfig) deployment() chainevidence.Deployment {
+	return chainevidence.Deployment{ChainID: c.chain.ChainID.String(),
 		Verifier: c.chain.Verifier, FWSS: c.chain.FWSS, FilecoinPay: c.filecoinPay}
-	backend = chainevidence.Deployment{ChainID: c.backend.ChainID, Genesis: common.HexToHash(c.backend.Genesis),
-		Verifier: common.HexToAddress(c.backend.Verifier), FWSS: common.HexToAddress(c.backend.FWSS),
-		FilecoinPay: common.HexToAddress(c.backend.FilecoinPay)}
-	return client, backend
+}
+
+func (c backendConfig) deployment() chainevidence.Deployment {
+	return chainevidence.Deployment{ChainID: c.ChainID,
+		Verifier: common.HexToAddress(c.Verifier), FWSS: common.HexToAddress(c.FWSS),
+		FilecoinPay: common.HexToAddress(c.FilecoinPay)}
+}
+
+func requireDeployments(configured []clientConfig, required []clientservice.RequiredDeployment) error {
+	available := make(map[clientservice.Deployment]clientConfig, len(configured))
+	for _, c := range configured {
+		available[clientservice.Deployment{ChainID: c.chain.ChainID.String(), FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
+	}
+	for _, d := range required {
+		c, ok := available[d.Deployment]
+		if !ok || c.client != common.HexToAddress(d.Client) || (d.Payee != "" && c.chain.Payee != common.HexToAddress(d.Payee)) {
+			return fmt.Errorf("retained client deployment %s/%s and its client identity and admission payee must remain configured", d.ChainID, d.FWSS)
+		}
+	}
+	return nil
+}
+
+func requireTransactionScopes(configured []clientConfig, required []txmanager.ExecutionScope) error {
+	available := make(map[clientservice.Deployment]clientConfig, len(configured))
+	for _, c := range configured {
+		available[clientservice.Deployment{ChainID: c.chain.ChainID.String(), FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
+	}
+	for _, d := range required {
+		c, ok := available[clientservice.Deployment{ChainID: d.ChainID, FWSS: d.FWSS}]
+		if !ok || c.chain.Sender != common.HexToAddress(d.Sender) || c.chain.Verifier != common.HexToAddress(d.Target) {
+			return fmt.Errorf("retained transaction scope for %s/%s must remain configured", d.ChainID, d.FWSS)
+		}
+	}
+	return nil
 }
 
 type providerConfig struct {
@@ -96,18 +128,13 @@ func validAddress(s string) bool {
 	return common.IsHexAddress(s) && common.HexToAddress(s) != (common.Address{})
 }
 
-func validHash(s string) bool {
-	var hash common.Hash
-	return hash.UnmarshalText([]byte(s)) == nil && hash != (common.Hash{})
-}
-
 func validURL(s string, https bool) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.Hostname() != "" && u.User == nil && u.Fragment == "" && u.RawQuery == "" && !u.ForceQuery &&
 		(u.Scheme == "https" || !https && u.Scheme == "http")
 }
 
-func checkNetwork(ctx context.Context, endpoint, chainID, expected string) error {
+func checkNetwork(ctx context.Context, endpoint, chainID string) error {
 	client, err := rpc.DialContext(ctx, endpoint)
 	if err != nil {
 		return err
@@ -119,13 +146,6 @@ func checkNetwork(ctx context.Context, endpoint, chainID, expected string) error
 	}
 	if (*big.Int)(&observed).String() != chainID {
 		return errors.New("chain RPC chain ID does not match configured identity")
-	}
-	block, err := chainevidence.ReadBlock(ctx, client, "0x0")
-	if err != nil {
-		return err
-	}
-	if block == nil || uint64(*block.Number) != 0 || block.Hash != common.HexToHash(expected) {
-		return errors.New("chain RPC genesis does not match configured identity")
 	}
 	return nil
 }

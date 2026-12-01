@@ -10,7 +10,7 @@ CREATE DOMAIN assignable_sender_nonce AS uint64
     CHECK (VALUE < 18446744073709551615);
 
 CREATE TABLE senders (
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     sender text NOT NULL,
     -- Protect against a chain observation made before another claim finished.
     next_nonce uint64,
@@ -22,7 +22,7 @@ CREATE TABLE senders (
 CREATE TABLE client_uploads (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     client text NOT NULL,
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     fwss text NOT NULL CHECK (fwss <> ''),
     provider_id text NOT NULL CHECK (provider_id <> ''),
     service_url text NOT NULL CHECK (service_url <> ''),
@@ -33,16 +33,17 @@ CREATE TABLE client_uploads (
     piece_cid text CHECK (piece_cid <> ''),
     piece_size bigint CHECK (piece_size > 0),
     CHECK (piece_cid IS NULL OR piece_size IS NOT NULL),
-    UNIQUE (client, id)
+    UNIQUE (client, id, chain_id, fwss)
 );
 
 CREATE TABLE client_admissions (
     id uuid PRIMARY KEY,
     transaction_request_id uuid NOT NULL UNIQUE,
     client text NOT NULL,
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     fwss text NOT NULL,
     payer text NOT NULL,
+    payee text NOT NULL CHECK (payee <> ''),
     add_nonce uint256 NOT NULL,
     create_nonce uint256,
     client_dataset_id uint256 NOT NULL,
@@ -57,7 +58,7 @@ CREATE TABLE client_admissions (
     current_inclusion_revision bigint CHECK (current_inclusion_revision > 0),
     failed boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    UNIQUE (id, client),
+    UNIQUE (id, client, chain_id, fwss),
     UNIQUE (id, chain_id),
     CHECK ((dataset_id IS NULL) = (create_nonce IS NOT NULL)),
     CHECK (create_nonce IS NULL OR (create_nonce = client_dataset_id AND create_nonce <> add_nonce))
@@ -67,6 +68,8 @@ CREATE TABLE client_entries (
     admission_id uuid NOT NULL,
     entry_index integer NOT NULL CHECK (entry_index >= 0),
     client text NOT NULL,
+    chain_id bigint NOT NULL,
+    fwss text NOT NULL,
     upload_id uuid NOT NULL,
     piece_cid text NOT NULL CHECK (piece_cid <> ''),
     observed_at timestamptz NOT NULL,
@@ -74,8 +77,9 @@ CREATE TABLE client_entries (
     witness_ready boolean NOT NULL CHECK (witness_ready),
     service_requested boolean NOT NULL DEFAULT true,
     PRIMARY KEY (admission_id, entry_index),
-    FOREIGN KEY (admission_id, client) REFERENCES client_admissions (id, client),
-    CONSTRAINT entries_upload_fk FOREIGN KEY (client, upload_id) REFERENCES client_uploads (client, id)
+    FOREIGN KEY (admission_id, client, chain_id, fwss) REFERENCES client_admissions (id, client, chain_id, fwss),
+    CONSTRAINT entries_upload_fk FOREIGN KEY (client, upload_id, chain_id, fwss)
+        REFERENCES client_uploads (client, id, chain_id, fwss)
 );
 
 CREATE TABLE client_admission_work (
@@ -97,7 +101,7 @@ ALTER TABLE client_admissions ADD FOREIGN KEY (id, current_inclusion_revision)
     REFERENCES client_inclusions (admission_id, inclusion_revision);
 
 CREATE TABLE client_memberships (
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     dataset_id uint256 NOT NULL,
     piece_id uint256 NOT NULL,
     admission_id uuid NOT NULL,
@@ -111,7 +115,7 @@ CREATE TABLE client_memberships (
 );
 
 CREATE TABLE chain_reconciliation_basis (
-    chain_id uint256 PRIMARY KEY,
+    chain_id bigint PRIMARY KEY,
     branch bigint NOT NULL DEFAULT 1 CHECK (branch > 0)
 );
 
@@ -121,7 +125,7 @@ CREATE TABLE tx_requests (
     caller_scope text NOT NULL DEFAULT '',
     caller_operation_id uuid NOT NULL,
     wake_key uuid NOT NULL,
-    chain_id uint256 NOT NULL REFERENCES chain_reconciliation_basis (chain_id),
+    chain_id bigint NOT NULL REFERENCES chain_reconciliation_basis (chain_id),
     sender text NOT NULL,
     target text NOT NULL,
     value uint256 NOT NULL,
@@ -152,6 +156,9 @@ CREATE TABLE tx_requests (
     CHECK ((state = 'confirmed') = (inclusion_revision IS NOT NULL)),
     CHECK (receipt_block_hash IS NULL OR validated_branch IS NOT NULL)
 );
+ALTER TABLE client_admissions ADD FOREIGN KEY (transaction_request_id, chain_id)
+    REFERENCES tx_requests (id, chain_id) DEFERRABLE INITIALLY DEFERRED;
+
 
 CREATE UNIQUE INDEX sender_nonce_assignments
     ON tx_requests (chain_id, sender, sender_nonce) WHERE sender_nonce IS NOT NULL;
@@ -165,7 +172,7 @@ CREATE INDEX tx_receipt_revalidation ON tx_requests (chain_id, validated_branch)
 CREATE TABLE tx_attempts (
     request_id uuid NOT NULL,
     attempt_number integer NOT NULL CHECK (attempt_number IN (1, 2)),
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     signed_hash text NOT NULL,
     signed_bytes bytea NOT NULL CHECK (octet_length(signed_bytes) > 0),
     issued boolean NOT NULL DEFAULT false,
@@ -175,7 +182,7 @@ CREATE TABLE tx_attempts (
 );
 
 CREATE TABLE tx_fwss_nonce_claims (
-    chain_id uint256 NOT NULL,
+    chain_id bigint NOT NULL,
     fwss text NOT NULL,
     payer text NOT NULL,
     nonce uint256 NOT NULL,
@@ -209,15 +216,20 @@ ALTER TABLE tx_requests ADD FOREIGN KEY (id, receipt_block_hash)
 CREATE TABLE fulfillment_datasets (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     scope text NOT NULL CHECK (scope <> ''),
+    chain_id bigint NOT NULL,
+    fwss text NOT NULL,
     dataset uint64 NOT NULL CHECK (dataset > 0),
-    UNIQUE (scope, dataset)
+    UNIQUE (scope, dataset),
+    UNIQUE (id, scope),
+    UNIQUE (id, chain_id)
 );
 
 CREATE TABLE fulfillment_dataset_work (
-    id uuid PRIMARY KEY REFERENCES fulfillment_datasets (id),
+    id uuid PRIMARY KEY,
     -- Duplicated to make each deployment's due scan bounded without a domain lock.
     scope text NOT NULL,
     due_at timestamptz DEFAULT clock_timestamp(),
+    FOREIGN KEY (id, scope) REFERENCES fulfillment_datasets (id, scope),
     lease_until timestamptz,
     generation bigint NOT NULL DEFAULT 0,
     claim_at timestamptz GENERATED ALWAYS AS (coalesce(lease_until, due_at)) STORED
@@ -225,8 +237,9 @@ CREATE TABLE fulfillment_dataset_work (
 CREATE INDEX fulfillment_due_datasets ON fulfillment_dataset_work (scope, claim_at, id) WHERE claim_at IS NOT NULL;
 
 CREATE TABLE fulfillment_actions (
-    id uuid PRIMARY KEY REFERENCES tx_requests (id) DEFERRABLE INITIALLY DEFERRED,
-    dataset_id uuid NOT NULL REFERENCES fulfillment_datasets (id),
+    id uuid PRIMARY KEY,
+    dataset_id uuid NOT NULL,
+    chain_id bigint NOT NULL,
     semantic_key text NOT NULL,
     expected bytea NOT NULL,
     is_proof boolean NOT NULL,
@@ -234,7 +247,9 @@ CREATE TABLE fulfillment_actions (
     resolved_at timestamptz,
     awaiting_outcome boolean NOT NULL DEFAULT true,
     applied_revision bigint NOT NULL DEFAULT 0 CHECK (applied_revision >= 0),
-    applied_success boolean NOT NULL DEFAULT false
+    applied_success boolean NOT NULL DEFAULT false,
+    FOREIGN KEY (dataset_id, chain_id) REFERENCES fulfillment_datasets (id, chain_id),
+    FOREIGN KEY (id, chain_id) REFERENCES tx_requests (id, chain_id) DEFERRABLE INITIALLY DEFERRED
 );
 CREATE UNIQUE INDEX fulfillment_one_open_action ON fulfillment_actions (dataset_id) WHERE resolved_at IS NULL;
 CREATE INDEX fulfillment_outstanding_actions ON fulfillment_actions (dataset_id) WHERE awaiting_outcome;

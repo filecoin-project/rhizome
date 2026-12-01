@@ -1,11 +1,12 @@
 CREATE TABLE storage_backend_binding (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    chain_id uint256 NOT NULL,
-    genesis text NOT NULL,
+    chain_id bigint NOT NULL,
     fwss text NOT NULL,
     verifier text NOT NULL,
     filecoin_pay text NOT NULL,
-    payer text NOT NULL
+    payer text NOT NULL,
+    FOREIGN KEY (chain_id, fwss) REFERENCES chain_deployments (chain_id, fwss),
+    FOREIGN KEY (chain_id, verifier, filecoin_pay) REFERENCES chain_networks (chain_id, verifier, filecoin_pay)
 );
 
 CREATE TABLE storage_pieces (

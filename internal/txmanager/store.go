@@ -82,7 +82,7 @@ type Claim struct {
 }
 
 type claimScope struct {
-	chainID, sender, target, proofScope string
+	chainID, sender, target, fwss, proofScope string
 }
 
 type receiptBlock struct {
@@ -105,7 +105,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		row, err := q.ClaimDue(ctx, transactions.ClaimDueParams{LeaseUs: lease.Microseconds(),
-			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target, ProofScope: scope.proofScope})
+			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target, ScopeFwss: scope.fwss, ProofScope: scope.proofScope})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

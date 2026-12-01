@@ -62,9 +62,13 @@ WITH due AS (
       AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND ($2::text = '' OR
-           a.chain_id = nullif($2::text, '')::numeric AND a.sender = $3::text
+           a.chain_id = nullif($2::text, '')::bigint AND a.sender = $3::text
            AND a.target = $4::text
-           AND (a.caller_module <> 'proving' OR a.caller_scope = $5::text))
+           AND ((a.caller_module = 'proving' AND a.caller_scope = $5::text)
+                OR (a.caller_module = 'client' AND EXISTS (
+                    SELECT 1 FROM client_admissions c
+                    WHERE c.transaction_request_id = a.id AND c.chain_id = a.chain_id
+                      AND c.fwss = $6::text))))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -81,6 +85,7 @@ type ClaimDueParams struct {
 	ScopeSender string
 	ScopeTarget string
 	ProofScope  string
+	ScopeFwss   string
 }
 
 type ClaimDueRow struct {
@@ -96,6 +101,7 @@ func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow
 		arg.ScopeSender,
 		arg.ScopeTarget,
 		arg.ProofScope,
+		arg.ScopeFwss,
 	)
 	var i ClaimDueRow
 	err := row.Scan(&i.ID, &i.Generation, &i.SenderNonce)
@@ -120,7 +126,7 @@ func (q *Queries) ClearReceipt(ctx context.Context, arg ClearReceiptParams) erro
 }
 
 const currentBasis = `-- name: CurrentBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::text::numeric
+SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::text::bigint
 `
 
 func (q *Queries) CurrentBasis(ctx context.Context, chainID string) (int64, error) {
@@ -159,7 +165,7 @@ const findRequestByHash = `-- name: FindRequestByHash :one
 SELECT a.id
 FROM tx_attempts s JOIN tx_requests a ON a.id = s.request_id
 WHERE s.signed_hash = $1::text AND
-    ($2::text = '' OR s.chain_id = nullif($2::text, '')::numeric)
+    ($2::text = '' OR s.chain_id = nullif($2::text, '')::bigint)
 ORDER BY s.chain_id LIMIT 1
 `
 

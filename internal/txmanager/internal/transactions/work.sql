@@ -5,9 +5,13 @@ WITH due AS (
       AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND (sqlc.arg(scope_chain)::text = '' OR
-           a.chain_id = nullif(sqlc.arg(scope_chain)::text, '')::numeric AND a.sender = sqlc.arg(scope_sender)::text
+           a.chain_id = nullif(sqlc.arg(scope_chain)::text, '')::bigint AND a.sender = sqlc.arg(scope_sender)::text
            AND a.target = sqlc.arg(scope_target)::text
-           AND (a.caller_module <> 'proving' OR a.caller_scope = sqlc.arg(proof_scope)::text))
+           AND ((a.caller_module = 'proving' AND a.caller_scope = sqlc.arg(proof_scope)::text)
+                OR (a.caller_module = 'client' AND EXISTS (
+                    SELECT 1 FROM client_admissions c
+                    WHERE c.transaction_request_id = a.id AND c.chain_id = a.chain_id
+                      AND c.fwss = sqlc.arg(scope_fwss)::text))))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -36,7 +40,7 @@ WHERE a.id = $1;
 SELECT a.id
 FROM tx_attempts s JOIN tx_requests a ON a.id = s.request_id
 WHERE s.signed_hash = sqlc.arg(hash)::text AND
-    (sqlc.arg(chain_id)::text = '' OR s.chain_id = nullif(sqlc.arg(chain_id)::text, '')::numeric)
+    (sqlc.arg(chain_id)::text = '' OR s.chain_id = nullif(sqlc.arg(chain_id)::text, '')::bigint)
 ORDER BY s.chain_id LIMIT 1;
 
 -- name: FirstHash :one
@@ -64,7 +68,7 @@ INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, sign
 SELECT id, 1, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea FROM signed;
 
 -- name: CurrentBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = sqlc.arg(chain_id)::text::numeric;
+SELECT branch FROM chain_reconciliation_basis WHERE chain_id = sqlc.arg(chain_id)::text::bigint;
 
 -- name: SaveCancellation :exec
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)

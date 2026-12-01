@@ -13,7 +13,7 @@ import (
 
 const claimFWSS = `-- name: ClaimFWSS :execrows
 INSERT INTO tx_fwss_nonce_claims (chain_id, fwss, payer, nonce, owner_module, operation_id, role, authorization_digest)
-VALUES ($1::text::numeric, $2, $3, $4::text::numeric,
+VALUES ($1::text::bigint, $2, $3, $4::text::numeric,
     $5, $6, $7, $8)
 ON CONFLICT DO NOTHING
 `
@@ -50,7 +50,7 @@ const enqueue = `-- name: Enqueue :one
 INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, sender, target,
     value, gas_limit, calldata, expected_entry_count, expected_dataset_id)
 VALUES ($1, $2, $3, $4, $5,
-    $6::text::numeric, $7, $8, $9::text::numeric,
+    $6::text::bigint, $7, $8, $9::text::numeric,
     $10::numeric, $11, $12,
     nullif($13::text, '')::numeric)
 ON CONFLICT (caller_module, caller_operation_id) DO NOTHING RETURNING id
@@ -95,7 +95,7 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 
 const fWSSOwner = `-- name: FWSSOwner :one
 SELECT owner_module, operation_id, role, authorization_digest FROM tx_fwss_nonce_claims
-WHERE chain_id = $1::text::numeric AND fwss = $2
+WHERE chain_id = $1::text::bigint AND fwss = $2
     AND payer = $3 AND nonce = $4::text::numeric
 `
 
@@ -135,7 +135,7 @@ SELECT id FROM tx_requests
 WHERE id = $1 AND caller_module = $2
     AND caller_scope = $3
     AND caller_operation_id = $4 AND wake_key = $5
-    AND chain_id = $6::text::numeric
+    AND chain_id = $6::text::bigint
     AND sender = $7 AND target = $8 AND value = $9::text::numeric
     AND gas_limit = $10::numeric AND calldata = $11
     AND expected_entry_count = $12
@@ -177,4 +177,45 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const requiredScopes = `-- name: RequiredScopes :many
+SELECT DISTINCT a.chain_id::text AS chain_id, a.sender, a.target, c.fwss
+FROM tx_requests a JOIN client_admissions c ON c.transaction_request_id = a.id
+UNION
+SELECT DISTINCT a.chain_id::text AS chain_id, a.sender, a.target, d.fwss
+FROM tx_requests a JOIN fulfillment_actions p ON p.id = a.id
+JOIN fulfillment_datasets d ON d.id = p.dataset_id
+`
+
+type RequiredScopesRow struct {
+	ChainID string
+	Sender  string
+	Target  string
+	Fwss    string
+}
+
+func (q *Queries) RequiredScopes(ctx context.Context) ([]RequiredScopesRow, error) {
+	rows, err := q.db.Query(ctx, requiredScopes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RequiredScopesRow
+	for rows.Next() {
+		var i RequiredScopesRow
+		if err := rows.Scan(
+			&i.ChainID,
+			&i.Sender,
+			&i.Target,
+			&i.Fwss,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

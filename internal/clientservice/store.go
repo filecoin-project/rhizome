@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,12 +70,40 @@ type Deployment struct {
 
 func (d Deployment) normalize() (Deployment, error) {
 	var err error
-	d.ChainID, err = uint256(d.ChainID)
+	d.ChainID, err = parseChainID(d.ChainID)
 	if err != nil {
 		return d, err
 	}
 	d.FWSS, err = hexWord(d.FWSS, 40)
 	return d, err
+}
+
+// RequiredDeployment identifies the client, selector, and admission payee
+// retained by an upload or accepted admission. Uploads have no payee.
+type RequiredDeployment struct {
+	Deployment
+	Client, Payee string
+}
+
+// RequiredDeployments returns bindings needed to recover accepted operations
+// or use retained uploads after a restart. A creation deadline does not expire
+// an upload whose provider resource was already created.
+func (s *Store) RequiredDeployments(ctx context.Context) ([]RequiredDeployment, error) {
+	rows, err := s.pool.Query(ctx, `SELECT chain_id::text, fwss, client, payee FROM client_admissions
+		UNION SELECT chain_id::text, fwss, client, '' FROM client_uploads`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var deployments []RequiredDeployment
+	for rows.Next() {
+		var d RequiredDeployment
+		if err := rows.Scan(&d.ChainID, &d.FWSS, &d.Client, &d.Payee); err != nil {
+			return nil, err
+		}
+		deployments = append(deployments, d)
+	}
+	return deployments, rows.Err()
 }
 
 func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deployment, client string, providerID ProviderID,
@@ -161,6 +190,18 @@ func hexWord(s string, digits int) (string, error) {
 		return "", fmt.Errorf("%w: expected %d hex digits", ErrInvalid, digits)
 	}
 	return "0x" + strings.ToLower(s), nil
+}
+
+func parseChainID(s string) (string, error) {
+	s, err := uint256(s)
+	if err != nil {
+		return "", err
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 {
+		return "", fmt.Errorf("%w: chain ID must be a positive signed 64-bit integer", ErrInvalid)
+	}
+	return s, nil
 }
 
 func uint256(s string) (string, error) {

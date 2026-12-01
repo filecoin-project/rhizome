@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,21 +28,50 @@ const testProofScope = "test-proof"
 func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *txmanager.Store) (pgtype.UUID, txmanager.Call) {
 	t.Helper()
 	const dataset = uint64(21)
-	requireError(t, proving.NewStore(pool).RegisterDataset(ctx, testProofScope, dataset), nil)
+	requireError(t, proving.NewStore(pool).RegisterDataset(ctx, testProofScope, deployment.ChainID, deployment.FWSS, dataset), nil)
 	var wake, id pgtype.UUID
 	requireError(t, pool.QueryRow(ctx, `SELECT id FROM fulfillment_datasets WHERE scope = $1 AND dataset = 21`, testProofScope).Scan(&wake), nil)
 	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&id), nil)
 	call := txmanager.Call{ChainID: "314159", Sender: "0x0000000000000000000000000000000000000001",
-		Target: "0x0000000000000000000000000000000000000002", Value: "9", GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
+		Target: "0x" + strings.Repeat("d", 40), Value: "9", GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return store.EnqueueProof(ctx, tx, id, wake, call, testProofScope)
 	}), nil)
 	return id, call
 }
 
+func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
+	otherFWSS := "0x" + strings.Repeat("b", 40)
+	installDeployment(t, ctx, pools[0], otherFWSS)
+	store := newTxStore(pools[0])
+	id, call := enqueueProof(t, ctx, pools[0], store)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+	chain := &takeoverChain{t: t}
+	cfg := proofConfig(call)
+	cfg.FWSS = common.HexToAddress(otherFWSS)
+	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger,
+		&proofPolicyFixture{t: t, scope: "other-proof"})
+	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
+	withoutProof := txmanager.New(store, chain, cfg, obs, logger, nil)
+	requireError(t, withoutProof.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
+	cfg.FWSS = common.HexToAddress(deployment.FWSS)
+	right := txmanager.New(store, chain, cfg, obs, logger, &proofPolicyFixture{t: t, id: id, call: call})
+	requireError(t, right.ReconcileOne(ctx, ctx), nil)
+	chain.requireDone()
+	if request := must(store.GetRequest(ctx, id))(t); !request.Outcome.Stopped {
+		t.Fatal("the owning proof worker did not reconcile its retained action")
+	}
+}
+
 func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	first, next := newTxStore(pools[0]), newTxStore(pools[1])
 	id, call := enqueueProof(t, ctx, pools[0], first)
 	cfg := proofConfig(call)
@@ -151,6 +181,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -177,6 +208,7 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -222,7 +254,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 }
 
 func proofConfig(call txmanager.Call) evm.Config {
-	return evm.Config{ChainID: big.NewInt(314159), Sender: common.HexToAddress(call.Sender), Verifier: common.HexToAddress(call.Target)}
+	return evm.Config{ChainID: big.NewInt(314159), Sender: common.HexToAddress(call.Sender), Verifier: common.HexToAddress(call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
 }
 
 type proofTransportFixture struct {
@@ -242,9 +274,15 @@ type proofPolicyFixture struct {
 	valid        bool
 	mined, block common.Hash
 	lookups      []common.Hash
+	scope        string
 }
 
-func (*proofPolicyFixture) ProofScope() string { return testProofScope }
+func (p *proofPolicyFixture) ProofScope() string {
+	if p.scope != "" {
+		return p.scope
+	}
+	return testProofScope
+}
 
 func (p *proofPolicyFixture) assertAction(id pgtype.UUID, call txmanager.Call) {
 	p.t.Helper()

@@ -23,6 +23,24 @@ type Call struct {
 	Data                           []byte
 }
 
+// ExecutionScope is a retained transaction's configured deployment and
+// signing identity. Changing a sender would strand its durable attempts.
+type ExecutionScope struct {
+	ChainID, FWSS, Sender, Target string
+}
+
+func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
+	rows, err := s.q.RequiredScopes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scopes := make([]ExecutionScope, len(rows))
+	for i, row := range rows {
+		scopes[i] = ExecutionScope{ChainID: row.ChainID, FWSS: row.Fwss, Sender: row.Sender, Target: row.Target}
+	}
+	return scopes, nil
+}
+
 // Enqueue persists or recovers an exact call in the caller's acceptance transaction.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, operation, wake pgtype.UUID, call Call,
 	entryCount int32, datasetID string) (pgtype.UUID, error) {

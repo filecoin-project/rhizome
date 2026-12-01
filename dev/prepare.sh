@@ -10,7 +10,6 @@ anvil_rev=0fafabdd35392d415cdca121c94f7d15a59cdad3
 curio_rev=f5a416f633d82d293e278e7b1bb4ca135e0b6e16
 fwss_rev=$(<"$root/dev/fwss.rev")
 evm_rev=98409233b4ed9fb79efa013fe17ad42b155adf03
-synapse_rev=9f5b6310afe779366e27bcaf7c3c83be92947e44
 synapse_base=82833c2257aec923857107c50a0850e59c2821da
 
 case ${1:-stack} in
@@ -52,22 +51,14 @@ pinned_source() {
 if [[ ${1:-stack} == synapse ]]; then
   # Synapse records a Node 26 runtime and pnpm version in the workspace.
   node -e 'if (+process.versions.node.split(".")[0] < 26) { console.error("Synapse smoke requires Node 26 or later"); process.exit(1) }'
-  local_synapse=$root/extern/synapse
-  synapse=$cache/synapse-$synapse_rev
+  patch=$root/dev/synapse-rhizome.patch
+  patch_hash=$(sha256sum "$patch" | cut -d' ' -f1)
+  synapse=$cache/synapse-$synapse_base-$patch_hash
   remote=https://github.com/FilOzone/synapse-sdk.git
-  if [[ $(git -C "$synapse" rev-parse --verify HEAD 2>/dev/null || :) != "$synapse_rev" ||
-        ! -f "$synapse/package.json" ]]; then
-    if git -C "$local_synapse" cat-file -e "$synapse_rev^{commit}" 2>/dev/null; then
-      pinned_source synapse "$synapse_rev" "$remote" >&2
-    else
-      pinned_source synapse "$synapse_base" "$remote" "$synapse" >&2
-      git -C "$synapse" -c user.name=Kubuxu -c user.email=oss@kubuxu.com -c core.hooksPath=/dev/null \
-        am --no-gpg-sign --committer-date-is-author-date "$root/dev/synapse-rhizome.patch" >&2
-    fi
-  fi
-  if [[ $(git -C "$synapse" rev-parse HEAD) != "$synapse_rev" ]]; then
-    printf 'Synapse revision mismatch; expected %s in %s\n' "$synapse_rev" "$synapse" >&2
-    exit 1
+  pinned_source synapse "$synapse_base" "$remote" "$synapse" >&2
+  if ! git -C "$synapse" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$synapse" apply --check "$patch"
+    git -C "$synapse" apply "$patch"
   fi
   if [[ ! -f "$synapse/.rhizome-built" ]]; then
     (cd "$synapse" && pnpm --filter synapse --filter '@filoz/synapse-sdk...' install --frozen-lockfile &&

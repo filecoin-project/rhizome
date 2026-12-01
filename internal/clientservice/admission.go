@@ -33,6 +33,7 @@ type Call struct {
 
 type Acceptance struct {
 	Client, ClientDatasetID, DatasetID string // DatasetID is empty for create-and-add.
+	Payee                              string
 	AddNonce                           NonceKey
 	CreateNonce                        *NonceKey
 	// Binding is the canonical authorized meaning, excluding interchangeable
@@ -99,7 +100,7 @@ func (s *Store) lookupAcceptance(ctx context.Context, a Acceptance) (Admission, 
 	if err != nil {
 		return Admission{}, err
 	}
-	if saved.Client != a.Client || saved.ClientDatasetID != a.ClientDatasetID ||
+	if saved.Client != a.Client || saved.Payee != a.Payee || saved.ClientDatasetID != a.ClientDatasetID ||
 		saved.DatasetID != a.DatasetID || saved.AddNonce != a.AddNonce ||
 		!sameCreateNonce(saved.CreateNonce, a.CreateNonce) || !bytes.Equal(saved.Binding, a.Binding) ||
 		saved.Call.ChainID != a.Call.ChainID || saved.Call.Target != a.Call.Target || saved.Call.Value != a.Call.Value ||
@@ -174,7 +175,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce, ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID,
 			Binding: a.Binding, EntryCount: int32(len(a.Entries)),
 			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: postgres.NumericFromUint64(a.PreflightBlockNumber),
-			BackendFunding: a.BackendFunding, BackendCapacity: a.BackendCapacity,
+			BackendFunding: a.BackendFunding, BackendCapacity: a.BackendCapacity, Payee: a.Payee,
 		}); err != nil {
 			return err
 		}
@@ -273,10 +274,6 @@ type AdmissionStatus struct {
 	PieceIDs      []string
 }
 
-func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus, error) {
-	return s.statusByHash(ctx, Deployment{}, hash)
-}
-
 func (s *Store) DeploymentStatusByHash(ctx context.Context, deployment Deployment, hash string) (AdmissionStatus, error) {
 	deployment, err := deployment.normalize()
 	if err != nil {
@@ -325,7 +322,7 @@ func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, e
 	}
 	a := Admission{ID: row.ID.String(), State: State(request.State), Signed: request.Signed, Receipt: request.Outcome.Receipt,
 		Acceptance: Acceptance{
-			Client: row.Client, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
+			Client: row.Client, Payee: row.Payee, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
 			Call: Call(request.Call), PreflightBlockHash: row.PreflightBlockHash,
 			AddNonce:       NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
 			BackendFunding: row.BackendFunding, BackendCapacity: row.BackendCapacity,
@@ -352,7 +349,7 @@ func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, e
 
 func (k NonceKey) normalize() (NonceKey, error) {
 	var err error
-	if k.ChainID, err = uint256(k.ChainID); err != nil {
+	if k.ChainID, err = parseChainID(k.ChainID); err != nil {
 		return k, err
 	}
 	if k.FWSS, err = hexWord(k.FWSS, 40); err != nil {
@@ -370,6 +367,9 @@ func (a Acceptance) normalize() (Acceptance, error) {
 		return a, fmt.Errorf("%w: acceptance needs a client, binding and entries", ErrInvalid)
 	}
 	var err error
+	if a.Payee, err = hexWord(a.Payee, 40); err != nil {
+		return a, err
+	}
 	if a.ClientDatasetID, err = uint256(a.ClientDatasetID); err != nil {
 		return a, err
 	}
@@ -394,7 +394,7 @@ func (a Acceptance) normalize() (Acceptance, error) {
 			return a, err
 		}
 	}
-	if a.Call.ChainID, err = uint256(a.Call.ChainID); err != nil {
+	if a.Call.ChainID, err = parseChainID(a.Call.ChainID); err != nil {
 		return a, err
 	}
 	if a.Call.ChainID != a.AddNonce.ChainID {

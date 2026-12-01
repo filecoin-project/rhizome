@@ -265,15 +265,15 @@ COMMIT;
         c = manifest['contracts']
         chain = {
             'id': str(CHAIN_ID),
-            'genesis': rpc(RPC, 'eth_getBlockByNumber', ['0x0', False])['hash'],
             'rpc_url': RPC, 'pdp': c['pdp'], 'fwss': c['fwss'], 'filecoin_pay': c['payments'],
         }
         # JSON is a YAML subset; avoid requiring a Python YAML dependency.
         # This is configuration for the chain and signer, not a runnable
         # protection deployment: the pinned single Curio lacks the contracts.
         rhizome_config = {
-            'client': {'chain': chain, 'sender': msp, 'payee': msp, 'client': payer},
-            'backend': {'chain': chain, 'payer': msp, 'creation_depth': 2},
+            'deployments': {'devnet': chain},
+            'clients': [{'deployment': 'devnet', 'sender': msp, 'payee': msp, 'client': payer}],
+            'backend': {'deployment': 'devnet', 'payer': msp, 'creation_depth': 2},
             'signer_url': SIGNER,
             'providers': [],
             'grant': {'issuer': 'rhizome-dev', 'key_id': 'dev',
@@ -293,7 +293,7 @@ COMMIT;
         }
         write_env(work / 'signer.env', signer_env)
         (work / 'smoke.json').write_text(json.dumps({
-            'rpcUrl': RPC, 'rhizomeEndpoint': RHIZOME, 'adminEndpoint': ADMIN, 'curioServiceURL': CURIO,
+            'rpcUrl': RPC, 'rhizomeEndpoint': f"{RHIZOME}/deployments/{CHAIN_ID}/{c['fwss'].lower()}", 'adminEndpoint': ADMIN, 'curioServiceURL': CURIO,
             'retrievalURL': CURIO + '/public/',
             'worker': worker, 'msp': msp, 'payer': payer, 'payerKey': keys[2],
             'chainId': CHAIN_ID, 'genesisTimestamp': int(node_info['genesis_timestamp']), 'contracts': c,

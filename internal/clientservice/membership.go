@@ -34,6 +34,10 @@ type Membership struct {
 }
 
 func (s *Store) Membership(ctx context.Context, chainID string, dataset, piece uint64) (Membership, error) {
+	chainID, err := parseChainID(chainID)
+	if err != nil {
+		return Membership{}, err
+	}
 	row, err := s.q.Membership(ctx, admission.MembershipParams{
 		ChainID: chainID, Dataset: postgres.NumericFromUint64(dataset), Piece: postgres.NumericFromUint64(piece),
 	})
@@ -45,8 +49,12 @@ func (s *Store) Membership(ctx context.Context, chainID string, dataset, piece u
 
 // NextProvingDataset discovers current datasets in bounded, cyclic key order.
 // The cursor is only a scan hint; every dataset remains discoverable on takeover.
-func (s *Store) NextProvingDataset(ctx context.Context, chainID string, after uint64) (uint64, error) {
-	params := admission.NextProvingDatasetParams{AfterDataset: postgres.NumericFromUint64(after), ChainID: chainID}
+func (s *Store) NextProvingDataset(ctx context.Context, chainID, fwss string, after uint64) (uint64, error) {
+	deployment, err := (Deployment{ChainID: chainID, FWSS: fwss}).normalize()
+	if err != nil {
+		return 0, err
+	}
+	params := admission.NextProvingDatasetParams{AfterDataset: postgres.NumericFromUint64(after), ChainID: deployment.ChainID, Fwss: deployment.FWSS}
 	id, err := s.q.NextProvingDataset(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) && after != 0 {
 		params.AfterDataset = postgres.NumericFromUint64(0)

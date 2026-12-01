@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	dbschema "github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
@@ -245,6 +246,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		Sender: crypto.PubkeyToAddress(key.PublicKey),
 		Payee:  common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
 	}
+	testdb.Deployments(t, ctx, pools[0], chainevidence.Deployment{
+		ChainID: cfg.ChainID.String(), Verifier: cfg.Verifier, FWSS: cfg.FWSS,
+	})
 	chain, err := evm.New(cfg, new(ethclient.Client), new(evm.LocalSigner))
 	if err != nil {
 		t.Fatal(err)

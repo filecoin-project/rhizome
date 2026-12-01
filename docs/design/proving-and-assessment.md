@@ -38,14 +38,14 @@ CREATE SCHEMA proving;
 
 CREATE TABLE proving.datasets (
     id uuid PRIMARY KEY,
-    chain_key text NOT NULL REFERENCES chain.networks (chain_key),
+    chain_id bigint NOT NULL REFERENCES chain.networks (chain_id),
     onchain_dataset_id uint256 NOT NULL,
     activation_epoch bigint CHECK (activation_epoch > 0),
     checked_branch text,
     active_round_id uuid,
-    UNIQUE (chain_key, onchain_dataset_id)
+    UNIQUE (chain_id, onchain_dataset_id)
 );
-CREATE INDEX proving_by_chain ON proving.datasets (chain_key, id);
+CREATE INDEX proving_by_chain ON proving.datasets (chain_id, id);
 
 CREATE TABLE proving.dataset_work (
     dataset_id uuid PRIMARY KEY REFERENCES proving.datasets(id),

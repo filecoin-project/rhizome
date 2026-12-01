@@ -165,23 +165,24 @@ func (q *Queries) HasOutstandingAction(ctx context.Context, datasetID pgtype.UUI
 }
 
 const insertAction = `-- name: InsertAction :one
-INSERT INTO fulfillment_actions (id, dataset_id, semantic_key, expected, is_proof)
-VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING id
+INSERT INTO fulfillment_actions AS action (id, dataset_id, chain_id, semantic_key, expected, is_proof)
+SELECT gen_random_uuid(), dataset.id, dataset.chain_id, $1, $2, $3
+FROM fulfillment_datasets AS dataset WHERE dataset.id = $4 RETURNING action.id
 `
 
 type InsertActionParams struct {
-	DatasetID   pgtype.UUID
 	SemanticKey string
 	Expected    []byte
 	IsProof     bool
+	DatasetID   pgtype.UUID
 }
 
 func (q *Queries) InsertAction(ctx context.Context, arg InsertActionParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, insertAction,
-		arg.DatasetID,
 		arg.SemanticKey,
 		arg.Expected,
 		arg.IsProof,
+		arg.DatasetID,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
@@ -248,8 +249,8 @@ func (q *Queries) NextOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (p
 
 const registerDataset = `-- name: RegisterDataset :exec
 WITH dataset AS (
-    INSERT INTO fulfillment_datasets (scope, dataset)
-    VALUES ($1, $2::numeric)
+    INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
+    VALUES ($1, $2::text::bigint, $3::text, $4::numeric)
     ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
 INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
@@ -257,11 +258,18 @@ INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
 
 type RegisterDatasetParams struct {
 	Scope   string
+	ChainID string
+	Fwss    string
 	Dataset pgtype.Numeric
 }
 
 func (q *Queries) RegisterDataset(ctx context.Context, arg RegisterDatasetParams) error {
-	_, err := q.db.Exec(ctx, registerDataset, arg.Scope, arg.Dataset)
+	_, err := q.db.Exec(ctx, registerDataset,
+		arg.Scope,
+		arg.ChainID,
+		arg.Fwss,
+		arg.Dataset,
+	)
 	return err
 }
 
@@ -277,6 +285,36 @@ type RemoveOutcomeHintParams struct {
 func (q *Queries) RemoveOutcomeHint(ctx context.Context, arg RemoveOutcomeHintParams) error {
 	_, err := q.db.Exec(ctx, removeOutcomeHint, arg.DatasetID, arg.ActionID)
 	return err
+}
+
+const requiredDeployments = `-- name: RequiredDeployments :many
+SELECT DISTINCT chain_id::text AS chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope
+`
+
+type RequiredDeploymentsRow struct {
+	ChainID string
+	Fwss    string
+	Scope   string
+}
+
+func (q *Queries) RequiredDeployments(ctx context.Context) ([]RequiredDeploymentsRow, error) {
+	rows, err := q.db.Query(ctx, requiredDeployments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RequiredDeploymentsRow
+	for rows.Next() {
+		var i RequiredDeploymentsRow
+		if err := rows.Scan(&i.ChainID, &i.Fwss, &i.Scope); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const wakeDataset = `-- name: WakeDataset :execrows

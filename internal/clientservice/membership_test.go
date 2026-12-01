@@ -44,14 +44,17 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	}
 	wake := nextOutcome(t, ctx, reader, admitted.ID)
 	requireError(t, reader.applyOutcome(ctx, wake), nil)
-	if id := must(reader.NextProvingDataset(ctx, input.Call.ChainID, dataset-1))(t); id != dataset {
+	if id := must(reader.NextProvingDataset(ctx, input.Call.ChainID, input.AddNonce.FWSS, dataset-1))(t); id != dataset {
 		t.Fatalf("proving dataset = %d, want %d", id, dataset)
 	}
-	if id := must(reader.NextProvingDataset(ctx, input.Call.ChainID, dataset))(t); id != dataset {
+	if id := must(reader.NextProvingDataset(ctx, input.Call.ChainID, input.AddNonce.FWSS, dataset))(t); id != dataset {
 		t.Fatalf("wrapped proving dataset = %d, want %d", id, dataset)
 	}
-	if _, err := reader.NextProvingDataset(ctx, "1", 0); !errors.Is(err, ErrNotFound) {
+	if _, err := reader.NextProvingDataset(ctx, "1", input.AddNonce.FWSS, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("another chain discovered confirmed dataset: %v", err)
+	}
+	if _, err := reader.NextProvingDataset(ctx, input.Call.ChainID, "0x"+strings.Repeat("e", 40), 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("another FWSS discovered confirmed dataset: %v", err)
 	}
 	if m := must(reader.Membership(ctx, input.Call.ChainID, dataset, piece))(t); m.PieceCID != testPieceB || m.ProviderID != providerID || m.Route != route {
 		t.Fatalf("membership lost its ordered source: %+v", m)
@@ -69,7 +72,7 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	if _, err := writer.Membership(ctx, input.Call.ChainID, dataset, piece); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("orphaned membership still exposed: %v", err)
 	}
-	if _, err := writer.NextProvingDataset(ctx, input.Call.ChainID, dataset); !errors.Is(err, ErrNotFound) {
+	if _, err := writer.NextProvingDataset(ctx, input.Call.ChainID, input.AddNonce.FWSS, dataset); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("orphaned dataset still discovered: %v", err)
 	}
 	// Retirement does not advance the applied revision or consume the wake.

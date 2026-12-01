@@ -34,7 +34,7 @@ type Interest struct {
 
 // Binding identifies the single deployment against which this store protects pieces.
 type Binding struct {
-	ChainID, Genesis, FWSS, Verifier, FilecoinPay, Payer string
+	ChainID, FWSS, Verifier, FilecoinPay, Payer string
 }
 
 type Store struct {
@@ -49,10 +49,10 @@ func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 
 func normalizedBinding(b Binding) (Binding, error) {
 	id, ok := new(big.Int).SetString(b.ChainID, 10)
-	if !ok || id.Sign() <= 0 || id.BitLen() > 256 || !validHash(b.Genesis) {
+	if !ok || id.Sign() <= 0 || !id.IsInt64() {
 		return Binding{}, errors.New("invalid backend chain binding")
 	}
-	b.ChainID, b.Genesis = id.String(), strings.ToLower(b.Genesis)
+	b.ChainID = id.String()
 	for _, field := range []*string{&b.FWSS, &b.Verifier, &b.FilecoinPay, &b.Payer} {
 		if !common.IsHexAddress(*field) || common.HexToAddress(*field) == (common.Address{}) {
 			return Binding{}, errors.New("invalid backend contract or payer address")
@@ -79,9 +79,9 @@ func (s *Store) InstallBinding(ctx context.Context, tx pgx.Tx, b Binding) error 
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO storage_backend_binding
-		(chain_id, genesis, fwss, verifier, filecoin_pay, payer)
-		VALUES ($1::text::uint256, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
-		b.ChainID, b.Genesis, b.FWSS, b.Verifier, b.FilecoinPay, b.Payer); err != nil {
+		(chain_id, fwss, verifier, filecoin_pay, payer)
+		VALUES ($1::text::bigint, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		b.ChainID, b.FWSS, b.Verifier, b.FilecoinPay, b.Payer); err != nil {
 		return err
 	}
 	return verifyBinding(ctx, tx, b)
@@ -100,8 +100,8 @@ func verifyBinding(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, b Binding) error {
 	var saved Binding
-	err := db.QueryRow(ctx, `SELECT chain_id::text, genesis, fwss, verifier, filecoin_pay, payer
-		FROM storage_backend_binding WHERE singleton`).Scan(&saved.ChainID, &saved.Genesis, &saved.FWSS, &saved.Verifier, &saved.FilecoinPay, &saved.Payer)
+	err := db.QueryRow(ctx, `SELECT chain_id::text, fwss, verifier, filecoin_pay, payer
+		FROM storage_backend_binding WHERE singleton`).Scan(&saved.ChainID, &saved.FWSS, &saved.Verifier, &saved.FilecoinPay, &saved.Payer)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && saved != b {
 		return errors.New("configured backend does not match the database pin")
 	}

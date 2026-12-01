@@ -197,7 +197,7 @@ async function replay(dir, phase, expected) {
   const submitted = await SP.submitCommit(synapse.client, {
     serviceURL: rhizomeEndpoint,
     commit: record.commit,
-    rhizome: { uploadIds: record.uploadIds },
+    rhizome: { uploadIds: record.uploadIds, deployment: record.deployment },
     retryCount: 0,
     signal: AbortSignal.timeout(30_000),
   })
@@ -282,7 +282,7 @@ async function runUpload(dir, phase, data, datasetOptions) {
     ...datasetOptions,
     withCDN: create ? false : undefined,
     signal: AbortSignal.timeout(120_000),
-    onCommitPrepared: (commit, uploadIds) => writeJSON(join(dir, `${phase}-signed.json`), { commit, uploadIds }),
+    onCommitPrepared: (commit, uploadIds, deployment) => writeJSON(join(dir, `${phase}-signed.json`), { commit, uploadIds, deployment }),
   })
   assert.equal(upload.isNewDataSet, create)
   assert.equal(upload.pieceIds.length, 1)

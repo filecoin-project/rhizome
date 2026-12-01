@@ -37,8 +37,27 @@ type Lease struct {
 
 // RegisterDataset creates a durable wake key once; discovery does not reschedule
 // an existing claim. Receipt publishers only wake a registered dataset.
-func (s *Store) RegisterDataset(ctx context.Context, scope string, dataset uint64) error {
-	return s.queries.RegisterDataset(ctx, proofsql.RegisterDatasetParams{Scope: scope, Dataset: postgres.NumericFromUint64(dataset)})
+func (s *Store) RegisterDataset(ctx context.Context, scope, chainID, fwss string, dataset uint64) error {
+	return s.queries.RegisterDataset(ctx, proofsql.RegisterDatasetParams{Scope: scope, ChainID: chainID, Fwss: fwss, Dataset: postgres.NumericFromUint64(dataset)})
+}
+
+// Deployment identifies a retained client-facing proof namespace.
+type Deployment struct {
+	ChainID, FWSS, Scope string
+}
+
+// RequiredDeployments includes scopes that may still have retained actions or
+// leased work, even when their datasets no longer have live memberships.
+func (s *Store) RequiredDeployments(ctx context.Context) ([]Deployment, error) {
+	rows, err := s.queries.RequiredDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deployments := make([]Deployment, len(rows))
+	for i, row := range rows {
+		deployments[i] = Deployment{ChainID: row.ChainID, FWSS: row.Fwss, Scope: row.Scope}
+	}
+	return deployments, nil
 }
 
 func (s *Store) Claim(ctx context.Context, scope string, ttl time.Duration) (Lease, error) {

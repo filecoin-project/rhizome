@@ -14,7 +14,7 @@ import (
 const consumeLane = `-- name: ConsumeLane :exec
 UPDATE senders SET next_nonce = greatest(next_nonce, $1::numeric + 1),
     holder_id = NULL
-WHERE chain_id = $2::text::numeric AND sender = $3
+WHERE chain_id = $2::text::bigint AND sender = $3
 `
 
 type ConsumeLaneParams struct {
@@ -30,7 +30,7 @@ func (q *Queries) ConsumeLane(ctx context.Context, arg ConsumeLaneParams) error 
 
 const ensureLane = `-- name: EnsureLane :exec
 INSERT INTO senders (chain_id, sender)
-VALUES ($1::text::numeric, $2) ON CONFLICT DO NOTHING
+VALUES ($1::text::bigint, $2) ON CONFLICT DO NOTHING
 `
 
 type EnsureLaneParams struct {
@@ -45,7 +45,7 @@ func (q *Queries) EnsureLane(ctx context.Context, arg EnsureLaneParams) error {
 
 const lockLane = `-- name: LockLane :one
 SELECT next_nonce AS nonce_floor, holder_id
-FROM senders WHERE chain_id = $1::text::numeric AND sender = $2
+FROM senders WHERE chain_id = $1::text::bigint AND sender = $2
 FOR NO KEY UPDATE
 `
 
@@ -69,7 +69,7 @@ func (q *Queries) LockLane(ctx context.Context, arg LockLaneParams) (LockLaneRow
 
 const releaseLane = `-- name: ReleaseLane :exec
 UPDATE senders SET holder_id = NULL
-WHERE chain_id = $1::text::numeric AND sender = $2
+WHERE chain_id = $1::text::bigint AND sender = $2
 `
 
 type ReleaseLaneParams struct {
@@ -84,7 +84,7 @@ func (q *Queries) ReleaseLane(ctx context.Context, arg ReleaseLaneParams) error 
 
 const reserveLane = `-- name: ReserveLane :exec
 UPDATE senders SET holder_id = $1
-WHERE chain_id = $2::text::numeric AND sender = $3
+WHERE chain_id = $2::text::bigint AND sender = $3
 `
 
 type ReserveLaneParams struct {

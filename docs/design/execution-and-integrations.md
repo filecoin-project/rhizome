@@ -33,15 +33,15 @@ One caller wake may cover several requests, but replace only complete snapshots 
 
 ## Deployment-scoped client API
 
-Synapse addresses Rhizome under `/deployments/{chainId}/{fwssAddress}`, relative to the configured MSP base URL. `chainId` is the EVM chain ID in canonical decimal, and `fwssAddress` is the FWSS EIP-712 verifying-contract address (`0x` and 40 hex digits; compare decoded bytes and emit lowercase). Use the prefix for `POST /uploads/preflight`, `POST /pdp/data-sets/{dataSetId}/pieces`, `POST /pdp/data-sets/create-and-add`, and the corresponding status URLs. Direct provider URLs are outside this namespace.
+Configure Synapse's MSP base URL with `/deployments/{chainId}/{fwssAddress}` already included. `chainId` is the EVM chain ID in canonical decimal, and `fwssAddress` is the FWSS EIP-712 verifying-contract address (`0x` and 40 hex digits; compare decoded bytes and emit lowercase). Use this base URL for `POST /uploads/preflight`, `POST /pdp/data-sets/{dataSetId}/pieces`, `POST /pdp/data-sets/create-and-add`, and the corresponding status URLs. Direct provider URLs are outside this namespace.
 
-Resolve both path values against operator configuration before any dataset lookup or provider selection. A chain can have multiple client-facing FWSS deployments at distinct addresses, including during an incompatible replacement. Each selector must resolve unambiguously within an endpoint. Reject missing, malformed, or unsupported selectors without a default. Use the configured network, RPCs, contracts, and MSP accounts. Verify RPCs against the configured network identity; chain ID alone is not sufficient. Never repoint an existing selector or internal `chain_key` to a different network.
+Resolve both path values against operator configuration before any dataset lookup or provider selection. A chain can have multiple client-facing FWSS deployments at distinct addresses, including during an incompatible replacement. Each selector must resolve unambiguously within an endpoint. Reject missing, malformed, or unsupported selectors without a default. Use the configured network, RPCs, contracts, and MSP accounts. Verify each RPC's chain ID against configuration. Never repoint an existing selector or chain ID to a different network.
 
 Configure [one shared backend deployment](storage-model.md#reuse-compatibility) separately. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
 
 Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. For an existing dataset, resolve it on the configured verifier and correlate its listener with the selected FWSS before binding a new admission. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
 
-Synapse derives the prefix from its signing configuration before upload. Use that deployment for dataset lookup, signing, submission, receipt interpretation, and FWSS nonce recovery, including the configured FWSS view address. Save it with the prepared commit and ordered upload IDs. Direct-to-provider SDK calls remain unchanged.
+Use the deployment selected by the configured MSP base URL for dataset lookup, signing, submission, receipt interpretation, and FWSS nonce recovery, including the configured FWSS view address. Save it with the prepared commit and ordered upload IDs. Direct-to-provider SDK calls remain unchanged.
 
 Keep saved bindings usable for reconciliation, status, and supported [replay](#replay-behavior) across configuration changes. Reject replay or recovery with a mismatched client configuration.
 
@@ -99,7 +99,7 @@ Each accepted ordered entry is identified by:
 
 Client service retains this identity before on-chain piece IDs exist. Storage management uses it to record interest at acceptance and to apply later changes to that same interest.
 
-After confirmation, retain the entry's association with `(chain_key, on-chain client-facing dataset ID, assigned piece ID)` so membership removal can withdraw the correct interest. The chain binding identifies the verifier; retain the exact observed target in receipt evidence.
+After confirmation, retain the entry's association with `(chain_id, on-chain client-facing dataset ID, assigned piece ID)` so membership removal can withdraw the correct interest. The chain binding identifies the verifier; retain the exact observed target in receipt evidence.
 
 A fresh nonce creates a distinct addition even for the same PieceCID and dataset. Repeated PieceCIDs within one request also stay distinct: `[P, P]` creates two interests, two assigned piece IDs, and independently removable memberships, each with its own metadata. Share compatible source evidence and backend placements; deduplicate content lookups and coordination-lock keys while preserving every signed entry and its ordered outcome.
 

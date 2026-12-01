@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -68,20 +69,24 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	defer pool.Close()
 	backendBinding := cfg.backend.binding()
-	clientDeployment, backendDeployment := cfg.deployments()
+	backendDeployment := cfg.backend.deployment()
 	storageDB := storage.New(pool)
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID, cfg.backend.Genesis); err != nil {
+	if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID); err != nil {
 		return diagnostic("could not verify backend network identity", err)
 	}
-	if err := checkNetwork(startup, cfg.rpcURL, clientDeployment.ChainID, cfg.genesis); err != nil {
-		return diagnostic("could not verify client network identity", err)
+	for _, client := range cfg.clients {
+		if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID.String()); err != nil {
+			return diagnostic("could not verify client network identity", err)
+		}
 	}
 	if !serve {
 		if err := postgres.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
-			if err := chainevidence.InstallDeployment(ctx, tx, clientDeployment); err != nil {
-				return err
+			for _, client := range cfg.clients {
+				if err := chainevidence.InstallDeployment(ctx, tx, client.deployment()); err != nil {
+					return err
+				}
 			}
 			if err := chainevidence.InstallDeployment(ctx, tx, backendDeployment); err != nil {
 				return err
@@ -97,8 +102,11 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err := storageDB.VerifyBinding(startup, backendBinding); err != nil {
 		return diagnostic("backend binding does not match the database", err)
 	}
-	for _, deployment := range []chainevidence.Deployment{clientDeployment, backendDeployment} {
-		if err := chainevidence.VerifyDeployment(startup, pool, deployment); err != nil {
+	if err := chainevidence.VerifyDeployment(startup, pool, backendDeployment); err != nil {
+		return diagnostic("deployment does not match the database", err)
+	}
+	for _, client := range cfg.clients {
+		if err := chainevidence.VerifyDeployment(startup, pool, client.deployment()); err != nil {
 			return diagnostic("deployment does not match the database", err)
 		}
 	}
@@ -110,22 +118,9 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return err
 	}
 	defer signer.Close()
-	clientSigner := signer.Bind(signerScope(cfg))
-	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, clientSigner)
-	if err != nil {
-		return diagnostic("could not verify client chain", err)
-	}
-	defer chain.Close()
-	proofRPC, err := rpc.DialContext(startup, cfg.rpcURL)
-	if err != nil {
-		return diagnostic("could not initialize proving chain access", err)
-	}
-	defer proofRPC.Close()
-	prover, err := proving.NewAdapter(proving.Config{Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Sender: cfg.chain.Sender}, proofRPC)
-	if err != nil {
-		// NewAdapter validates local configuration using literal errors.
-		return err
-	}
+	var routes []clientservice.RouteDeployment
+	var workers []*txmanager.Worker
+	var proofWorkers []*proving.Worker
 	if cfg.exportTrace {
 		otel.SetLogger(logr.FromSlogHandler(telemetryLogHandler{logger.Handler()}))
 		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
@@ -149,6 +144,24 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	})
 	admissions := clientservice.NewStore(pool, transactions, storageDB)
 	workDB := proving.NewStore(pool)
+	required, err := admissions.RequiredDeployments(startup)
+	if err != nil {
+		return diagnostic("could not load retained client deployments", err)
+	}
+	proofRequired, err := workDB.RequiredDeployments(startup)
+	if err != nil {
+		return diagnostic("could not load retained proving deployments", err)
+	}
+	txRequired, err := transactions.RequiredScopes(startup)
+	if err != nil {
+		return diagnostic("could not load retained transaction scopes", err)
+	}
+	if err := requireTransactionScopes(cfg.clients, txRequired); err != nil {
+		return err
+	}
+	if err := requireDeployments(cfg.clients, required); err != nil {
+		return err
+	}
 	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg, signer)
 	defer closeProviders()
 	if err != nil {
@@ -159,13 +172,41 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	api, err := clientservice.New(clientCfg, admissions, chain, obs)
+	proofScopes := make(map[clientservice.Deployment]string, len(cfg.clients))
+	for _, client := range cfg.clients {
+		clientSigner := signer.Bind(signerScope(client))
+		chain, err := evm.Dial(startup, client.rpcURL, client.chain, clientSigner)
+		if err != nil {
+			return diagnostic("could not verify client chain", err)
+		}
+		defer chain.Close()
+		proofRPC, err := rpc.DialContext(startup, client.rpcURL)
+		if err != nil {
+			return diagnostic("could not initialize proving chain access", err)
+		}
+		defer proofRPC.Close()
+		prover, err := proving.NewAdapter(proving.Config{Verifier: client.chain.Verifier, FWSS: client.chain.FWSS, Sender: client.chain.Sender}, proofRPC)
+		if err != nil {
+			return err
+		}
+		routeConfig := clientCfg
+		routeConfig.Chain, routeConfig.Client = client.chain, client.client
+		routes = append(routes, clientservice.RouteDeployment{Config: routeConfig, Chain: chain})
+		proofWorker := proving.NewWorker(workDB, admissions, transactions, prover, client.chain, obs, logger)
+		proofScopes[clientservice.Deployment{ChainID: client.chain.ChainID.String(), FWSS: strings.ToLower(client.chain.FWSS.Hex())}] = proofWorker.ProofScope()
+		proofWorkers = append(proofWorkers, proofWorker)
+		workers = append(workers, txmanager.New(transactions, chain, client.chain, obs, logger, proofWorker))
+	}
+	for _, d := range proofRequired {
+		if proofScopes[clientservice.Deployment{ChainID: d.ChainID, FWSS: d.FWSS}] != d.Scope {
+			return errors.New("retained proving work does not match the configured deployment signer")
+		}
+	}
+	api, err := clientservice.NewDeployments(routes, admissions, obs)
 	if err != nil {
 		return err
 	}
-	proofWorker := proving.NewWorker(workDB, admissions, transactions, prover, cfg.chain, obs, logger)
-	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger, proofWorker)
-	return serveHTTP(ctx, cfg, pool, api, worker, proofWorker, admissions, storageDB, protection, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, workers, proofWorkers, admissions, storageDB, protection, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
@@ -173,21 +214,23 @@ func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
 	if err != nil {
 		return nil, diagnostic("could not initialize signer connection", err)
 	}
-	if err := client.CheckScope(ctx, signerScope(cfg)); err != nil {
-		client.Close()
-		return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
+	for _, deployment := range cfg.clients {
+		if err := client.CheckScope(ctx, signerScope(deployment)); err != nil {
+			client.Close()
+			return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
+		}
 	}
 	return client, nil
 }
 
-func signerScope(cfg config) signer.Scope {
+func signerScope(cfg clientConfig) signer.Scope {
 	return signer.Scope{
 		ChainID: cfg.chain.ChainID, Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
 	}
 }
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
-	worker *txmanager.Worker, proofWorker *proving.Worker, admissions *clientservice.Store,
+	worker []*txmanager.Worker, proofWorker []*proving.Worker, admissions *clientservice.Store,
 	storageDB *storage.Store, protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
@@ -202,7 +245,7 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 		w.WriteHeader(http.StatusOK)
 	})
 	admin.Handle("GET /metrics", obs.Metrics())
-	admin.HandleFunc("GET /devnet/fulfillment", proofWorker.Status)
+	admin.HandleFunc("GET /devnet/fulfillment", proofWorker[0].Status)
 	admin.HandleFunc("GET /storage/protection/{pieceCID}", protectionStatus(storageDB))
 	admit := make(chan struct{}, 64)
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -247,8 +290,12 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
 	var workers sync.WaitGroup
-	workers.Go(func() { worker.Run(claims, workerCtx) })
-	workers.Go(func() { proofWorker.Run(claims, workerCtx) })
+	for _, w := range worker {
+		workers.Go(func() { w.Run(claims, workerCtx) })
+	}
+	for _, w := range proofWorker {
+		workers.Go(func() { w.Run(claims, workerCtx) })
+	}
 	report := func(error) { logger.Warn("reconciliation worker interrupted") }
 	workers.Go(func() { runClaims(claims, workerCtx, admissions.RunOutcomes, report) })
 	workers.Go(func() {

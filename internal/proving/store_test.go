@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
@@ -23,7 +24,16 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error { return chainevidence.EnsureBasis(ctx, tx, call.ChainID) }); err != nil {
+	const fwss = "0x0000000000000000000000000000000000000004"
+	if err := pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		if err := chainevidence.InstallDeployment(ctx, tx, chainevidence.Deployment{
+			ChainID: call.ChainID, FWSS: common.HexToAddress(fwss), Verifier: common.HexToAddress(call.Target),
+			FilecoinPay: common.HexToAddress("0x0000000000000000000000000000000000000003"),
+		}); err != nil {
+			return err
+		}
+		return chainevidence.EnsureBasis(ctx, tx, call.ChainID)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	basis, err := requests.CurrentBasis(ctx, call.ChainID)
@@ -31,8 +41,29 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	const scope, dataset = "test-proof", uint64(72)
-	if err := first.RegisterDataset(ctx, scope, dataset); err != nil {
+	if err := first.RegisterDataset(ctx, scope, call.ChainID, fwss, dataset); err != nil {
 		t.Fatal(err)
+	}
+	const otherFWSS = "0x0000000000000000000000000000000000000005"
+	if err := pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		return chainevidence.InstallDeployment(ctx, tx, chainevidence.Deployment{
+			ChainID: call.ChainID, FWSS: common.HexToAddress(otherFWSS), Verifier: common.HexToAddress(call.Target),
+			FilecoinPay: common.HexToAddress("0x0000000000000000000000000000000000000003"),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.RegisterDataset(ctx, "other-proof", call.ChainID, otherFWSS, dataset); err != nil {
+		t.Fatal(err)
+	}
+	required, err := first.RequiredDeployments(ctx)
+	if err != nil || len(required) != 2 || required[0] != (Deployment{ChainID: call.ChainID, FWSS: fwss, Scope: scope}) ||
+		required[1] != (Deployment{ChainID: call.ChainID, FWSS: otherFWSS, Scope: "other-proof"}) {
+		t.Fatalf("retained proof deployment scopes = %+v, %v", required, err)
+	}
+	otherClaim, err := next.Claim(ctx, "other-proof", time.Minute)
+	if err != nil || otherClaim.Dataset != dataset {
+		t.Fatalf("other deployment did not retain an independent dataset lease: %+v, %v", otherClaim, err)
 	}
 	original, err := first.Claim(ctx, scope, time.Minute)
 	if err != nil {
@@ -63,6 +94,12 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	}
 	if err := next.EnqueueAction(ctx, takeover, requests, basis, "current", []byte("new challenge"), true, call); err != nil {
 		t.Fatal(err)
+	}
+	executionScopes, err := requests.RequiredScopes(ctx)
+	if err != nil || len(executionScopes) != 1 || executionScopes[0] != (txmanager.ExecutionScope{
+		ChainID: call.ChainID, FWSS: fwss, Sender: call.Sender, Target: call.Target,
+	}) {
+		t.Fatalf("retained proof execution scopes = %+v, %v", executionScopes, err)
 	}
 	claim, err := requests.ClaimDue(ctx, time.Minute)
 	if err != nil || !bytes.Equal(claim.Call.Data, call.Data) || claim.Call.Value != call.Value {

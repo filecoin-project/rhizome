@@ -4,32 +4,27 @@ Rhizome is a managed service provider (MSP) for Filecoin Onchain Cloud. Clients 
 
 ## Run admission and initial protection
 
-The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and Curio providers implementing the [upload, retention, witness-readiness and pull contracts](docs/design/execution-and-integrations.md). Configure at least three eligible SPs for admission. The pinned single-Curio stack from the original spike does not meet these requirements; it can still be started for upstream development with `python3 dev/start.py`. The legacy Synapse patch and smoke are not an end-to-end check of this service.
+The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and Curio providers implementing the [upload, retention, witness-readiness and pull contracts](docs/design/execution-and-integrations.md). Configure at least three eligible SPs for admission. The pinned single-Curio stack from the original spike does not meet these requirements; it can still be started for upstream development with `python3 dev/start.py`. Synapse's direct tus integration and the required Curio contracts remain unimplemented; the legacy smoke is not an end-to-end check of this service.
 
-Run `rhizome migrate` against a fresh database before `rhizome serve`. Both read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted decimal strings. Installation pins both deployments and selects the shared backend; serving fails if a configured deployment or RPC network differs from the pin.
+Run `rhizome migrate` against a fresh database before `rhizome serve`. Both read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted decimal strings. Installation pins the deployments and selects the shared backend; serving fails if a configured deployment or RPC chain ID differs from the pin.
 
 For example, replace the illustrative endpoints, addresses, chain identities, and provider policies below with your deployment's values:
 
 ```yaml
-client:
-  chain:
+deployments:
+  calibration:
     id: "314159"
-    genesis: "0x0000000000000000000000000000000000000000000000000000000000000001"
     rpc_url: https://rpc.example.com
     pdp: "0x0000000000000000000000000000000000000001"
     fwss: "0x0000000000000000000000000000000000000002"
     filecoin_pay: "0x0000000000000000000000000000000000000003"
-  sender: "0x0000000000000000000000000000000000000004"
-  payee: "0x0000000000000000000000000000000000000005"
-  client: "0x0000000000000000000000000000000000000006"
+clients:
+  - deployment: calibration
+    sender: "0x0000000000000000000000000000000000000004"
+    payee: "0x0000000000000000000000000000000000000005"
+    client: "0x0000000000000000000000000000000000000006"
 backend:
-  chain:
-    id: "314159"
-    genesis: "0x0000000000000000000000000000000000000000000000000000000000000001"
-    rpc_url: https://rpc.example.com
-    pdp: "0x0000000000000000000000000000000000000001"
-    fwss: "0x0000000000000000000000000000000000000002"
-    filecoin_pay: "0x0000000000000000000000000000000000000003"
+  deployment: calibration
   payer: "0x0000000000000000000000000000000000000004"
   creation_depth: 2
 signer_url: https://signer.example.com
@@ -69,6 +64,8 @@ admin_addr: ":9090"
 ```
 
 The database URL file contains the PostgreSQL connection URL. The grant seed file contains a base64-encoded 32-byte Ed25519 seed; register its issuer and public key with each participating provider. The shared signer must authorize the configured client and backend chain, sender, contract, and provider payee scopes. Commit, status, and upload preflight are served under `/deployments/{chainId}/{fwssAddress}`.
+
+Keep the same client deployment configuration on every instance sharing the database. Retain old deployments and their account bindings while uploads, admissions, proving or transactions still refer to them; configuration changes must not strand their recovery.
 
 Provider `base_url` must be an HTTPS origin. Rhizome derives PDP at the origin, retrieval at `/public/`, upload at `/tus`, refresh at `/pdp/staging/refresh`, pull at `/pdp/pulls`, and pull status at `/pdp/pulls/status`. These integration paths are a proposed contract, **not verified upstream Curio behavior**; the pinned Curio does not implement the required integration. The service does not use a HEAD-only acceptance fallback. Enable `approved` or `endorsed` for placement eligibility; every provider requires `max_size` between 127 and 65536 bytes, and approved upload requires explicit `allow_approved_upload`.
 

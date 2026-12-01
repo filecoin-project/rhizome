@@ -181,13 +181,13 @@ func (q *Queries) ConsumeOutcomeWake(ctx context.Context, admissionID pgtype.UUI
 const createAdmission = `-- name: CreateAdmission :exec
 INSERT INTO client_admissions
     (id, transaction_request_id, client, chain_id, fwss, payer, add_nonce, create_nonce, client_dataset_id, dataset_id,
-     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity)
+     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity, payee)
 VALUES ($1, $2, $3,
-        $4::text::numeric, $5, $6,
+        $4::text::bigint, $5, $6,
         $7::text::numeric, nullif($8::text, '')::numeric,
         $9::text::numeric, nullif($10::text, '')::numeric,
         $11, $12, $13,
-        $14::numeric, $15, $16)
+        $14::numeric, $15, $16, $17)
 `
 
 type CreateAdmissionParams struct {
@@ -207,6 +207,7 @@ type CreateAdmissionParams struct {
 	PreflightBlockNumber pgtype.Numeric
 	BackendFunding       string
 	BackendCapacity      string
+	Payee                string
 }
 
 func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams) error {
@@ -227,13 +228,14 @@ func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams
 		arg.PreflightBlockNumber,
 		arg.BackendFunding,
 		arg.BackendCapacity,
+		arg.Payee,
 	)
 	return err
 }
 
 const createEntries = `-- name: CreateEntries :execrows
-INSERT INTO client_entries (admission_id, client, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
-SELECT a.id, a.client, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
+INSERT INTO client_entries (admission_id, client, chain_id, fwss, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
+SELECT a.id, a.client, a.chain_id, a.fwss, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
 FROM client_admissions a
 CROSS JOIN ROWS FROM (unnest($1::uuid[]), unnest($2::text[]),
                       unnest($3::timestamptz[]), unnest($4::timestamptz[]))
@@ -268,7 +270,7 @@ func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) (i
 const createUpload = `-- name: CreateUpload :one
 INSERT INTO client_uploads (client, chain_id, fwss, provider_id, service_url, retrieval_url,
                             creation_url, creation_deadline, max_size, piece_cid, piece_size)
-VALUES ($1, $2::text::numeric, $3::text,
+VALUES ($1, $2::text::bigint, $3::text,
         $4, $5, $6,
         $7, $8, $9::numeric,
         nullif($10::text, ''), $11)
@@ -435,7 +437,7 @@ SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url, u.creation_ur
 FROM client_memberships m
 JOIN client_entries e ON e.admission_id = m.admission_id AND e.entry_index = m.entry_index
 JOIN client_uploads u ON u.id = e.upload_id
-WHERE m.chain_id = $1::text::numeric
+WHERE m.chain_id = $1::text::bigint
     AND m.dataset_id = $2::numeric AND m.piece_id = $3::numeric
 `
 
@@ -467,18 +469,21 @@ func (q *Queries) Membership(ctx context.Context, arg MembershipParams) (Members
 }
 
 const nextProvingDataset = `-- name: NextProvingDataset :one
-SELECT dataset_id FROM client_memberships
-WHERE chain_id = $1::text::numeric AND dataset_id > $2::numeric
-ORDER BY dataset_id LIMIT 1
+SELECT m.dataset_id FROM client_memberships m
+JOIN client_admissions a ON a.id = m.admission_id
+WHERE m.chain_id = $1::text::bigint AND a.fwss = $2::text
+  AND m.dataset_id > $3::numeric
+ORDER BY m.dataset_id LIMIT 1
 `
 
 type NextProvingDatasetParams struct {
 	ChainID      string
+	Fwss         string
 	AfterDataset pgtype.Numeric
 }
 
 func (q *Queries) NextProvingDataset(ctx context.Context, arg NextProvingDatasetParams) (pgtype.Numeric, error) {
-	row := q.db.QueryRow(ctx, nextProvingDataset, arg.ChainID, arg.AfterDataset)
+	row := q.db.QueryRow(ctx, nextProvingDataset, arg.ChainID, arg.Fwss, arg.AfterDataset)
 	var dataset_id pgtype.Numeric
 	err := row.Scan(&dataset_id)
 	return dataset_id, err
@@ -488,7 +493,7 @@ const readAdmission = `-- name: ReadAdmission :one
 SELECT id, transaction_request_id, client, chain_id::text AS chain_id, fwss, payer, add_nonce::text AS add_nonce,
        coalesce(create_nonce::text, '')::text AS create_nonce, client_dataset_id::text AS client_dataset_id,
        coalesce(dataset_id::text, '')::text AS dataset_id, binding, preflight_block_hash, preflight_block_number,
-       backend_funding, backend_capacity
+       backend_funding, backend_capacity, payee
 FROM client_admissions WHERE id = $1
 `
 
@@ -508,6 +513,7 @@ type ReadAdmissionRow struct {
 	PreflightBlockNumber pgtype.Numeric
 	BackendFunding       string
 	BackendCapacity      string
+	Payee                string
 }
 
 func (q *Queries) ReadAdmission(ctx context.Context, id pgtype.UUID) (ReadAdmissionRow, error) {
@@ -529,6 +535,7 @@ func (q *Queries) ReadAdmission(ctx context.Context, id pgtype.UUID) (ReadAdmiss
 		&i.PreflightBlockNumber,
 		&i.BackendFunding,
 		&i.BackendCapacity,
+		&i.Payee,
 	)
 	return i, err
 }
@@ -554,7 +561,7 @@ func (q *Queries) RemoveMemberships(ctx context.Context, admissionID pgtype.UUID
 const statusAdmission = `-- name: StatusAdmission :one
 SELECT client, (create_nonce IS NOT NULL)::boolean AS is_create, entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
 FROM client_admissions WHERE id = $1
-    AND ($2::text = '' OR chain_id = nullif($2::text, '')::numeric AND fwss = $3::text)
+    AND chain_id = $2::text::bigint AND fwss = $3::text
 `
 
 type StatusAdmissionParams struct {
@@ -584,7 +591,7 @@ func (q *Queries) StatusAdmission(ctx context.Context, arg StatusAdmissionParams
 
 const uploadByID = `-- name: UploadByID :one
 SELECT id, client, chain_id, fwss, provider_id, service_url, retrieval_url, creation_url, creation_deadline, max_size, piece_cid, piece_size FROM client_uploads WHERE client = $1 AND id = $2
-    AND chain_id = $3::text::numeric AND fwss = $4::text
+    AND chain_id = $3::text::bigint AND fwss = $4::text
 `
 
 type UploadByIDParams struct {

@@ -19,7 +19,7 @@ import (
 func configureProviders(ctx context.Context, cfg config, signerClient *signer.Client) (storage.Config, clientservice.Config, func(), error) {
 	binding := cfg.backend.binding()
 	back := storage.Config{Binding: binding}
-	client := clientservice.Config{Chain: cfg.chain, Client: cfg.client, GrantTTL: 15 * time.Minute, MinimumRetention: 30 * time.Minute}
+	client := clientservice.Config{GrantTTL: 15 * time.Minute, MinimumRetention: 30 * time.Minute}
 	var closers []func()
 	closeAll := func() {
 		for i := len(closers) - 1; i >= 0; i-- {

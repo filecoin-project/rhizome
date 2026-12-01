@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
@@ -24,6 +26,10 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)
 	}
+	testdb.Deployments(t, ctx, pools[0], chainevidence.Deployment{
+		ChainID: testDeployment.ChainID, FWSS: common.HexToAddress(testDeployment.FWSS),
+		Verifier: common.HexToAddress("0x" + strings.Repeat("d", 40)),
+	})
 	wakes := txmanager.Wakes{Client: WakeAdmissionOutcome}
 	writerWork, readerWork := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
 	return ctx, NewStore(pools[0], writerWork, storage.New(pools[0])), NewStore(pools[1], readerWork, storage.New(pools[1]))
@@ -100,6 +106,7 @@ func acceptance(upload Upload, nonce string, pieces ...string) Acceptance {
 	}
 	return Acceptance{
 		Client:               upload.Client,
+		Payee:                "0x" + strings.Repeat("e", 40),
 		ClientDatasetID:      "54",
 		DatasetID:            "21",
 		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
@@ -285,6 +292,10 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 
 	otherChain := Deployment{ChainID: "1", FWSS: testDeployment.FWSS}
 	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
+	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
+	testdb.Deployments(t, ctx, one.pool,
+		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier},
+		chainevidence.Deployment{ChainID: otherFWSS.ChainID, FWSS: common.HexToAddress(otherFWSS.FWSS), Verifier: verifier})
 	foreignChain := must(two.CreateDeploymentUpload(ctx, otherChain, "alice", "provider-A", testUploadRoute, constraints))(t)
 	foreignFWSS := must(two.CreateDeploymentUpload(ctx, otherFWSS, "alice", "provider-A", testUploadRoute, constraints))(t)
 	wrongSource := withCreate(acceptance(upload, "13"), "14")
@@ -360,5 +371,101 @@ func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
 			}
 			requireAcceptanceWrites(t, ctx, two, 0, 0, 0)
 		})
+	}
+}
+
+func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
+	ctx, writer, reader := newAdmissionStores(t)
+	otherChain := Deployment{ChainID: "314160", FWSS: testDeployment.FWSS}
+	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
+	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
+	testdb.Deployments(t, ctx, writer.pool,
+		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier},
+		chainevidence.Deployment{ChainID: otherFWSS.ChainID, FWSS: common.HexToAddress(otherFWSS.FWSS), Verifier: verifier})
+
+	deployments := []Deployment{testDeployment, otherChain, otherFWSS}
+	admissions := make([]Admission, 0, len(deployments))
+	for _, d := range deployments {
+		u := must(writer.CreateDeploymentUpload(ctx, d, "alice", "provider-A", testUploadRoute, testUploadConstraints()))(t)
+		input := acceptance(u, "100", testPieceA)
+		input.AddNonce.ChainID, input.AddNonce.FWSS, input.Call.ChainID = d.ChainID, d.FWSS, d.ChainID
+		input = withCreate(input, "54")
+		op := must(writer.Accept(ctx, input))(t)
+		replayed := must(reader.LookupAcceptance(ctx, input))(t)
+		if op.ID != replayed.ID {
+			t.Fatalf("replay on %+v changed admission", d)
+		}
+		if replayed.Payee != input.Payee {
+			t.Fatalf("retained payee = %q, want %q", replayed.Payee, input.Payee)
+		}
+		changed := input
+		changed.Payee = "0x" + strings.Repeat("f", 40)
+		if _, err := reader.LookupAcceptance(ctx, changed); !errors.Is(err, ErrConflict) {
+			t.Fatalf("replay with changed payee: got %v, want conflict", err)
+		}
+		admissions = append(admissions, op)
+	}
+	for i := range admissions {
+		for j := range i {
+			if admissions[i].ID == admissions[j].ID {
+				t.Fatal("different deployment reused an admission")
+			}
+		}
+	}
+	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
+	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
+	hash := "0x" + strings.Repeat("f", 64)
+	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	var owner Deployment
+	for i, op := range admissions {
+		if op.ID == claim.ID {
+			owner = deployments[i]
+		}
+	}
+	must(reader.DeploymentStatusByHash(ctx, owner, hash))(t)
+	for _, d := range deployments {
+		if d != owner {
+			if _, err := reader.DeploymentStatusByHash(ctx, d, hash); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("status visible through another deployment %+v: %v", d, err)
+			}
+		}
+	}
+	var interests, pieces int
+	requireError(t, writer.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM storage_interests WHERE protect),
+		(SELECT count(*) FROM storage_pieces)`).Scan(&interests, &pieces), nil)
+	if interests != 3 || pieces != 1 {
+		t.Fatalf("shared content has %d interests and %d piece rows", interests, pieces)
+	}
+	_, err := writer.pool.Exec(ctx, `UPDATE client_entries SET fwss = $1 WHERE admission_id = $2::uuid`, otherFWSS.FWSS, admissions[0].ID)
+	if err == nil {
+		t.Fatal("database allowed an entry to cross deployment bindings")
+	}
+	required := must(reader.RequiredDeployments(ctx))(t)
+	for _, d := range deployments {
+		if !slices.Contains(required, RequiredDeployment{Deployment: d, Client: "alice", Payee: "0x" + strings.Repeat("e", 40)}) {
+			t.Fatalf("retained admissions omitted deployment %+v", d)
+		}
+	}
+}
+
+func TestRetainedUploadRequiresDeploymentAfterCreationDeadline(t *testing.T) {
+	ctx, writer, _ := newAdmissionStores(t)
+	constraints := testUploadConstraints()
+	constraints.CreationDeadline = time.Now().Add(-time.Hour)
+	must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadRoute, constraints))(t)
+	required := must(writer.RequiredDeployments(ctx))(t)
+	if !slices.Contains(required, RequiredDeployment{Deployment: testDeployment, Client: "alice"}) {
+		t.Fatal("retained upload omitted after its creation deadline")
+	}
+}
+
+func TestChainIDRange(t *testing.T) {
+	for _, invalid := range []string{"0", "9223372036854775808", "-1"} {
+		if _, err := (Deployment{ChainID: invalid, FWSS: testDeployment.FWSS}).normalize(); err == nil {
+			t.Fatalf("accepted chain ID %q", invalid)
+		}
+	}
+	if _, err := (Deployment{ChainID: "9223372036854775807", FWSS: testDeployment.FWSS}).normalize(); err != nil {
+		t.Fatal(err)
 	}
 }

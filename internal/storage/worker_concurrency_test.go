@@ -27,8 +27,9 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	left, right := New(pools[0]), New(pools[1])
-	binding := Binding{ChainID: "314159", Genesis: hash(1), FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
+	binding := Binding{ChainID: "314159", FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
+	installTestDeployment(t, ctx, pools[0], binding)
 	if err := left.begin(ctx, func(tx pgx.Tx) error { return left.InstallBinding(ctx, tx, binding) }); err != nil {
 		t.Fatal(err)
 	}
