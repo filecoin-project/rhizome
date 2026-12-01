@@ -62,6 +62,16 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 			return "", err
 		}
 		structure = addHash(req)
+	case signerwire.SignDevnetPullAddMethod:
+		var req signerwire.AddPieces
+		// Native Curio validates a one-piece create-and-add without submitting
+		// it. Reserve IDs above the uint64 range used by real storage work.
+		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender ||
+			req.DataSetID != nil || !validAdd(req) || len(req.PieceData) != 1 || len(req.PieceMetadata) != 0 ||
+			req.ClientDataSetID.ToInt().BitLen() != 129 || req.Nonce.ToInt().BitLen() != 130 {
+			return "", &rpcError{-32602, "invalid disposable pull authorization"}
+		}
+		structure = addHash(req)
 	default:
 		return "", &rpcError{-32601, "method not found"}
 	}

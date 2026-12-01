@@ -6,7 +6,7 @@ cache=${RHIZOME_DEV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rhizome-dev}
 
 # The Anvil recipe's Skiff helper rejects any other Curio revision. Do not
 # change it (or the developer's extern branches) to bypass that check.
-anvil_rev=0fafabdd35392d415cdca121c94f7d15a59cdad3
+anvil_rev=f82d4216c94e18a7238404d3b687d3ead67e385c
 curio_rev=f5a416f633d82d293e278e7b1bb4ca135e0b6e16
 fwss_rev=$(<"$root/dev/fwss.rev")
 evm_rev=98409233b4ed9fb79efa013fe17ad42b155adf03
@@ -75,7 +75,10 @@ anvil=$(pinned_source fvm-anvil "$anvil_rev" https://github.com/Kubuxu/fvm-anvil
 curio=$(pinned_source curio "$curio_rev" https://github.com/filecoin-project/curio.git)
 fwss=$(pinned_source filecoin-services "$fwss_rev" https://github.com/FilOzone/filecoin-services.git)
 recipe=$anvil/tests/curio
-skiff_build=$cache/skiff-$curio_rev-$anvil_rev
+# The pinned Anvil's Skiff build script and acceptance client are unchanged
+# from this revision; keep the Curio build cache separate from the node pin.
+skiff_recipe_rev=0fafabdd35392d415cdca121c94f7d15a59cdad3
+skiff_build=$cache/skiff-$curio_rev-$skiff_recipe_rev
 anvil_bin=$anvil/target/release/fvm-anvil
 if [[ ! -x "$anvil_bin" ]]; then
   (cd "$anvil" && cargo build --locked --release -p fvm-anvil --target-dir "$anvil/target") >&2

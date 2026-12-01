@@ -111,6 +111,12 @@ func (s *Client) SignAddPieces(ctx context.Context, request signerwire.AddPieces
 	return s.signAuthorization(ctx, signerwire.SignAddPiecesMethod, request)
 }
 
+// SignDevnetPullAdd signs the AddPieces half of a simulated create-and-add.
+// Only the disposable signer supports this operation.
+func (s *Client) SignDevnetPullAdd(ctx context.Context, request signerwire.AddPieces) ([]byte, error) {
+	return s.signAuthorization(ctx, signerwire.SignDevnetPullAddMethod, request)
+}
+
 func (s *Client) signAuthorization(ctx context.Context, method string, request any) ([]byte, error) {
 	if s.scope == nil {
 		return nil, errors.New("signer client is not bound to a valid scope")

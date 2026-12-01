@@ -4,7 +4,7 @@ Rhizome is a managed service provider (MSP) for Filecoin Onchain Cloud. Clients 
 
 ## Run admission and initial protection
 
-The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and Curio providers implementing the [upload, retention, witness-readiness and pull contracts](docs/design/execution-and-integrations.md). Configure at least three eligible SPs for admission. The pinned single-Curio stack from the original spike does not meet these requirements; it can still be started for upstream development with `python3 dev/start.py`. Synapse's direct tus integration and the required Curio contracts remain unimplemented; the legacy smoke is not an end-to-end check of this service.
+The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and Curio providers implementing the [upload, retention, witness-readiness and pull contracts](docs/design/execution-and-integrations.md). Configure at least three eligible SPs for admission. For a disposable integration run against upstream Skiff without those contracts, use the [local smoke test](#run-the-local-integration-smoke-test).
 
 Run `rhizome migrate` against a fresh database before `rhizome serve`. Both read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted decimal strings. Installation pins the deployments and selects the shared backend; serving fails if a configured deployment or RPC chain ID differs from the pin.
 
@@ -73,7 +73,26 @@ Provider identity and endpoints are part of durable work scope. Keep the old pro
 
 For the proof transport cutover, use a fresh disposable database with a fresh chain/sender scope, or resolve outstanding sends on the old baseline before retiring it. Do not copy pending proofs into the new database as new requests.
 
-The upstream-only `python3 dev/start.py` writes `config.yaml`, private `database-url` and `grant-seed` files, and `signer.env` in its work directory. Set `RHIZOME_CONFIG` to that config when using it as a starting point. Its empty provider list is intentional: the single-Curio stack is not a supported Rhizome protection deployment, and it does not start the service or signer.
+### Run the local integration smoke test
+
+The harness uses pinned fvm-anvil, FWSS contracts, three Curio Skiff processes, and Synapse. It runs only on loopback. Install Go, Rust, Foundry (`forge` and `cast`), Docker Compose, Node 26, and pnpm; `dev/prepare.sh` checks the other build tools.
+
+```sh
+python3 dev/start.py --chain-only --work-dir /tmp/rhizome-chain
+python3 dev/start.py --state-dir /tmp/rhizome-chain --work-dir "$HOME/rhizome-smoke"
+```
+
+In another terminal:
+
+```sh
+bash dev/smoke.sh "$HOME/rhizome-smoke"
+```
+
+`--chain-only` deploys the contracts, registers and funds the test accounts, and exports the resulting fvm-anvil state. Each `--state-dir` run restores that baseline into a new stack with fresh databases and piece storage. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
+
+Use a filesystem with at least 64 GiB free for the run directory: Skiff's allocator checks capacity for a full sector even though the fixture writes only small pieces.
+
+The smoke uses Synapse's native PDP streaming upload directly to Skiff, not tus. Rhizome checks native pull completion and public retrieval by PieceCID over HTTP, without connecting to Skiff's databases. The smoke assumes staging lasts through the run; it does not extend or verify retention. The Rhizome prover uses bounded public test pieces, not Curio witness responses. This path does not validate the proposed production tus, refresh, or witness contracts.
 
 For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests start disposable PostgreSQL 17 automatically, without Docker. The first run downloads native binaries; later runs use the cache. Use `TEST_DATABASE_URL` with an existing scratch PostgreSQL database if running as root or if the [native runtime requirements](https://github.com/fergusstrange/embedded-postgres/blob/v2.0.1/docs/non-root.md) are not met (for example, glibc older than 2.36).
 

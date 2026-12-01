@@ -125,9 +125,21 @@ func (c *Client) Preflight(ctx context.Context, request PreflightRequest) (Prefl
 	if err := readResponse(resp, &result); err != nil {
 		return PreflightResponse{}, err
 	}
-	if u, err := parseBaseURL(result.CreationURL); err != nil || u.Scheme != "https" ||
-		result.UploadID == "" || result.UploadGrant == "" || result.MaxSize == 0 || !result.CreationExpiresAt.After(time.Now()) {
-		return PreflightResponse{}, errors.New("preflight response did not return valid tus creation authorization")
+	if result.UploadID == "" || result.MaxSize == 0 || !result.CreationExpiresAt.After(time.Now()) {
+		return PreflightResponse{}, errors.New("preflight response did not return valid upload constraints")
+	}
+	switch result.UploadProtocol {
+	case "":
+		if u, err := parseBaseURL(result.CreationURL); err != nil || u.Scheme != "https" || result.UploadGrant == "" {
+			return PreflightResponse{}, errors.New("preflight response did not return valid tus creation authorization")
+		}
+	case CurioPDPStreaming:
+		if !ValidLoopbackURL(result.ServiceURL) || result.UploadGrant != "" ||
+			result.CreationURL != strings.TrimRight(result.ServiceURL, "/")+"/pdp/piece/uploads" {
+			return PreflightResponse{}, errors.New("preflight response did not return a loopback Curio upload route")
+		}
+	default:
+		return PreflightResponse{}, errors.New("unknown preflight upload protocol")
 	}
 	return result, nil
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -19,6 +20,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
@@ -83,6 +85,7 @@ type providerConfig struct {
 	Approved                           bool   `yaml:"approved"`
 	Endorsed                           bool   `yaml:"endorsed"`
 	AllowApprovedUpload                bool   `yaml:"allow_approved_upload"`
+	NativeDevnet                       bool   `yaml:"native_devnet"`
 }
 
 // Scope fences persisted work from being sent to a different provider
@@ -103,19 +106,31 @@ func loadProviders(providers []providerConfig) ([]providerConfig, error) {
 		}
 		seen[p.ID] = true
 		u, err := url.Parse(p.BaseURL)
-		if err != nil || !validURL(p.BaseURL, true) || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		if err != nil || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+			return nil, fmt.Errorf("provider %q requires an origin as base_url", p.ID)
+		}
+		if p.NativeDevnet {
+			if os.Getenv("RHIZOME_MODE") != "devnet" || !pdphttp.ValidLoopbackURL(p.BaseURL) {
+				return nil, fmt.Errorf("provider %q: native Curio requires RHIZOME_MODE=devnet and a loopback HTTP origin", p.ID)
+			}
+		} else if !validURL(p.BaseURL, true) {
 			return nil, fmt.Errorf("provider %q requires an HTTPS origin as base_url", p.ID)
 		}
 		if p.MaxSize < 127 || p.MaxSize > devnetwitness.MaxRawSize {
 			return nil, fmt.Errorf("provider %q requires a size limit in [127, %d]", p.ID, devnetwitness.MaxRawSize)
 		}
 		origin := strings.TrimSuffix(p.BaseURL, "/")
-		p.PDPURL = p.BaseURL
+		p.PDPURL = origin
 		p.RetrievalURL = origin + "/public/"
-		p.CreationURL = origin + "/tus"
-		p.RefreshURL = origin + "/pdp/staging/refresh"
-		p.PullURL = origin + "/pdp/pulls"
-		p.PullStatusURL = origin + "/pdp/pulls/status"
+		if p.NativeDevnet {
+			p.CreationURL = origin + "/pdp/piece/uploads"
+			p.PullURL = origin + "/pdp/piece/pull"
+		} else {
+			p.CreationURL = origin + "/tus"
+			p.RefreshURL = origin + "/pdp/staging/refresh"
+			p.PullURL = origin + "/pdp/pulls"
+			p.PullStatusURL = origin + "/pdp/pulls/status"
+		}
 	}
 	return providers, nil
 }

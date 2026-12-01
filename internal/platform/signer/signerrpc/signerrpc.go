@@ -159,7 +159,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		res.ID = req.ID
 		switch req.Method {
-		case signerwire.SignMethod, signerwire.SignCreateDataSetMethod, signerwire.SignAddPiecesMethod:
+		case signerwire.SignMethod, signerwire.SignCreateDataSetMethod, signerwire.SignAddPiecesMethod, signerwire.SignDevnetPullAddMethod:
 			var args []json.RawMessage
 			var scope signerwire.SigningScope
 			if json.Unmarshal(req.Params, &args) != nil || len(args) < 1 ||

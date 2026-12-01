@@ -18,16 +18,22 @@ const { getJSON, waitForEvidence } = await import(pathToFileURL(waitModule).href
 const reorg = mode === '--reorg'
 const runCommand = promisify(execFile)
 const config = JSON.parse(await readFile(join(run, 'smoke.json'), 'utf8'))
-for (const url of [config.rpcUrl, config.rhizomeEndpoint, config.adminEndpoint, config.curioServiceURL, config.retrievalURL]) {
-  const endpoint = new URL(url)
-  assert.equal(endpoint.protocol, 'http:')
-  assert.equal(endpoint.hostname, '127.0.0.1', 'smoke uses only the disposable loopback stack')
-  assert(!endpoint.username && !endpoint.password)
-}
+const { rhizomeEndpoint, providers } = config
+for (const url of [config.rpcUrl, rhizomeEndpoint, config.adminEndpoint]) assertLoopback(url)
+assert.equal(providers?.length, 3, 'smoke requires three real Curio providers')
+assert.equal(new Set(providers.map(({ id }) => id)).size, providers.length)
+const uploadProviders = new Map(providers.map((provider) => {
+  const serviceURL = assertLoopback(provider.serviceURL)
+  const retrievalURL = assertLoopback(provider.retrievalURL)
+  assert.equal(retrievalURL.href, new URL('/public/', serviceURL).href)
+  return [serviceURL.href, provider]
+}))
+assert.equal(uploadProviders.size, providers.length)
 assert.equal(config.chainId, devnet.id)
 const account = privateKeyToAccount(config.payerKey)
 assert(isAddressEqual(account.address, config.payer))
-assert.equal(new Set([config.worker, config.msp, config.payer].map((address) => address.toLowerCase())).size, 3)
+const participants = [config.msp, config.payer, ...providers.map(({ worker }) => worker)]
+assert.equal(new Set(participants.map((address) => address.toLowerCase())).size, participants.length)
 
 const c = config.contracts
 // The deployed verifier has a listener argument that the pinned SDK ABI omits.
@@ -49,27 +55,30 @@ const chain = {
     sessionKeyRegistry: { ...devnet.contracts.sessionKeyRegistry, address: c.sessionKeys },
   },
 }
-const synapse = Synapse.create({ chain, account, transport: http(config.rpcUrl), withCDN: false, pieceBatching: false })
+const synapse = Synapse.create({ chain, account, transport: http(config.rpcUrl) })
 const client = synapse.readClient
-const { rhizomeEndpoint } = config
 assert.equal(await client.getChainId(), config.chainId)
-const ready = await fetch(new URL('/readyz', config.adminEndpoint), { signal: AbortSignal.timeout(5000) })
+const ready = await fetch(new URL('/readyz', config.adminEndpoint), { signal: AbortSignal.timeout(5000), redirect: 'error' })
 assert.equal(ready.status, 200, 'Rhizome must be ready before running smoke')
 await ready.body?.cancel()
+
+function assertLoopback(url) {
+  const endpoint = new URL(url)
+  assert.equal(endpoint.protocol, 'http:')
+  assert.equal(endpoint.hostname, '127.0.0.1', 'smoke uses only the disposable loopback stack')
+  assert(!endpoint.username && !endpoint.password)
+  return endpoint
+}
 
 function fixture(name, size) {
   return createHash('shake256', { outputLength: size }).update(`rhizome dev smoke: ${name}`).digest()
 }
 
-function fulfillment() {
-  return getJSON(config.adminEndpoint, '/devnet/fulfillment', { pendingOn503: true })
-}
-
-async function checkBytes(cid, data) {
-  const download = await fetch(new URL(cid, config.retrievalURL), {
+async function checkBytes(provider, cid, data) {
+  const download = await fetch(new URL(cid, provider.retrievalURL), {
     signal: AbortSignal.timeout(30_000), redirect: 'error',
   })
-  assert.equal(download.status, 200, 'Curio did not serve the stored piece')
+  assert.equal(download.status, 200, `Curio ${provider.id} did not serve piece ${cid}`)
   assert.deepEqual(Buffer.from(await download.arrayBuffer()), data, 'Curio retrieved bytes differ from the upload')
 }
 
@@ -91,33 +100,65 @@ async function pdpTransaction(hash, sender, abi = chain.contracts.pdp.abi) {
 }
 
 async function waitForBackend(uploads) {
-  return waitUntil('confirmed Curio dataset and placements', async () => {
-    const state = await fulfillment()
-    if (!state) return null
-    const placements = uploads.map(({ pieceCid }) => state.placements.find(({ cid }) => cid === pieceCid))
-    if (!state.backendDatasetId || placements.some((placement) => !placement)) return null
-    return { dataSetId: state.backendDatasetId, placements }
-  }, 90_000)
+  const pieces = uploads.map(({ pieceCid }, index) => {
+    const bytes = Piece.from(pieceCid).toHex().slice(2)
+    return `(${index}, decode('${bytes}', 'hex'))`
+  }).join(', ')
+  return waitUntil('committed and tracked placements on all three Curio providers', async () => {
+    const rows = await databaseJSON(`
+      WITH wanted(idx, cid) AS (VALUES ${pieces})
+      SELECT coalesce(json_agg(json_build_object(
+        'index', wanted.idx,
+        'providerId', p.provider_id,
+        'placementId', p.id,
+        'dataSetId', m.dataset_id::text,
+        'pieceId', m.piece_id::text,
+        'txHash', tracked.observation #>> '{Inclusion,TxHash}'
+      ) ORDER BY wanted.idx, p.id), '[]'::json)
+      FROM wanted
+      JOIN storage_placements p ON p.piece_cid = wanted.cid AND p.state = 'committed'
+      JOIN storage_placement_memberships m ON m.placement_id = p.id
+      JOIN storage_backend_operations op ON op.id = m.batch_id
+        AND op.current_inclusion_revision = m.inclusion_revision
+      JOIN storage_backend_outcomes tracked ON tracked.operation_id = op.id AND tracked.revision = op.outcome_revision
+        AND tracked.observation #>> '{Inclusion,ProviderTracked}' = 'true'
+    `)
+    const backend = providers.map(({ id }) => {
+      const placements = uploads.map(({ pieceCid }, index) => {
+        const matching = rows.filter((row) => row.providerId === id && row.index === index)
+        assert(matching.length <= 1, `Curio ${id} has duplicate committed placements for ${pieceCid}`)
+        const [row] = matching
+        return row && { cid: pieceCid, placementId: row.placementId, pieceId: row.pieceId, txHash: row.txHash, dataSetId: row.dataSetId }
+      })
+      if (placements.some((placement) => !placement)) return null
+      const dataSetId = placements[0].dataSetId
+      assert(placements.every((placement) => placement.dataSetId === dataSetId), `Curio ${id} did not reuse its backend dataset`)
+      return { providerId: id, dataSetId, placements }
+    })
+    return backend.every(Boolean) ? backend : null
+  }, 120_000)
 }
 
-async function checkBackend(dir, backend, data) {
+async function checkBackend(provider, backend, data) {
   const dataSetId = BigInt(backend.dataSetId)
+  const { id, worker, serviceURL } = provider
+  assert.notEqual(backend.placements[0].pieceId, backend.placements[1].pieceId)
   const [created, ...duplicates] = await pdpEvents('DataSetCreated', dataSetId)
   assert(created && duplicates.length === 0, 'backend dataset must have exactly one canonical creation')
-  assert(isAddressEqual(created.args.storageProvider, config.worker))
-  const create = await pdpTransaction(created.transactionHash, config.worker)
+  assert(isAddressEqual(created.args.storageProvider, worker))
+  const create = await pdpTransaction(created.transactionHash, worker)
   assert.equal(create.functionName, 'createDataSet', 'backend must use standalone CreateDataSet, not create-and-add')
   assert(isAddressEqual(create.args[0], c.fwss))
   assert.notEqual(create.args[1], '0x', 'backend creation must carry MSP authorization')
   const dataset = await getDataSet(client, { dataSetId })
-  assert(dataset && isAddressEqual(dataset.payer, config.msp) && isAddressEqual(dataset.payee, config.worker),
-    'backend FWSS data set must be paid by the MSP and pay Curio')
-  const tracked = await getJSON(config.curioServiceURL, `/pdp/data-sets/${dataSetId}`)
+  assert(dataset && isAddressEqual(dataset.payer, config.msp) && isAddressEqual(dataset.payee, worker),
+    `backend FWSS dataset must be paid by the MSP and pay Curio ${id}`)
+  const tracked = await getJSON(serviceURL, `/pdp/data-sets/${dataSetId}`)
   assert.equal(BigInt(tracked.id), dataSetId)
 
   const receipts = await Promise.all(backend.placements.map(async ({ cid, pieceId, txHash }, i) => {
     pieceId = BigInt(pieceId)
-    const add = await pdpTransaction(txHash, config.worker, addABI)
+    const add = await pdpTransaction(txHash, worker, addABI)
     assert.equal(add.functionName, 'addPieces')
     assert.equal(add.args[0], dataSetId, 'Curio AddPieces must target the existing backend dataset')
     assert(isAddressEqual(add.args[1], zeroAddress), 'backend AddPieces must not create a dataset')
@@ -132,11 +173,11 @@ async function checkBackend(dir, backend, data) {
     assert.equal(onChainCID.data, expectedCID, 'backend on-chain membership has the wrong CID')
     assert(tracked.pieces.some((p) => BigInt(p.pieceId) === pieceId && p.pieceCid === cid && p.subPieceCid === cid),
       'Curio did not track a full piece with the expected commitment')
-    await checkBytes(cid, data[i])
+    await checkBytes(provider, cid, data[i])
     return add.receipt
   }))
-  await writeJSON(join(dir, 'backend-receipts.json'), { create: create.receipt, adds: receipts })
-  return receipts.reduce((latest, receipt) => receipt.blockNumber > latest ? receipt.blockNumber : latest, 0n)
+  const membershipBlock = receipts.reduce((latest, receipt) => receipt.blockNumber > latest ? receipt.blockNumber : latest, 0n)
+  return { receipts: { create: create.receipt, adds: receipts }, membershipBlock }
 }
 
 async function proofTarget(dataSetId, membershipBlock) {
@@ -172,7 +213,7 @@ async function waitForClientProof(dataSetId, appendHash) {
   const receipt = await client.getTransactionReceipt({ hash: appendHash })
   const target = await proofTarget(dataSetId, receipt.blockNumber)
   return waitUntil('Rhizome client-facing provePossession', async () => {
-    const state = await fulfillment()
+    const state = await getJSON(config.adminEndpoint, '/devnet/fulfillment', { pendingOn503: true })
     if (!state) return null
     const recorded = new Set(state.proofs.filter(({ datasetId }) => BigInt(datasetId) === dataSetId)
       .map(({ txHash }) => txHash.toLowerCase()))
@@ -180,9 +221,9 @@ async function waitForClientProof(dataSetId, appendHash) {
   }, 120_000)
 }
 
-async function waitForBackendProof(dataSetId, membershipBlock) {
+async function waitForBackendProof(provider, dataSetId, membershipBlock) {
   const target = await proofTarget(dataSetId, membershipBlock)
-  return waitUntil('Curio backend provePossession', () => checkProof(target, config.worker), 120_000)
+  return waitUntil(`Curio ${provider.id} backend provePossession`, () => checkProof(target, provider.worker), 120_000)
 }
 
 async function writeJSON(path, data) {
@@ -191,16 +232,15 @@ async function writeJSON(path, data) {
   })
 }
 
+function submit({ serviceURL, commit, uploadIds }, signal) {
+  assert.equal(serviceURL, rhizomeEndpoint, 'saved commit points to a different Rhizome deployment')
+  return SP.submitCommit(synapse.client, { serviceURL, commit, rhizome: { uploadIds }, retryCount: 0, signal })
+}
+
 async function replay(dir, phase, expected) {
   const record = JSON.parse(await readFile(join(dir, `${phase}-signed.json`), 'utf8'))
   assert.deepEqual(record.uploadIds, [expected.uploadId])
-  const submitted = await SP.submitCommit(synapse.client, {
-    serviceURL: rhizomeEndpoint,
-    commit: record.commit,
-    rhizome: { uploadIds: record.uploadIds, deployment: record.deployment },
-    retryCount: 0,
-    signal: AbortSignal.timeout(30_000),
-  })
+  const submitted = await submit(record, AbortSignal.timeout(30_000))
   assert.equal(submitted.txHash, expected.txHash, `exact ${phase} replay must return the original submission hash`)
   return submitted.txHash
 }
@@ -213,6 +253,10 @@ async function checkReplays(dir, results) {
       const row = await storedReceipt(result.txHash)
       return row?.state === 'confirmed' ? row : null
     })
+    assert.deepEqual(before.uploads, [{
+      uploadId: result.uploadId, providerId: result.uploadProviderId, pieceCid: result.pieceCid,
+    }])
+    assert.deepEqual(before.memberships, [{ dataSetId: String(result.dataSetId), pieceId: String(result.pieceId) }])
     console.log(`${phase} replay: ${await replay(dir, phase, result)}`)
     assert.deepEqual(await storedReceipt(result.txHash), before, 'exact HTTP replay changed the admission or receipt')
   }
@@ -222,18 +266,41 @@ function waitUntil(label, check, timeout = 45_000) {
   return waitForEvidence(config.rpcUrl, label, check, timeout)
 }
 
-async function storedReceipt(hash) {
-  assert.match(hash, /^0x[0-9a-fA-F]{64}$/)
+async function databaseJSON(query) {
   assert.match(config.composeProject, /^rhizome-dev-[0-9a-f]{10}$/)
   const { stdout } = await runCommand('docker', [
     'compose', '-p', config.composeProject, '-f', config.composeFile, 'exec', '-T', 'postgres',
-    'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'curio', '-d', 'rhizome', '-c', `
-      SELECT json_build_object('id', id, 'state', state, 'nonce', sender_nonce::text,
-          'blockHash', receipt_block_hash, 'history', (
-              SELECT count(*) FROM receipts r WHERE r.admission_id = a.id))
-      FROM admissions a WHERE lower(signed_hash) = '${hash.toLowerCase()}'`,
+    'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'curio', '-d', 'rhizome', '-c', query,
   ], { timeout: 5000 })
   return stdout.trim() ? JSON.parse(stdout) : null
+}
+
+function storedReceipt(hash) {
+  assert.match(hash, /^0x[0-9a-fA-F]{64}$/)
+  return databaseJSON(`
+      SELECT json_build_object(
+        'id', a.id,
+        'requestId', tx.id,
+        'state', CASE WHEN tx.state = 'confirmed' AND ci.block_hash IS DISTINCT FROM tx.receipt_block_hash
+                      THEN 'unapplied' ELSE tx.state END,
+        'nonce', tx.sender_nonce::text,
+        'blockHash', tx.receipt_block_hash,
+        'attempts', (SELECT count(*) FROM tx_attempts WHERE request_id = tx.id),
+        'history', (SELECT count(*) FROM tx_receipts WHERE request_id = tx.id),
+        'inclusions', (SELECT count(*) FROM client_inclusions WHERE admission_id = a.id),
+        'uploads', (SELECT json_agg(json_build_object('uploadId', e.upload_id, 'providerId', u.provider_id,
+          'pieceCid', e.piece_cid) ORDER BY e.entry_index) FROM client_entries e
+          JOIN client_uploads u ON u.id = e.upload_id WHERE e.admission_id = a.id),
+        'memberships', (SELECT coalesce(json_agg(json_build_object('dataSetId', dataset_id::text,
+          'pieceId', piece_id::text) ORDER BY entry_index), '[]'::json) FROM client_memberships
+          WHERE admission_id = a.id AND inclusion_revision = a.current_inclusion_revision)
+      )
+      FROM tx_attempts origin
+      JOIN tx_requests tx ON tx.id = origin.request_id
+      JOIN client_admissions a ON a.transaction_request_id = tx.id
+      LEFT JOIN client_inclusions ci ON ci.admission_id = a.id AND ci.inclusion_revision = a.current_inclusion_revision
+      WHERE origin.chain_id = ${config.chainId} AND origin.signed_hash = '${hash.toLowerCase()}'
+    `)
 }
 
 async function rpc(method, params = []) {
@@ -264,8 +331,12 @@ async function exerciseReorg(dir, snapshot, append) {
     return row?.state === 'confirmed' && row.blockHash === canonical.blockHash ? row : null
   })
   assert.equal(reconciled.id, first.id)
+  assert.equal(reconciled.requestId, first.requestId)
   assert.equal(reconciled.nonce, first.nonce)
+  assert.equal(reconciled.attempts, first.attempts)
   assert.equal(reconciled.history, first.history + 1)
+  assert.equal(reconciled.inclusions, first.inclusions + 1)
+  assert.deepEqual(reconciled.memberships, first.memberships)
   const piece = await client.readContract({
     ...chain.contracts.pdp, functionName: 'getPieceCid', args: [append.dataSetId, append.pieceId],
   })
@@ -274,21 +345,59 @@ async function exerciseReorg(dir, snapshot, append) {
   console.log(`Append reconciled on new canonical block ${canonical.blockHash} with original hash and nonce.`)
 }
 
-async function runUpload(dir, phase, data, datasetOptions) {
+async function runUpload(dir, phase, data, existing) {
   const create = phase === 'create'
-  console.log(create ? 'Uploading first piece and creating dataset' : `Appending to dataset ${datasetOptions.dataSetId}`)
-  const upload = await synapse.storage.upload(data, {
-    rhizomeEndpoint,
-    ...datasetOptions,
-    withCDN: create ? false : undefined,
-    signal: AbortSignal.timeout(120_000),
-    onCommitPrepared: (commit, uploadIds, deployment) => writeJSON(join(dir, `${phase}-signed.json`), { commit, uploadIds, deployment }),
+  console.log(create ? 'Uploading first piece and creating dataset' : `Appending to dataset ${existing.dataSetId}`)
+  const signal = AbortSignal.timeout(120_000)
+  const expectedCID = (await Piece.calculate(data)).toString()
+  const preflight = await fetch(`${rhizomeEndpoint}/uploads/preflight`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ size: data.length, pieceCid: expectedCID }),
+    signal,
+    redirect: 'error',
   })
-  assert.equal(upload.isNewDataSet, create)
-  assert.equal(upload.pieceIds.length, 1)
-  assert.equal(upload.pieceCid.toString(), (await Piece.calculate(data)).toString(), 'SDK PieceCID differs from input bytes')
+  if (preflight.status !== 200) {
+    throw new Error(`Rhizome upload preflight returned HTTP ${preflight.status}: ${await preflight.text()}`)
+  }
+  const { uploadId, uploadProtocol, serviceURL, creationUrl, maxSize } = await preflight.json()
+  assert.match(uploadId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/)
+  assert.equal(uploadProtocol, 'curio-pdp-streaming')
+  const provider = uploadProviders.get(assertLoopback(serviceURL).href)
+  assert(provider, 'preflight did not select a configured Curio provider')
+  assert.equal(creationUrl, new URL('/pdp/piece/uploads', serviceURL).href)
+  assert(maxSize >= data.length)
+  const upload = await SP.uploadPieceStreaming({
+    serviceURL,
+    data: new ReadableStream({
+      start(controller) {
+        controller.enqueue(data)
+        controller.close()
+      },
+    }),
+    size: data.length,
+    waitForParked: true,
+    retryCount: 0,
+    signal,
+  })
+  assert.equal(upload.pieceCid.toString(), expectedCID, 'SDK PieceCID differs from input bytes')
   assert.equal(upload.size, data.length, 'SDK upload reported the wrong byte length')
-  const confirmedTxHash = upload.confirmedTxHash ?? upload.txHash
+
+  const pieces = [{ pieceCid: upload.pieceCid }]
+  const commit = create
+    ? await SP.prepareCreateDataSetAndAddPieces(synapse.client, { payee: config.msp, pieces })
+    : await SP.prepareAddPieces(synapse.client, {
+      dataSetId: existing.dataSetId,
+      clientDataSetId: BigInt(existing.clientDataSetId),
+      pieces,
+    })
+  const record = { serviceURL: rhizomeEndpoint, commit, uploadIds: [uploadId] }
+  await writeJSON(join(dir, `${phase}-signed.json`), record)
+  const submitted = await submit(record, signal)
+  const waitOptions = { ...submitted, client, payer: commit.payer, timeout: 120_000, signal }
+  const outcome = await (create ? SP.waitForCreateDataSetAddPieces(waitOptions) : SP.waitForAddPieces(waitOptions))
+  assert.equal(outcome.pieceIds.length, 1)
+  const confirmedTxHash = outcome.confirmedTxHash ?? outcome.txHash
   const receipt = await client.getTransactionReceipt({ hash: confirmedTxHash })
   assert.equal(receipt.status, 'success')
   assert(isAddressEqual(receipt.from, config.msp), 'Curio worker or payer sent the client-facing transaction')
@@ -298,24 +407,24 @@ async function runUpload(dir, phase, data, datasetOptions) {
   const created = parseEventLogs({ abi: chain.contracts.fwss.abi, eventName: 'DataSetCreated', logs: fwssLogs })
   assert.equal(created.length, create ? 1 : 0, 'only the combined operation can emit DataSetCreated')
   if (create) {
-    assert.equal(created[0].args.dataSetId, upload.dataSetId)
+    assert.equal(created[0].args.dataSetId, outcome.dataSetId)
     assert(isAddressEqual(created[0].args.payer, config.payer))
     assert(isAddressEqual(created[0].args.payee, config.msp))
   }
-  const [pieceId] = upload.pieceIds
+  const [pieceId] = outcome.pieceIds
   const onChainCID = await client.readContract({
-    ...chain.contracts.pdp, functionName: 'getPieceCid', args: [upload.dataSetId, pieceId],
+    ...chain.contracts.pdp, functionName: 'getPieceCid', args: [outcome.dataSetId, pieceId],
   })
   assert.equal(onChainCID.data, upload.pieceCid.toHex(), 'on-chain membership has the wrong PieceCID')
-  const dataset = await getDataSet(client, { dataSetId: upload.dataSetId })
+  const dataset = await getDataSet(client, { dataSetId: outcome.dataSetId })
   assert(dataset && isAddressEqual(dataset.payer, config.payer) && isAddressEqual(dataset.payee, config.msp),
     'FWSS dataset does not reflect payer and MSP roles')
 
-  await checkBytes(upload.pieceCid.toString(), data)
+  await checkBytes(provider, expectedCID, data)
 
   await writeJSON(join(dir, `${phase}-receipt.json`), receipt)
-  return { dataSetId: upload.dataSetId, pieceId, pieceCid: upload.pieceCid.toString(), uploadId: upload.uploadId,
-    txHash: upload.txHash, confirmedTxHash }
+  return { dataSetId: outcome.dataSetId, clientDataSetId: commit.clientDataSetId, pieceId, pieceCid: expectedCID,
+    uploadId, uploadProviderId: provider.id, txHash: outcome.txHash, confirmedTxHash }
 }
 
 if (mode === '--replay') {
@@ -330,9 +439,9 @@ if (mode === '--replay') {
   console.log(`Synapse evidence: ${dir}`)
   const firstData = fixture(reorg ? 'reorg/create' : 'create', 1024)
   const nextData = fixture(reorg ? 'reorg/append' : 'append', 8192)
-  const create = await runUpload(dir, 'create', firstData, { payee: config.msp })
+  const create = await runUpload(dir, 'create', firstData)
   const snapshot = reorg ? await rpc('evm_snapshot') : null
-  const append = await runUpload(dir, 'append', nextData, { dataSetId: create.dataSetId })
+  const append = await runUpload(dir, 'append', nextData, create)
   assert.equal(append.dataSetId, create.dataSetId)
   assert.equal(append.pieceId, create.pieceId + 1n)
   assert.notEqual(append.txHash, create.txHash)
@@ -348,16 +457,23 @@ if (mode === '--replay') {
     console.log(`Verified client proof ${clientProof.transactionHash} after append reorg.`)
   } else {
     results.backend = await waitForBackend([create, append])
-    const backendDataSetId = BigInt(results.backend.dataSetId)
-    assert.notEqual(backendDataSetId, create.dataSetId)
-    assert.notEqual(results.backend.placements[0].pieceId, results.backend.placements[1].pieceId)
-    const backendMembershipBlock = await checkBackend(dir, results.backend, [firstData, nextData])
-    const [clientProof, backendProof] = await Promise.all([
+    const backendIDs = new Set(results.backend.map(({ dataSetId }) => BigInt(dataSetId)))
+    assert.equal(backendIDs.size, providers.length)
+    assert(!backendIDs.has(create.dataSetId), 'a backend dataset must not be the client-facing dataset')
+    const backend = await Promise.all(results.backend.map((state, index) =>
+      checkBackend(providers[index], state, [firstData, nextData])))
+    await writeJSON(join(dir, 'backend-receipts.json'), Object.fromEntries(providers.map(({ id }, index) =>
+      [id, backend[index].receipts])))
+    const [clientProof, ...backendProofs] = await Promise.all([
       waitForClientProof(create.dataSetId, append.confirmedTxHash),
-      waitForBackendProof(backendDataSetId, backendMembershipBlock),
+      ...results.backend.map(({ dataSetId }, index) =>
+        waitForBackendProof(providers[index], BigInt(dataSetId), backend[index].membershipBlock)),
     ])
-    await writeJSON(join(dir, 'proof-receipts.json'), { client: clientProof, backend: backendProof })
-    console.log(`Verified client proof ${clientProof.transactionHash} and Curio proof ${backendProof.transactionHash}.`)
+    await writeJSON(join(dir, 'proof-receipts.json'), {
+      client: clientProof,
+      backend: Object.fromEntries(providers.map(({ id }, index) => [id, backendProofs[index]])),
+    })
+    console.log(`Verified client proof ${clientProof.transactionHash} and ${backendProofs.length} Curio proofs.`)
   }
   await writeJSON(join(dir, 'result.json'), results)
   console.log(`Verified dataset ${create.dataSetId}, pieces ${create.pieceId}/${append.pieceId}, Curio bytes, and exact replay.`)

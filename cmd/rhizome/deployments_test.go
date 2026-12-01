@@ -222,3 +222,23 @@ func TestMigrationDoesNotReadGrant(t *testing.T) {
 		t.Fatal("serve accepted missing grant seed")
 	}
 }
+
+func TestNativeCurioRequiresExplicitLoopbackDevnet(t *testing.T) {
+	p := providerConfig{ID: "skiff", Audience: "skiff", BaseURL: "http://127.0.0.1:18080",
+		Payee: "0x" + strings.Repeat("ab", 20), MaxSize: 1024, NativeDevnet: true}
+	t.Setenv("RHIZOME_MODE", "")
+	if _, err := loadProviders([]providerConfig{p}); err == nil {
+		t.Fatal("enabled native Curio outside devnet mode")
+	}
+	t.Setenv("RHIZOME_MODE", "devnet")
+	bad := p
+	bad.BaseURL = "http://curio.example:18080"
+	if _, err := loadProviders([]providerConfig{bad}); err == nil {
+		t.Fatal("accepted a non-loopback native Curio origin")
+	}
+	got, err := loadProviders([]providerConfig{p})
+	if err != nil || got[0].CreationURL != p.BaseURL+"/pdp/piece/uploads" ||
+		got[0].PullURL != p.BaseURL+"/pdp/piece/pull" {
+		t.Fatalf("wrong native Curio routes: %v", err)
+	}
+}

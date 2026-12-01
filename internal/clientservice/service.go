@@ -30,10 +30,10 @@ type admissionChain interface {
 }
 
 type Config struct {
-	Chain            evm.Config
-	Client           common.Address
-	BasePath         string // Actual MSP ingress path, without the deployment suffix.
-	Assessment       interface {
+	Chain      evm.Config
+	Client     common.Address
+	BasePath   string // Actual MSP ingress path, without the deployment suffix.
+	Assessment interface {
 		SelectUpload() (provider.ID, bool)
 		ConfiguredReplicaCount() int
 	}
@@ -48,11 +48,12 @@ type Config struct {
 }
 
 type UploadProvider struct {
-	ID          ProviderID
-	Route       ProviderRoute
-	CreationURL string
-	Audience    string
-	MaxSize     uint64
+	ID           ProviderID
+	Route        ProviderRoute
+	CreationURL  string
+	Audience     string
+	MaxSize      uint64
+	NativeDevnet bool
 }
 
 type EvidenceState string

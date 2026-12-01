@@ -42,8 +42,12 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
 	}
 	provider, found := cfg.LookupUpload(id)
+	validURL := staging.ValidHTTPSURL
+	if provider.NativeDevnet {
+		validURL = pdphttp.ValidLoopbackURL
+	}
 	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Audience == "" ||
-		!staging.ValidHTTPSURL(provider.CreationURL) || !staging.ValidHTTPSURL(provider.Route.RetrievalURL) ||
+		!validURL(provider.CreationURL) || !validURL(provider.Route.RetrievalURL) || !validURL(provider.Route.ServiceURL) ||
 		provider.MaxSize < 127 || provider.MaxSize > devnetwitness.MaxRawSize {
 		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
 	}
@@ -57,6 +61,14 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
+	response = pdphttp.PreflightResponse{
+		UploadID: upload.ID, CreationURL: upload.Route.CreationURL,
+		MaxSize: upload.Constraints.MaxSize, CreationExpiresAt: upload.Constraints.CreationDeadline,
+	}
+	if provider.NativeDevnet {
+		response.UploadProtocol, response.ServiceURL = pdphttp.CurioPDPStreaming, upload.Route.ServiceURL
+		return response, nil
+	}
 	grant, err := cfg.GrantSigner.UploadCreationGrant(staging.CreationGrant{
 		Audience: provider.Audience, UploadID: upload.ID, MaxSize: upload.Constraints.MaxSize,
 		Size: upload.Constraints.Size, PieceCID: upload.Constraints.PieceCID, ExpiresAt: upload.Constraints.CreationDeadline,
@@ -64,10 +76,8 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
-	return pdphttp.PreflightResponse{
-		UploadID: upload.ID, CreationURL: upload.Route.CreationURL, UploadGrant: grant,
-		MaxSize: upload.Constraints.MaxSize, CreationExpiresAt: upload.Constraints.CreationDeadline,
-	}, nil
+	response.UploadGrant = grant
+	return response, nil
 }
 
 func uploadConstraints(req pdphttp.PreflightRequest) (UploadConstraints, error) {

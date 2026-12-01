@@ -72,10 +72,14 @@ type PreflightRequest struct {
 	PieceCID string  `json:"pieceCid,omitempty"`
 }
 
+const CurioPDPStreaming = "curio-pdp-streaming"
+
 type PreflightResponse struct {
 	UploadID          string    `json:"uploadId"`
 	CreationURL       string    `json:"creationUrl"`
-	UploadGrant       string    `json:"uploadGrant"`
+	UploadGrant       string    `json:"uploadGrant,omitempty"`
+	UploadProtocol    string    `json:"uploadProtocol,omitempty"`
+	ServiceURL        string    `json:"serviceURL,omitempty"`
 	MaxSize           uint64    `json:"maxSize"`
 	CreationExpiresAt time.Time `json:"creationExpiresAt"`
 }
@@ -127,6 +131,13 @@ func parseBaseURL(raw string) (*url.URL, error) {
 		return nil, errors.New("expected an absolute HTTP(S) URL without credentials, query or fragment")
 	}
 	return u, nil
+}
+
+// ValidLoopbackURL permits the disposable Curio transport, never an HTTP
+// hostname that could resolve outside the fixture.
+func ValidLoopbackURL(raw string) bool {
+	u, err := parseBaseURL(raw)
+	return err == nil && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")
 }
 
 // decodeJSON requires one non-null JSON value, including when the type permits

@@ -10,6 +10,7 @@ const (
 	SignMethod              = "rhizome_signTransaction"
 	SignCreateDataSetMethod = "rhizome_signCreateDataSet"
 	SignAddPiecesMethod     = "rhizome_signAddPieces"
+	SignDevnetPullAddMethod = "rhizome_signDevnetPullAdd"
 	InfoMethod              = "rhizome_signerInfo"
 )
 
