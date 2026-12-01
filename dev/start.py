@@ -263,27 +263,34 @@ COMMIT;
         wait_for('writable Skiff HTTP', 90, lambda: check_running(curio, curio_log) is None and healthy(CURIO + '/pdp/ping'))
 
         c = manifest['contracts']
-        backend = {
-            'ChainID': str(CHAIN_ID), 'Genesis': rpc(RPC, 'eth_getBlockByNumber', ['0x0', False])['hash'],
-            'FWSS': c['fwss'], 'Verifier': c['pdp'], 'FilecoinPay': c['payments'], 'Payer': msp,
-            'RPCURL': RPC, 'CreationDepth': 2,
+        chain = {
+            'id': str(CHAIN_ID),
+            'genesis': rpc(RPC, 'eth_getBlockByNumber', ['0x0', False])['hash'],
+            'rpc_url': RPC, 'pdp': c['pdp'], 'fwss': c['fwss'], 'filecoin_pay': c['payments'],
         }
-        rhizome_env = {
-            'RHIZOME_MODE': 'devnet', 'RHIZOME_DATABASE_URL': DB, 'RHIZOME_RPC_URL': RPC,
-            'RHIZOME_CHAIN_ID': str(CHAIN_ID), 'RHIZOME_CHAIN_GENESIS': backend['Genesis'],
+        # JSON is a YAML subset; avoid requiring a Python YAML dependency.
+        # This is configuration for the chain and signer, not a runnable
+        # protection deployment: the pinned single Curio lacks the contracts.
+        rhizome_config = {
+            'client': {'chain': chain, 'sender': msp, 'payee': msp, 'client': payer},
+            'backend': {'chain': chain, 'payer': msp, 'creation_depth': 2},
+            'signer_url': SIGNER,
+            'providers': [],
+            'grant': {'issuer': 'rhizome-dev', 'key_id': 'dev',
+                      'signing_seed_file': str(work / 'grant-seed')},
+            'database': {'url_file': str(work / 'database-url')},
+            'http_addr': '127.0.0.1:8080', 'admin_addr': '127.0.0.1:9090',
+        }
+        (work / 'config.yaml').write_text(json.dumps(rhizome_config, indent=2) + '\n')
+        (work / 'database-url').write_text(DB + '\n')
+        (work / 'grant-seed').write_text(base64.b64encode(os.urandom(32)).decode() + '\n')
+        signer_env = {
+            'RHIZOME_MODE': 'devnet', 'RHIZOME_CHAIN_ID': str(CHAIN_ID),
             'RHIZOME_PDP_ADDRESS': c['pdp'], 'RHIZOME_FWSS_ADDRESS': c['fwss'],
-            'RHIZOME_FILECOIN_PAY_ADDRESS': c['payments'],
-            'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_PAYEE_ADDRESS': msp,
-            'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
-            'RHIZOME_BACKEND': json.dumps(backend),
-            'RHIZOME_HTTP_ADDR': '127.0.0.1:8080', 'RHIZOME_ADMIN_ADDR': '127.0.0.1:9090',
+            'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_RPC_URL': RPC,
+            'RHIZOME_SIGNER_ADDR': '127.0.0.1:9091', 'RHIZOME_SIGNER_PRIVATE_KEY': keys[1],
+            'RHIZOME_CURIO_PAYEE_ADDRESSES': worker,
         }
-        signer_env = {key: rhizome_env[key] for key in ('RHIZOME_MODE', 'RHIZOME_CHAIN_ID',
-                      'RHIZOME_PDP_ADDRESS', 'RHIZOME_FWSS_ADDRESS', 'RHIZOME_SENDER_ADDRESS',
-                      'RHIZOME_RPC_URL')}
-        signer_env.update(RHIZOME_SIGNER_ADDR='127.0.0.1:9091', RHIZOME_SIGNER_PRIVATE_KEY=keys[1],
-                          RHIZOME_CURIO_PAYEE_ADDRESSES=worker)
-        write_env(work / 'rhizome.env', rhizome_env)
         write_env(work / 'signer.env', signer_env)
         (work / 'smoke.json').write_text(json.dumps({
             'rpcUrl': RPC, 'rhizomeEndpoint': RHIZOME, 'adminEndpoint': ADMIN, 'curioServiceURL': CURIO,

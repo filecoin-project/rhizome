@@ -1,7 +1,6 @@
 # Before updating the Deployment, set the release digest here and in service.yaml.
-# This baseline requires a fresh database. Provision Secret rhizome-migration
-# with RHIZOME_DATABASE_URL for the migration role on the service database.
-# Supply the same RHIZOME_BACKEND JSON used by the service.
+# This baseline requires a fresh database. Provision ConfigMap rhizome-config
+# and Secret rhizome-migration with database-url for the migration role.
 # Both roles must use the same schema/search path. Grant the runtime role
 # schema usage, SELECT on schema_version, and its application table privileges,
 # not DDL.
@@ -34,6 +33,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -45,25 +45,13 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          envFrom:
-            - configMapRef:
-                name: rhizome-devnet
-          env:
-            - name: RHIZOME_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-migration
-                  key: RHIZOME_DATABASE_URL
-            - name: RHIZOME_BACKEND
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_BACKEND
-            - name: RHIZOME_RPC_URL
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_RPC_URL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/rhizome
+              readOnly: true
+            - name: database
+              mountPath: /var/run/rhizome/database
+              readOnly: true
           resources:
             requests:
               cpu: 100m
@@ -71,3 +59,17 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: rhizome-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: database
+          secret:
+            secretName: rhizome-migration
+            defaultMode: 0440
+            items:
+              - key: database-url
+                path: url

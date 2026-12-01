@@ -6,15 +6,77 @@ Rhizome is a managed service provider (MSP) for Filecoin Onchain Cloud. Clients 
 
 The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and Curio providers implementing the [upload, retention, witness-readiness and pull contracts](docs/design/execution-and-integrations.md). Configure at least three eligible SPs for admission. The pinned single-Curio stack from the original spike does not meet these requirements; it can still be started for upstream development with `python3 dev/start.py`. The legacy Synapse patch and smoke are not an end-to-end check of this service.
 
-Run `rhizome migrate` against a fresh database before `rhizome serve`. Both commands take `RHIZOME_DATABASE_URL`, `RHIZOME_BACKEND`, and the client network variables below. `RHIZOME_BACKEND` is a JSON object with `ChainID` (canonical decimal string), `Genesis`, `RPCURL`, `FWSS`, `Verifier`, `FilecoinPay`, `Payer`, and `CreationDepth`. Installation pins both deployments and selects the shared backend. Serving fails if a configured deployment or RPC network differs from the pin.
+Run `rhizome migrate` against a fresh database before `rhizome serve`. Both read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted decimal strings. Installation pins both deployments and selects the shared backend; serving fails if a configured deployment or RPC network differs from the pin.
+
+For example, replace the illustrative endpoints, addresses, chain identities, and provider policies below with your deployment's values:
+
+```yaml
+client:
+  chain:
+    id: "314159"
+    genesis: "0x0000000000000000000000000000000000000000000000000000000000000001"
+    rpc_url: https://rpc.example.com
+    pdp: "0x0000000000000000000000000000000000000001"
+    fwss: "0x0000000000000000000000000000000000000002"
+    filecoin_pay: "0x0000000000000000000000000000000000000003"
+  sender: "0x0000000000000000000000000000000000000004"
+  payee: "0x0000000000000000000000000000000000000005"
+  client: "0x0000000000000000000000000000000000000006"
+backend:
+  chain:
+    id: "314159"
+    genesis: "0x0000000000000000000000000000000000000000000000000000000000000001"
+    rpc_url: https://rpc.example.com
+    pdp: "0x0000000000000000000000000000000000000001"
+    fwss: "0x0000000000000000000000000000000000000002"
+    filecoin_pay: "0x0000000000000000000000000000000000000003"
+  payer: "0x0000000000000000000000000000000000000004"
+  creation_depth: 2
+signer_url: https://signer.example.com
+providers:
+  - id: provider-a
+    base_url: https://provider-a.example.com
+    audience: provider-a
+    payee: "0x0000000000000000000000000000000000000007"
+    max_size: 65536
+    approved: true
+    endorsed: true
+    allow_approved_upload: false
+  - id: provider-b
+    base_url: https://provider-b.example.com
+    audience: provider-b
+    payee: "0x0000000000000000000000000000000000000008"
+    max_size: 65536
+    approved: true
+    endorsed: true
+    allow_approved_upload: false
+  - id: provider-c
+    base_url: https://provider-c.example.com
+    audience: provider-c
+    payee: "0x0000000000000000000000000000000000000009"
+    max_size: 65536
+    approved: true
+    endorsed: true
+    allow_approved_upload: false
+grant:
+  issuer: https://rhizome.example.com
+  key_id: grant-key-1
+  signing_seed_file: /var/run/rhizome/grant/seed
+database:
+  url_file: /var/run/rhizome/database/url
+http_addr: ":8080"
+admin_addr: ":9090"
+```
+
+The database URL file contains the PostgreSQL connection URL. The grant seed file contains a base64-encoded 32-byte Ed25519 seed; register its issuer and public key with each participating provider. The shared signer must authorize the configured client and backend chain, sender, contract, and provider payee scopes. Commit, status, and upload preflight are served under `/deployments/{chainId}/{fwssAddress}`.
+
+Provider `base_url` must be an HTTPS origin. Rhizome derives PDP at the origin, retrieval at `/public/`, upload at `/tus`, refresh at `/pdp/staging/refresh`, pull at `/pdp/pulls`, and pull status at `/pdp/pulls/status`. These integration paths are a proposed contract, **not verified upstream Curio behavior**; the pinned Curio does not implement the required integration. The service does not use a HEAD-only acceptance fallback. Enable `approved` or `endorsed` for placement eligibility; every provider requires `max_size` between 127 and 65536 bytes, and approved upload requires explicit `allow_approved_upload`.
+
+Provider identity and endpoints are part of durable work scope. Keep the old provider scope configured and reachable while issued work is outstanding; changing or removing it can fence recovery. During a rolling deployment, keep provider configuration consistent across replicas until outstanding work has drained, rather than expecting another replica to recover work under a changed scope.
 
 For the proof transport cutover, use a fresh disposable database with a fresh chain/sender scope, or resolve outstanding sends on the old baseline before retiring it. Do not copy pending proofs into the new database as new requests.
 
-For `serve`:
-
-- Set `RHIZOME_CHAIN_ID`, `RHIZOME_CHAIN_GENESIS`, `RHIZOME_RPC_URL`, `RHIZOME_PDP_ADDRESS`, `RHIZOME_FWSS_ADDRESS`, and `RHIZOME_FILECOIN_PAY_ADDRESS` for the client-facing network. Serving additionally requires `RHIZOME_SENDER_ADDRESS`, `RHIZOME_PAYEE_ADDRESS`, `RHIZOME_CLIENT_ADDRESS`, and `RHIZOME_SIGNER_URL`. The signer endpoint is shared by the client and all backend providers and must authorize the configured client and backend chain, sender, contract, and provider payee scopes. Commit, status, and upload preflight are served under `/deployments/{chainId}/{fwssAddress}`.
-- Set `RHIZOME_PROVIDERS` to a JSON array with `ID`, `Audience`, `Payee`, and HTTPS `PDPURL`, `RetrievalURL`, `RefreshURL`, `PullURL`, `PullStatusURL` for each SP. Enable `Approved` or `Endorsed` for placement eligibility; set `CreationURL` and `MaxSize` on an Endorsed provider or explicitly enable `AllowApprovedUpload` on an Approved provider. Keep a configured provider's endpoints available while it has issued work, even after removing eligibility for new placements.
-- Set `RHIZOME_GRANT_ISSUER`, `RHIZOME_GRANT_KEY_ID`, and `RHIZOME_GRANT_SIGNING_SEED` (base64-encoded 32-byte Ed25519 seed); register the issuer and public key with each participating provider. The service does not use a HEAD-only acceptance fallback.
+The upstream-only `python3 dev/start.py` writes `config.yaml`, private `database-url` and `grant-seed` files, and `signer.env` in its work directory. Set `RHIZOME_CONFIG` to that config when using it as a starting point. Its empty provider list is intentional: the single-Curio stack is not a supported Rhizome protection deployment, and it does not start the service or signer.
 
 For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests start disposable PostgreSQL 17 automatically, without Docker. The first run downloads native binaries; later runs use the cache. Use `TEST_DATABASE_URL` with an existing scratch PostgreSQL database if running as root or if the [native runtime requirements](https://github.com/fergusstrange/embedded-postgres/blob/v2.0.1/docs/non-root.md) are not met (for example, glibc older than 2.36).
 
@@ -24,8 +86,9 @@ Run the same focused durable-work tests as CI with embedded PostgreSQL:
 env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)' ./internal/platform/postgres ./internal/platform/evm/chainevidence ./internal/clientservice ./internal/txmanager ./internal/proving ./internal/storage
 ```
 
-The Kubernetes manifests in [`deploy/`](deploy/) install the baseline separately from the service replicas. The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
-The private `/storage/protection/{pieceCID}` endpoint reports planned and established providers separately from client inclusion.
+The Kubernetes manifests in [`deploy/`](deploy/) install the baseline separately from the service replicas. Create ConfigMap `rhizome-config` with the non-secret `config.yaml` above, Secret `rhizome-runtime` with key `database-url` for the runtime role, Secret `rhizome-migration` with the same key for the migration role, and Secret `rhizome-grant` with key `signing-seed`. Supply secrets from protected files (for example, `kubectl create secret generic rhizome-runtime --from-file=database-url=runtime-db-url`); never put credentials or seed material in the ConfigMap. Both database roles must use the same database and schema/search path; the migration role needs DDL privileges and the runtime role needs schema usage, SELECT on `schema_version`, and application table privileges. Both workloads mount the same configuration and database path, but only the service mounts the grant seed. Restart the Deployment after changing configuration or secrets.
+
+Set the same image digest in both manifests, run a new migration Job successfully, then roll out the Deployment. The private admin port exposes `/livez`, `/readyz`, and `/metrics`; optionally add `OTEL_EXPORTER_OTLP_ENDPOINT` to the ConfigMap for traces, or configure other standard `OTEL_*` environment variables on the workload. The private `/storage/protection/{pieceCID}` endpoint reports planned and established providers separately from client inclusion.
 
 After changing the schema or named SQL queries (which live with their owners), run `go generate ./internal/platform/postgres` and check in the generated Go files. The command runs a pinned sqlc version via Go.
 

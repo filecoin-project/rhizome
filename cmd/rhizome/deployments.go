@@ -4,14 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -43,11 +41,16 @@ func (c config) deployments() (client, backend chainevidence.Deployment) {
 }
 
 type providerConfig struct {
-	ID, Audience, Payee                     string
-	PDPURL, RetrievalURL, CreationURL       string
-	RefreshURL, PullURL, PullStatusURL      string
-	MaxSize                                 uint64
-	Approved, Endorsed, AllowApprovedUpload bool
+	ID                                 string `yaml:"id"`
+	BaseURL                            string `yaml:"base_url"`
+	Audience                           string `yaml:"audience"`
+	Payee                              string `yaml:"payee"`
+	PDPURL, RetrievalURL, CreationURL  string `yaml:"-"`
+	RefreshURL, PullURL, PullStatusURL string `yaml:"-"`
+	MaxSize                            uint64 `yaml:"max_size"`
+	Approved                           bool   `yaml:"approved"`
+	Endorsed                           bool   `yaml:"endorsed"`
+	AllowApprovedUpload                bool   `yaml:"allow_approved_upload"`
 }
 
 // Scope fences persisted work from being sent to a different provider
@@ -59,61 +62,34 @@ func (p providerConfig) scope() string {
 	return hex.EncodeToString(digest[:])
 }
 
-func loadBackend() (backendConfig, error) {
-	var c backendConfig
-	if err := readJSONEnv("RHIZOME_BACKEND", &c); err != nil {
-		return c, err
-	}
-	id, ok := new(big.Int).SetString(c.ChainID, 10)
-	if !ok || id.Sign() <= 0 || !id.IsUint64() || id.String() != c.ChainID || !validHash(c.Genesis) || !validURL(c.RPCURL, false) || c.CreationDepth == 0 {
-		return c, errors.New("RHIZOME_BACKEND requires a canonical chain ID, genesis hash, RPC URL and positive creation depth")
-	}
-	for _, addr := range []*string{&c.FWSS, &c.Verifier, &c.FilecoinPay, &c.Payer} {
-		if !validAddress(*addr) {
-			return c, errors.New("RHIZOME_BACKEND requires FWSS, verifier, Filecoin Pay and payer addresses")
-		}
-		*addr = strings.ToLower(common.HexToAddress(*addr).Hex())
-	}
-	c.Genesis = strings.ToLower(c.Genesis)
-	return c, nil
-}
-
-func loadProviders() ([]providerConfig, error) {
-	var providers []providerConfig
-	if err := readJSONEnv("RHIZOME_PROVIDERS", &providers); err != nil {
-		return nil, err
-	}
+func loadProviders(providers []providerConfig) ([]providerConfig, error) {
 	seen := make(map[string]bool, len(providers))
-	for _, p := range providers {
+	for i := range providers {
+		p := &providers[i]
 		if p.ID == "" || seen[p.ID] || !validAddress(p.Payee) || p.Audience == "" {
 			return nil, errors.New("provider requires unique ID, payee and audience")
 		}
 		seen[p.ID] = true
-		for _, endpoint := range []string{p.PDPURL, p.RetrievalURL, p.RefreshURL, p.PullURL, p.PullStatusURL} {
-			if !validURL(endpoint, true) {
-				return nil, fmt.Errorf("provider %q requires HTTPS PDP, retrieval, refresh, pull and pull status endpoints", p.ID)
-			}
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || !validURL(p.BaseURL, true) || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+			return nil, fmt.Errorf("provider %q requires an HTTPS origin as base_url", p.ID)
 		}
-		if p.CreationURL != "" && (!validURL(p.CreationURL, true) || p.MaxSize < 127 || p.MaxSize > devnetwitness.MaxRawSize) {
-			return nil, fmt.Errorf("provider %q requires HTTPS tus creation and a size limit in [127, %d]", p.ID, devnetwitness.MaxRawSize)
+		if p.MaxSize < 127 || p.MaxSize > devnetwitness.MaxRawSize {
+			return nil, fmt.Errorf("provider %q requires a size limit in [127, %d]", p.ID, devnetwitness.MaxRawSize)
 		}
+		origin := strings.TrimSuffix(p.BaseURL, "/")
+		p.PDPURL = p.BaseURL
+		p.RetrievalURL = origin + "/public/"
+		p.CreationURL = origin + "/tus"
+		p.RefreshURL = origin + "/pdp/staging/refresh"
+		p.PullURL = origin + "/pdp/pulls"
+		p.PullStatusURL = origin + "/pdp/pulls/status"
 	}
 	return providers, nil
 }
 
-func loadGrantSigner() (*staging.Signer, error) {
-	seed, err := base64.StdEncoding.DecodeString(os.Getenv("RHIZOME_GRANT_SIGNING_SEED"))
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, errors.New("RHIZOME_GRANT_SIGNING_SEED must encode a 32-byte Ed25519 seed as base64")
-	}
-	return staging.NewSigner(os.Getenv("RHIZOME_GRANT_ISSUER"), os.Getenv("RHIZOME_GRANT_KEY_ID"), ed25519.NewKeyFromSeed(seed))
-}
-
-func readJSONEnv(name string, dst any) error {
-	if err := json.Unmarshal([]byte(os.Getenv(name)), dst); err != nil {
-		return fmt.Errorf("%s must be valid JSON", name)
-	}
-	return nil
+func loadGrantSigner(c config) (*staging.Signer, error) {
+	return staging.NewSigner(c.grantIssuer, c.grantKeyID, ed25519.NewKeyFromSeed(c.grantSeed))
 }
 
 func validAddress(s string) bool {

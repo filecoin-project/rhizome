@@ -1,7 +1,7 @@
 # Admission-to-protection slice. Use a namespace with NetworkPolicy enforcement.
 # Set the same image digest in migrate.yaml and install the baseline first.
-# Provision ConfigMap rhizome-devnet and Secrets rhizome-runtime and rhizome-signer
-# in the workload namespace. See README.md for endpoint and grant configuration.
+# Provision ConfigMap rhizome-config and Secrets rhizome-runtime and rhizome-grant
+# in the workload namespace. See README.md for their keys and configuration.
 # When changing ConfigMap or Secret values, restart the Deployment to reload them.
 # For a schema-only check without a cluster:
 # go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict deploy/migrate.yaml deploy/service.yaml
@@ -38,6 +38,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       topologySpreadConstraints:
@@ -62,95 +63,21 @@ spec:
               containerPort: 8080
             - name: admin
               containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/rhizome
+              readOnly: true
+            - name: database
+              mountPath: /var/run/rhizome/database
+              readOnly: true
+            - name: grant
+              mountPath: /var/run/rhizome/grant
+              readOnly: true
           env:
-            - name: RHIZOME_CHAIN_ID
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_CHAIN_ID
-            - name: RHIZOME_CHAIN_GENESIS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_CHAIN_GENESIS
-            - name: RHIZOME_HTTP_ADDR
-              value: ":8080"
-            - name: RHIZOME_ADMIN_ADDR
-              value: ":9090"
-            - name: RHIZOME_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_DATABASE_URL
-            - name: RHIZOME_RPC_URL
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_RPC_URL
-            - name: RHIZOME_SIGNER_URL
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-signer
-                  key: RHIZOME_SIGNER_URL
-            - name: RHIZOME_FWSS_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_FWSS_ADDRESS
-            - name: RHIZOME_PDP_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_PDP_ADDRESS
-            - name: RHIZOME_FILECOIN_PAY_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_FILECOIN_PAY_ADDRESS
-            - name: RHIZOME_SENDER_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_SENDER_ADDRESS
-            - name: RHIZOME_PAYEE_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_PAYEE_ADDRESS
-            - name: RHIZOME_CLIENT_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_CLIENT_ADDRESS
-            - name: RHIZOME_BACKEND
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_BACKEND
-            - name: RHIZOME_PROVIDERS
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-runtime
-                  key: RHIZOME_PROVIDERS
-            - name: RHIZOME_GRANT_ISSUER
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_GRANT_ISSUER
-            - name: RHIZOME_GRANT_KEY_ID
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_GRANT_KEY_ID
-            - name: RHIZOME_GRANT_SIGNING_SEED
-              valueFrom:
-                secretKeyRef:
-                  name: rhizome-signer
-                  key: RHIZOME_GRANT_SIGNING_SEED
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               valueFrom:
                 configMapKeyRef:
-                  name: rhizome-devnet
+                  name: rhizome-config
                   key: OTEL_EXPORTER_OTLP_ENDPOINT
                   optional: true
           startupProbe:
@@ -177,6 +104,27 @@ spec:
             limits:
               cpu: "1"
               memory: 512Mi
+      volumes:
+        - name: config
+          configMap:
+            name: rhizome-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: database
+          secret:
+            secretName: rhizome-runtime
+            defaultMode: 0440
+            items:
+              - key: database-url
+                path: url
+        - name: grant
+          secret:
+            secretName: rhizome-grant
+            defaultMode: 0440
+            items:
+              - key: signing-seed
+                path: seed
 ---
 apiVersion: v1
 kind: Service

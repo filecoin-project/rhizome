@@ -26,7 +26,7 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			closers[i]()
 		}
 	}
-	grant, err := loadGrantSigner()
+	grant, err := loadGrantSigner(cfg)
 	if err != nil {
 		return back, client, closeAll, err
 	}

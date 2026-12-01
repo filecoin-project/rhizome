@@ -56,7 +56,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.databaseURL)
 	if err != nil {
-		return diagnostic("invalid RHIZOME_DATABASE_URL", err)
+		return diagnostic("invalid database.url_file", err)
 	}
 	poolCfg.MaxConns = 12
 	poolCfg.ConnConfig.ConnectTimeout = 4 * time.Second
@@ -222,8 +222,8 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 		*http.Server
 		listenError string
 	}{
-		{newServer(cfg.httpAddr, obs.Request(api)), "could not listen on RHIZOME_HTTP_ADDR"},
-		{newServer(cfg.adminAddr, admin), "could not listen on RHIZOME_ADMIN_ADDR"},
+		{newServer(cfg.httpAddr, obs.Request(api)), "could not listen on http_addr"},
+		{newServer(cfg.adminAddr, admin), "could not listen on admin_addr"},
 	}
 	listeners := make([]net.Listener, 0, len(servers))
 	defer func() {
