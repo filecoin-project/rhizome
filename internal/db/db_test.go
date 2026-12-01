@@ -100,12 +100,15 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
 		t.Fatal(err)
 	}
-	var admissionID pgtype.UUID
-	err := pool.QueryRow(ctx, `INSERT INTO admissions (
-		client, client_dataset_id, binding, preflight_block_hash, preflight_block_number,
-		entry_count, chain_id, sender, target, value, gas_limit, calldata
-	) VALUES ('client', 1, '\x01', 'preflight', 1, 1, 1, 'sender', 'target', 0, 1, '\x01')
-	RETURNING id`).Scan(&admissionID)
+	if _, err := pool.Exec(ctx, `INSERT INTO chain_reconciliation_basis (chain_id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	var requestID pgtype.UUID
+	err := pool.QueryRow(ctx, `INSERT INTO tx_requests (
+		id, caller_module, caller_operation_id, wake_key,
+		expected_entry_count, chain_id, sender, target, value, gas_limit, calldata
+	) VALUES (gen_random_uuid(), 'client', gen_random_uuid(), gen_random_uuid(), 1, 1, 'sender', 'target', 0, 1, '\x01')
+	RETURNING id`).Scan(&requestID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,8 +132,8 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 			if tc.hasIDs {
 				pieces = []string{"1"}
 			}
-			_, err := pool.Exec(ctx, `INSERT INTO receipts (admission_id, block_hash, block_number, success, dataset_id, piece_ids)
-				VALUES ($1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, admissionID, tc.name, tc.success, tc.hasDataset, pieces)
+			_, err := pool.Exec(ctx, `INSERT INTO tx_receipts (request_id, block_hash, block_number, success, dataset_id, piece_ids)
+				VALUES ($1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
 			if tc.wantValid {
 				if err != nil {
 					t.Fatal(err)

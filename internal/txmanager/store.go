@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/transactions"
+	"github.com/filecoin-project/rhizome/internal/store/admissionwake"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -21,6 +23,8 @@ var (
 	ErrLostClaim = errors.New("txmanager: work claim expired or superseded")
 	ErrInvalid   = errors.New("txmanager: invalid input or transition")
 )
+
+var errStaleObservation = errors.New("txmanager: chain branch changed during observation")
 
 type Store struct {
 	pool *pgxpool.Pool
@@ -53,15 +57,15 @@ type Claim struct {
 	ID, State   string
 	Generation  int64
 	SenderNonce *uint64
-	Call        transactionCall
+	Call        Call
 	Signed      *SignedTx
 	Receipt     *receiptBlock
+	requestID   pgtype.UUID
+	branch      int64
 }
 
-type transactionCall struct {
-	ChainID, Sender, Target, Value string
-	GasLimit                       uint64
-	Data                           []byte
+type claimScope struct {
+	chainID, sender, target string
 }
 
 type receiptBlock struct {
@@ -72,6 +76,10 @@ type receiptBlock struct {
 // ClaimDue claims one supported item. Eligibility and lease expiry use the
 // database clock, so instances need not share a synchronized local clock.
 func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error) {
+	return s.claimDue(ctx, lease, claimScope{})
+}
+
+func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimScope) (Claim, error) {
 	if lease < time.Microsecond {
 		return Claim{}, fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
@@ -79,7 +87,8 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 	var c Claim
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
-		row, err := q.ClaimDue(ctx, lease.Microseconds())
+		row, err := q.ClaimDue(ctx, transactions.ClaimDueParams{LeaseUs: lease.Microseconds(),
+			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -87,7 +96,7 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 			return err
 		}
 
-		c.ID = row.ID.String()
+		c.requestID = row.ID
 		c.Generation = row.Generation
 		if row.SenderNonce.Valid {
 			n, err := db.NumericToUint64(row.SenderNonce)
@@ -97,16 +106,18 @@ func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error
 			c.SenderNonce = &n
 		}
 
-		call, err := q.ReadClaimedTransaction(ctx, row.ID)
+		call, err := q.ReadRequest(ctx, row.ID)
 		if err != nil {
 			return err
 		}
+		c.ID = call.CallerOperationID.String()
 		gas, err := db.NumericToUint64(call.GasLimit)
 		if err != nil {
 			return fmt.Errorf("read gas limit: %w", err)
 		}
 		c.State = call.State
-		c.Call = transactionCall{ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value,
+		c.branch = call.Branch
+		c.Call = Call{ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value,
 			GasLimit: gas, Data: call.Calldata}
 
 		if call.SignedHash.Valid {
@@ -178,7 +189,7 @@ func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error 
 		if !w.SenderNonce.Valid {
 			return fmt.Errorf("%w: cannot sign before assigning a sender nonce", ErrInvalid)
 		}
-		if w.SignedHash.Valid {
+		if w.Signed {
 			same, err := q.SignedMatches(ctx, transactions.SignedMatchesParams{ID: w.id, Hash: hash, Raw: signed.Raw})
 			if err != nil {
 				return err
@@ -211,7 +222,7 @@ func (s *Store) Retry(ctx context.Context, c Claim, delay time.Duration) error {
 func (s *Store) MarkSubmitted(ctx context.Context, c Claim, delay time.Duration) error {
 
 	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
-		if !w.SignedHash.Valid || w.ReceiptBlockHash.Valid {
+		if !w.Signed || w.ReceiptBlockHash.Valid {
 			return fmt.Errorf("%w: submission needs signed bytes and no current receipt", ErrInvalid)
 		}
 		return q.MarkSubmitted(ctx, transactions.MarkSubmittedParams{ID: w.id, DelayUs: delay.Microseconds()})
@@ -246,8 +257,8 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		return fmt.Errorf("%w: reverted receipt carries successful IDs", ErrInvalid)
 	}
 
-	return s.withClaim(ctx, c, true, func(q *transactions.Queries, w lockedWork) error {
-		if !w.SignedHash.Valid || (receipt.Success && (len(pieces) != int(w.EntryCount) ||
+	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
+		if !w.Signed || (receipt.Success && (len(pieces) != int(w.ExpectedEntryCount) ||
 			(w.DatasetID != "" && dataset != w.DatasetID))) {
 			return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
 		}
@@ -255,7 +266,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		var inserted bool
 		if !w.ReceiptBlockHash.Valid || w.ReceiptBlockHash.String != block {
 			count, err := q.InsertReceipt(ctx, transactions.InsertReceiptParams{
-				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
+				RequestID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
 				DatasetID: dataset, PieceIds: pieces, Raw: receipt.Raw,
 			})
 			if err != nil {
@@ -265,7 +276,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		}
 		if !inserted {
 			match, err := q.ReceiptMatches(ctx, transactions.ReceiptMatchesParams{
-				AdmissionID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
+				RequestID: w.id, BlockHash: block, BlockNumber: number, Success: receipt.Success,
 				DatasetID: dataset, PieceIds: pieces,
 			})
 			if err != nil {
@@ -278,45 +289,112 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		if err := w.lane.Consume(ctx, w.owner(), w.SenderNonce); err != nil {
 			return err
 		}
-		return q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
-			ID: w.id, State: state, BlockHash: block, DelayUs: recheckAfter.Microseconds(),
-		})
+		changed := !w.ReceiptBlockHash.Valid || w.ReceiptBlockHash.String != block || w.ValidatedBranch.Int64 != c.branch
+		if err := q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
+			ID: w.id, State: state, BlockHash: block, Branch: c.branch, DelayUs: recheckAfter.Microseconds(),
+		}); err != nil {
+			return err
+		}
+		if changed {
+			return w.wake(ctx)
+		}
+		return nil
 	})
 }
 
 // ClearReceipt retires an orphaned outcome without losing the signed attempt or
 // its historical receipt. It does not disturb any newer sender reservation.
 func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) error {
-
-	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
+	return s.withClaimLocks(ctx, c, false, updateBranch, func(q *transactions.Queries, w lockedWork) error {
 		if !w.ReceiptBlockHash.Valid {
 			return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 		}
-		return q.ClearReceipt(ctx, transactions.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()})
+		// An orphan of a receipt last validated on this branch is a new fork
+		// signal. Stale receipts discovered on the new branch do not signal it again.
+		if w.ValidatedBranch.Int64 == c.branch {
+			if err := chainevidence.AdvanceBasis(ctx, w.tx, c.Call.ChainID); err != nil {
+				return err
+			}
+		}
+		if err := q.ClearReceipt(ctx, transactions.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()}); err != nil {
+			return err
+		}
+		return w.wake(ctx)
 	})
 }
+
+func (s *Store) validateReceiptBranch(ctx context.Context, c Claim, delay time.Duration) error {
+	return s.withClaimLocks(ctx, c, false, shareBranch, func(q *transactions.Queries, w lockedWork) error {
+		if !w.ReceiptBlockHash.Valid {
+			return ErrLostClaim
+		}
+		if w.ValidatedBranch.Int64 == c.branch {
+			return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
+		}
+		if err := q.ValidateReceiptBranch(ctx, transactions.ValidateReceiptBranchParams{ID: w.id, Branch: c.branch,
+			DelayUs: delay.Microseconds()}); err != nil {
+			return err
+		}
+		return w.wake(ctx)
+	})
+}
+
+type branchLock uint8
+
+const (
+	noBranchLock branchLock = iota
+	shareBranch
+	updateBranch
+)
 
 type lockedWork struct {
 	transactions.LockClaimRow
 	id   pgtype.UUID
 	lane *senderlane.Locked
+	tx   pgx.Tx
 }
 
 func (w lockedWork) owner() senderlane.Owner {
 	return senderlane.Owner{Kind: senderlane.Admission, ID: w.id}
 }
 
+func (w lockedWork) wake(ctx context.Context) error {
+	switch w.CallerModule {
+	case admissionwake.Module:
+		return admissionwake.Wake(ctx, w.tx, w.WakeKey)
+	default:
+		return fmt.Errorf("%w: unsupported transaction caller %q", ErrInvalid, w.CallerModule)
+	}
+}
+
 func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*transactions.Queries, lockedWork) error) error {
-	var w lockedWork
-	if err := w.id.Scan(c.ID); err != nil {
+	return s.withClaimLocks(ctx, c, sender, noBranchLock, apply)
+}
+
+func (s *Store) withClaimLocks(ctx context.Context, c Claim, sender bool, basis branchLock, apply func(*transactions.Queries, lockedWork) error) error {
+	if !c.requestID.Valid {
 		return ErrLostClaim
 	}
+	w := lockedWork{id: c.requestID}
 	return s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
+		w.tx = tx
+		if basis != noBranchLock {
+			lock := chainevidence.ShareBasis
+			if basis == updateBranch {
+				lock = chainevidence.LockBasis
+			}
+			branch, err := lock(ctx, tx, c.Call.ChainID)
+			if err != nil {
+				return err
+			}
+			if c.branch != branch {
+				return errStaleObservation
+			}
+		}
 		if sender {
-			// Sender before admission, including receipt publication. NO KEY UPDATE
-			// permits unrelated admissions to reference an existing sender account.
-			account, err := q.AdmissionSender(ctx, w.id)
+			// Sender before the request, including receipt publication.
+			account, err := q.RequestSender(ctx, w.id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrLostClaim
 			}

@@ -16,6 +16,8 @@ var (
 	errSimulation    = errors.New("contract preflight reverted")
 	errNonceConflict = errors.New("authorization nonce already belongs to another request")
 	errUnavailable   = errors.New("dependency unavailable; retry the original request")
+	errBackendFunds  = errors.New("known backend funding shortfall; retry later")
+	errBackendSPs    = errors.New("fewer than three eligible backend providers; retry later")
 )
 
 type acceptedOperation struct {
@@ -58,10 +60,24 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		return a.recoverAcceptedOrFail(ctx, req, key, classifyChainError(err))
 	}
 
+	evidence, err := a.checkBackendEvidence()
+	if err != nil {
+		return a.recoverAcceptedOrFail(ctx, req, key, err)
+	}
+	// Evidence can age while checking the rest of the batch and preflighting
+	// the call. Require enough remaining time for every source at acceptance.
+	deadline := a.minimumSourceDeadline()
+	for _, entry := range entries {
+		if entry.RetainedUntil.Before(deadline) {
+			return a.recoverAcceptedOrFail(ctx, req, key, errSourceUnconfirmed)
+		}
+	}
+
 	accept := store.Acceptance{
 		Client: a.client, ClientDatasetID: intent.ClientDataSetID.String(), AddNonce: key, Binding: intent.Binding, Entries: entries,
 		PreflightBlockHash: intent.View.BlockHash.Hex(), PreflightBlockNumber: intent.View.BlockNumber,
-		Call: store.Call{ChainID: key.ChainID, Sender: a.chainConfig.Sender.Hex(), Target: a.chainConfig.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},
+		BackendFunding: string(evidence.Funding), BackendCapacity: string(evidence.Capacity),
+		Call: store.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},
 	}
 	if intent.CreateNonce != nil {
 		createKey := a.nonceKey(intent.CreateNonce)
@@ -95,7 +111,27 @@ func acceptedIdentity(op store.Admission) acceptedOperation {
 }
 
 func (a *service) nonceKey(nonce *big.Int) store.NonceKey {
-	return store.NonceKey{ChainID: a.chainConfig.ChainID.String(), FWSS: a.chainConfig.FWSS.Hex(), Payer: a.payer.Hex(), Nonce: nonce.String()}
+	return store.NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce.String()}
+}
+
+func (a *service) checkBackendEvidence() (BackendEvidence, error) {
+	var evidence BackendEvidence
+	if a.cfg.BackendEvidence != nil {
+		evidence = a.cfg.BackendEvidence()
+	}
+	if evidence.Funding == KnownShortfall {
+		return evidence, errBackendFunds
+	}
+	if evidence.Capacity == KnownShortfall {
+		return evidence, errBackendSPs
+	}
+	if evidence.Funding != Sufficient {
+		evidence.Funding = Unknown
+	}
+	if evidence.Capacity != Sufficient {
+		evidence.Capacity = Unknown
+	}
+	return evidence, nil
 }
 
 func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key store.NonceKey) (acceptedOperation, error) {

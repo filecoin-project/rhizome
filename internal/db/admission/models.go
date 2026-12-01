@@ -8,12 +8,17 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type Upload struct {
-	ID           pgtype.UUID
-	Client       string
-	ProviderID   string
-	ServiceUrl   string
-	RetrievalUrl string
-	PieceCid     pgtype.Text
-	PieceSize    pgtype.Int8
+type ClientUpload struct {
+	ID               pgtype.UUID
+	Client           string
+	ChainID          pgtype.Numeric
+	Fwss             string
+	ProviderID       string
+	ServiceUrl       string
+	RetrievalUrl     string
+	CreationUrl      string
+	CreationDeadline pgtype.Timestamptz
+	MaxSize          pgtype.Numeric
+	PieceCid         pgtype.Text
+	PieceSize        pgtype.Int8
 }

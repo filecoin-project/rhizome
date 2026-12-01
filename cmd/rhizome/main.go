@@ -8,22 +8,25 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/backend"
+	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/fulfillment"
 	"github.com/filecoin-project/rhizome/internal/fulfillmentstore"
 	"github.com/filecoin-project/rhizome/internal/proving"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/go-logr/logr"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 )
@@ -63,16 +66,43 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return diagnostic("could not initialize PostgreSQL pool", err)
 	}
 	defer pool.Close()
+	backendBinding := cfg.backend.binding()
+	clientDeployment, backendDeployment := cfg.deployments()
+	storageDB := storage.New(pool)
+	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID, cfg.backend.Genesis); err != nil {
+		return diagnostic("could not verify backend network identity", err)
+	}
+	if err := checkNetwork(startup, cfg.rpcURL, clientDeployment.ChainID, cfg.genesis); err != nil {
+		return diagnostic("could not verify client network identity", err)
+	}
 	if !serve {
-		if err := db.Migrate(ctx, pool); err != nil {
+		if err := db.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
+			if err := chainevidence.InstallDeployment(ctx, tx, clientDeployment); err != nil {
+				return err
+			}
+			if err := chainevidence.InstallDeployment(ctx, tx, backendDeployment); err != nil {
+				return err
+			}
+			return storageDB.InstallBinding(ctx, tx, backendBinding)
+		}); err != nil {
 			return diagnostic("PostgreSQL migration failed", err)
 		}
-		return nil
 	}
-	startup, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	if err := db.Ready(startup, pool); err != nil {
 		return diagnostic("database not ready (check PostgreSQL and run rhizome migrate)", err)
+	}
+	if err := storageDB.VerifyBinding(startup, backendBinding); err != nil {
+		return diagnostic("backend binding does not match the database", err)
+	}
+	for _, deployment := range []chainevidence.Deployment{clientDeployment, backendDeployment} {
+		if err := chainevidence.VerifyDeployment(startup, pool, deployment); err != nil {
+			return diagnostic("deployment does not match the database", err)
+		}
+	}
+	if !serve {
+		return nil
 	}
 	signer, err := connectSigner(startup, cfg)
 	if err != nil {
@@ -81,17 +111,9 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	defer signer.Close()
 	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, signer)
 	if err != nil {
-		return diagnostic("could not verify devnet chain (check RHIZOME_RPC_URL and chain ID)", err)
+		return diagnostic("could not verify client chain", err)
 	}
 	defer chain.Close()
-	curio, err := backend.Open(startup, backend.Config{
-		RPCURL: cfg.rpcURL, ServiceURL: cfg.curioPDP, ChainID: cfg.chain.ChainID,
-		Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS, Payer: cfg.chain.Sender, Payee: cfg.curioPayee, Depth: cfg.backendDepth,
-	}, signer)
-	if err != nil {
-		return diagnostic("could not initialize the Curio backend adapter", err)
-	}
-	defer curio.Close()
 	proofRPC, err := rpc.DialContext(startup, cfg.rpcURL)
 	if err != nil {
 		return diagnostic("could not initialize proving chain access", err)
@@ -119,21 +141,26 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
-	admissions := store.New(pool)
+	admissions := store.New(pool, storageDB)
 	workDB := fulfillmentstore.New(pool)
-	const providerID store.ProviderID = "devnet-curio"
-	route := store.ProviderRoute{ServiceURL: cfg.curioPDP, RetrievalURL: cfg.curioRead}
-	api, err := clientservice.New(clientservice.Config{
-		Chain: cfg.chain, Client: cfg.client,
-		ProviderID: providerID, Route: route,
-	}, admissions, chain, obs)
+	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg)
+	defer closeProviders()
 	if err != nil {
 		return err
 	}
-	fulfill := fulfillment.New(workDB, admissions, chain, curio, prover, cfg.chain, providerID, obs, logger)
+	protectionCfg.Logger = logger
+	protection, err := storage.NewWorker(storageDB, protectionCfg)
+	if err != nil {
+		return err
+	}
+	api, err := clientservice.New(clientCfg, admissions, chain, obs)
+	if err != nil {
+		return err
+	}
+	proofWorker := fulfillment.New(workDB, admissions, chain, prover, cfg.chain, obs, logger)
 	transactions := txmanager.NewStore(pool)
 	worker := txmanager.New(transactions, chain, cfg.chain, obs, logger)
-	return serveHTTP(ctx, cfg, pool, api, worker, fulfill, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, worker, proofWorker, admissions, storageDB, protection, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
@@ -141,7 +168,7 @@ func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
 	if err != nil {
 		return nil, diagnostic("could not initialize signer connection", err)
 	}
-	if err := signer.CheckScope(ctx, cfg.chain, cfg.curioPayee); err != nil {
+	if err := signer.CheckTransactionScope(ctx, cfg.chain); err != nil {
 		signer.Close()
 		return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
 	}
@@ -149,7 +176,8 @@ func connectSigner(ctx context.Context, cfg config) (*evm.RPCSigner, error) {
 }
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
-	worker *txmanager.Worker, fulfill *fulfillment.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
+	worker *txmanager.Worker, proofWorker *fulfillment.Worker, admissions *store.Store,
+	storageDB *storage.Store, protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
 	admin.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -163,7 +191,8 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 		w.WriteHeader(http.StatusOK)
 	})
 	admin.Handle("GET /metrics", obs.Metrics())
-	admin.HandleFunc("GET /devnet/fulfillment", fulfill.Status)
+	admin.HandleFunc("GET /devnet/fulfillment", proofWorker.Status)
+	admin.HandleFunc("GET /storage/protection/{pieceCID}", protectionStatus(storageDB))
 	admit := make(chan struct{}, 64)
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !draining.Load() {
@@ -206,18 +235,20 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 	defer stopClaims()
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
+	var workers sync.WaitGroup
+	workers.Go(func() { worker.Run(claims, workerCtx) })
+	workers.Go(func() { proofWorker.Run(claims, workerCtx) })
+	report := func(error) { logger.Warn("reconciliation worker interrupted") }
+	workers.Go(func() { runClaims(claims, workerCtx, admissions.RunOutcomes, report) })
+	workers.Go(func() {
+		runClaims(claims, workerCtx, func(ctx context.Context) error { return protection.Run(ctx, workerCtx) }, report)
+	})
 	wgWorkers := make(chan struct{})
 	go func() {
-		txDone := make(chan struct{})
-		go func() {
-			defer close(txDone)
-			worker.Run(claims, workerCtx)
-		}()
-		fulfill.Run(claims, workerCtx)
-		<-txDone
+		workers.Wait()
 		close(wgWorkers)
 	}()
-	logger.Info("rhizome serving disposable devnet", "api", listeners[0].Addr(), "admin", listeners[1].Addr())
+	logger.Info("rhizome serving", "api", listeners[0].Addr(), "admin", listeners[1].Addr())
 	var err error
 	select {
 	case <-ctx.Done():

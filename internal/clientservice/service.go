@@ -3,21 +3,23 @@ package clientservice
 import (
 	"context"
 	"math/big"
+	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/evm"
-	"github.com/filecoin-project/rhizome/internal/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/providerio"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 )
 
 type clientStore interface {
-	CreateUpload(context.Context, string, store.ProviderID, store.ProviderRoute, store.UploadConstraints) (store.Upload, error)
-	GetUpload(context.Context, string, string) (store.Upload, error)
+	CreateDeploymentUpload(context.Context, store.Deployment, string, store.ProviderID, store.ProviderRoute, store.UploadConstraints) (store.Upload, error)
+	GetDeploymentUpload(context.Context, store.Deployment, string, string) (store.Upload, error)
 	FindByNonce(context.Context, store.NonceKey) (store.Admission, error)
 	Accept(context.Context, store.Acceptance) (store.Admission, error)
 	FirstHash(context.Context, string) (string, error)
-	StatusByHash(context.Context, string) (store.AdmissionStatus, error)
+	DeploymentStatusByHash(context.Context, store.Deployment, string) (store.AdmissionStatus, error)
 }
 
 type admissionChain interface {
@@ -27,20 +29,46 @@ type admissionChain interface {
 }
 
 type Config struct {
-	Chain      evm.Config
-	Client     common.Address
-	ProviderID store.ProviderID
-	Route      store.ProviderRoute
+	Chain            evm.Config
+	Client           common.Address
+	BasePath         string // Actual MSP ingress path, without the deployment suffix.
+	SelectUpload     func(context.Context) (UploadProvider, error)
+	GrantSigner      *providerio.Signer
+	GrantTTL         time.Duration
+	MinimumRetention time.Duration
+	Refresh          func(context.Context, store.ProviderID, store.ProviderRoute, providerio.RefreshRequest) (providerio.RefreshResult, error)
+	// BackendEvidence reads an already available, scoped view. Missing, stale
+	// and incomplete evidence is unknown. The callback must not probe or do RPC.
+	BackendEvidence func() BackendEvidence
+}
+
+type UploadProvider struct {
+	ID          store.ProviderID
+	Route       store.ProviderRoute
+	CreationURL string
+	Audience    string
+	MaxSize     uint64
+}
+
+type EvidenceState string
+
+const (
+	Unknown        EvidenceState = "unknown"
+	Sufficient     EvidenceState = "sufficient"
+	KnownShortfall EvidenceState = "shortfall"
+)
+
+type BackendEvidence struct {
+	Funding, Capacity EvidenceState
 }
 
 type service struct {
-	chainConfig evm.Config
-	client      string
-	payer       common.Address
-	providerID  store.ProviderID
-	route       store.ProviderRoute
-	pieceSource *pdphttp.PieceSource
-	db          clientStore
-	chain       admissionChain
-	obs         *telemetry.Instruments
+	cfg        Config
+	deployment store.Deployment
+	client     string
+	payer      common.Address
+	sources    sync.Map // trusted persisted retrieval prefix -> *pdphttp.PieceSource
+	db         clientStore
+	chain      admissionChain
+	obs        *telemetry.Instruments
 }

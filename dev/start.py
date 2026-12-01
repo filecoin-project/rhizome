@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start disposable loopback fvm-anvil, writable Skiff, and Rhizome. Ctrl-C stops them."""
+"""Start disposable loopback fvm-anvil and writable Skiff. Ctrl-C stops them."""
 import argparse
 import base64
 from contextlib import ExitStack
@@ -48,24 +48,6 @@ def healthy(url):
     except (URLError, TimeoutError):
         return False
 
-
-def signer_ready(sender, verifier, fwss, curio_payee):
-    request = Request(SIGNER, data=json.dumps({
-        'jsonrpc': '2.0', 'id': 1, 'method': 'rhizome_signerInfo', 'params': [],
-    }).encode(), headers={'Content-Type': 'application/json'})
-    try:
-        with urlopen(request, timeout=2) as response:
-            info = json.load(response)
-    except (URLError, TimeoutError):
-        return False
-    result = info.get('result')
-    if not isinstance(result, dict) or info.get('jsonrpc') != '2.0' or info.get('id') != 1:
-        raise RuntimeError('Signer did not return its readiness identity')
-    expected = {'chainId': hex(CHAIN_ID), 'sender': sender, 'verifier': verifier, 'fwss': fwss,
-                'curioPayee': curio_payee}
-    if any(str(result.get(key)).lower() != value.lower() for key, value in expected.items()):
-        raise RuntimeError('Signer readiness identity does not match the local deployment')
-    return True
 
 
 def check_running(process, log):
@@ -281,15 +263,19 @@ COMMIT;
         wait_for('writable Skiff HTTP', 90, lambda: check_running(curio, curio_log) is None and healthy(CURIO + '/pdp/ping'))
 
         c = manifest['contracts']
+        backend = {
+            'ChainID': str(CHAIN_ID), 'Genesis': rpc(RPC, 'eth_getBlockByNumber', ['0x0', False])['hash'],
+            'FWSS': c['fwss'], 'Verifier': c['pdp'], 'FilecoinPay': c['payments'], 'Payer': msp,
+            'RPCURL': RPC, 'CreationDepth': 2,
+        }
         rhizome_env = {
             'RHIZOME_MODE': 'devnet', 'RHIZOME_DATABASE_URL': DB, 'RHIZOME_RPC_URL': RPC,
-            'RHIZOME_CHAIN_ID': str(CHAIN_ID), 'RHIZOME_PDP_ADDRESS': c['pdp'],
-            'RHIZOME_FWSS_ADDRESS': c['fwss'], 'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_PAYEE_ADDRESS': msp,
-            'RHIZOME_CURIO_PAYEE_ADDRESS': worker,
-            'RHIZOME_BACKEND_CONFIRMATIONS': '2',
-            'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
-            'RHIZOME_CURIO_SERVICE_URL': CURIO,
-            'RHIZOME_CURIO_RETRIEVAL_URL': CURIO + '/public/',
+            'RHIZOME_CHAIN_ID': str(CHAIN_ID), 'RHIZOME_CHAIN_GENESIS': backend['Genesis'],
+            'RHIZOME_PDP_ADDRESS': c['pdp'], 'RHIZOME_FWSS_ADDRESS': c['fwss'],
+            'RHIZOME_FILECOIN_PAY_ADDRESS': c['payments'],
+            'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_PAYEE_ADDRESS': msp,
+            'RHIZOME_CURIO_PAYEE_ADDRESS': worker, 'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
+            'RHIZOME_BACKEND': json.dumps(backend),
             'RHIZOME_HTTP_ADDR': '127.0.0.1:8080', 'RHIZOME_ADMIN_ADDR': '127.0.0.1:9090',
         }
         signer_env = {key: rhizome_env[key] for key in ('RHIZOME_MODE', 'RHIZOME_CHAIN_ID',
@@ -307,29 +293,8 @@ COMMIT;
         }, indent=2) + '\n')
 
         processes = [(node, node_log), (curio, curio_log)]
-        if not a.stack_only:
-            # Remove any inherited signer key from the Rhizome service environment.
-            service_env = {key: value for key, value in os.environ.items() if key != 'RHIZOME_SIGNER_PRIVATE_KEY'} | rhizome_env
-            with (work / 'migrate.log').open('w') as log:
-                try:
-                    run('go', 'run', './cmd/rhizome', 'migrate', env=service_env, stdout=log, stderr=log)
-                except subprocess.CalledProcessError as err:
-                    raise RuntimeError(f'Rhizome migration failed; see {log.name}') from err
-            signer = start_process(stack, work, 'signer', ['go', 'run', './cmd/rhizome-devsigner'], os.environ | signer_env)
-            wait_for('signer identity', 90, lambda: check_running(*signer) is None and
-                     signer_ready(msp, c['pdp'], c['fwss'], worker))
-            rhizome = start_process(stack, work, 'rhizome', ['go', 'run', './cmd/rhizome'], service_env)
-            processes.extend([signer, rhizome])
-
-            def ready():
-                for process, log in processes:
-                    check_running(process, log)
-                return healthy(ADMIN + '/readyz')
-
-            wait_for('Rhizome readiness', 90, ready)
-        print(f'Devnet running. Smoke: bash dev/smoke.sh {shlex.quote(str(work))}', flush=True)
-        if a.stack_only:
-            print('Stack only: use signer.env for rhizome-devsigner; use rhizome.env for rhizome migrate and serve.', flush=True)
+        print(f'Upstream devnet stack running: {work}', flush=True)
+        print('The pinned Curio does not implement the Rhizome protection contract.', flush=True)
         while True:
             for process, log in processes:
                 check_running(process, log)
@@ -339,7 +304,6 @@ COMMIT;
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work-dir', type=Path, help='New run directory; default: create a private temp directory')
-    parser.add_argument('--stack-only', action='store_true', help='Leave launching Rhizome and its signer to the caller')
     parser.add_argument('--actor-bundle', type=Path, help='Use an existing official v18 actors CAR instead of downloading it')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)

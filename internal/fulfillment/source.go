@@ -11,12 +11,12 @@ import (
 
 func (w *Worker) source(dataset uint64) proving.Source {
 	return func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]witness.Proof, error) {
-		member, err := w.admission.Membership(ctx, dataset, pieceID)
+		member, err := w.admission.Membership(ctx, w.chainCfg.ChainID.String(), dataset, pieceID)
 		if err != nil {
 			return nil, err
 		}
-		if member.PieceCID != piece.String() || member.ProviderID != w.providerID {
-			return nil, errors.New("challenge does not match retained client-facing membership and Upload SP")
+		if member.PieceCID != piece.String() {
+			return nil, errors.New("challenge does not match retained client-facing membership")
 		}
 		return witness.Fetch(ctx, member.Route.PieceURL(member.PieceCID), piece, leaves)
 	}

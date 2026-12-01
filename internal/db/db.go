@@ -17,13 +17,25 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 5
+//go:embed storage.sql
+var storageSchema string
+
+//go:embed networks.sql
+var networkSchema string
+
+const schemaVersion = 7
 
 var errNotInstalled = errors.New("database schema is not installed")
 
 // Migrate installs the entire baseline atomically. The version row becomes
 // visible only when the schema is ready for all owners.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return Install(ctx, pool, nil)
+}
+
+// Install applies the baseline and optional module-owned initial bindings in
+// one transaction. Re-running it does not provision new bindings.
+func Install(ctx context.Context, pool *pgxpool.Pool, provision func(context.Context, pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7194287461841165529)`); err != nil {
 			return err
@@ -44,6 +56,17 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return fmt.Errorf("install database schema: %w", err)
+		}
+		if _, err := tx.Exec(ctx, networkSchema, pgx.QueryExecModeSimpleProtocol); err != nil {
+			return fmt.Errorf("install chain registry: %w", err)
+		}
+		if _, err := tx.Exec(ctx, storageSchema, pgx.QueryExecModeSimpleProtocol); err != nil {
+			return fmt.Errorf("install storage schema: %w", err)
+		}
+		if provision != nil {
+			if err := provision(ctx, tx); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO schema_version (version) VALUES ($1)`, schemaVersion)
 		return err

@@ -11,31 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const admissionSender = `-- name: AdmissionSender :one
-SELECT chain_id::text, sender FROM admissions WHERE id = $1
-`
-
-type AdmissionSenderRow struct {
-	ChainID string
-	Sender  string
-}
-
-func (q *Queries) AdmissionSender(ctx context.Context, id pgtype.UUID) (AdmissionSenderRow, error) {
-	row := q.db.QueryRow(ctx, admissionSender, id)
-	var i AdmissionSenderRow
-	err := row.Scan(&i.ChainID, &i.Sender)
-	return i, err
-}
-
 const applyReceipt = `-- name: ApplyReceipt :exec
-UPDATE admissions SET state = $1, receipt_block_hash = $2::text,
-    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($3::bigint * interval '1 microsecond'))
-WHERE id = $4
+UPDATE tx_requests SET state = $1, receipt_block_hash = $2::text,
+    outcome_revision = outcome_revision + (receipt_block_hash IS DISTINCT FROM $2::text)::integer,
+    inclusion_revision = CASE WHEN $1::text = 'confirmed'
+        THEN CASE WHEN receipt_block_hash IS NOT DISTINCT FROM $2::text
+            THEN inclusion_revision ELSE outcome_revision + 1 END END,
+    validated_branch = $3::bigint,
+    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($4::bigint * interval '1 microsecond'))
+WHERE id = $5
 `
 
 type ApplyReceiptParams struct {
 	State     string
 	BlockHash string
+	Branch    int64
 	DelayUs   int64
 	ID        pgtype.UUID
 }
@@ -44,6 +34,7 @@ func (q *Queries) ApplyReceipt(ctx context.Context, arg ApplyReceiptParams) erro
 	_, err := q.db.Exec(ctx, applyReceipt,
 		arg.State,
 		arg.BlockHash,
+		arg.Branch,
 		arg.DelayUs,
 		arg.ID,
 	)
@@ -51,7 +42,7 @@ func (q *Queries) ApplyReceipt(ctx context.Context, arg ApplyReceiptParams) erro
 }
 
 const assignSenderNonce = `-- name: AssignSenderNonce :exec
-UPDATE admissions SET sender_nonce = $1::numeric WHERE id = $2
+UPDATE tx_requests SET sender_nonce = $1::numeric WHERE id = $2
 `
 
 type AssignSenderNonceParams struct {
@@ -66,16 +57,28 @@ func (q *Queries) AssignSenderNonce(ctx context.Context, arg AssignSenderNoncePa
 
 const claimDue = `-- name: ClaimDue :one
 WITH due AS (
-    SELECT id FROM admissions
-    WHERE format = 1 AND claim_at <= statement_timestamp()
-    ORDER BY claim_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    SELECT a.id FROM tx_requests a JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
+    WHERE a.format = 1
+      AND (a.claim_at <= statement_timestamp()
+           OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
+      AND ($2::text = '' OR
+           a.chain_id = nullif($2::text, '')::numeric AND a.sender = $3::text
+           AND a.target = $4::text)
+    ORDER BY a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
-UPDATE admissions AS a SET generation = a.generation + 1,
+UPDATE tx_requests AS a SET generation = a.generation + 1,
     lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond'),
     due_at = CASE WHEN a.due_at > statement_timestamp() THEN a.due_at END
 FROM due WHERE a.id = due.id
 RETURNING a.id, a.generation, a.sender_nonce
 `
+
+type ClaimDueParams struct {
+	LeaseUs     int64
+	ScopeChain  string
+	ScopeSender string
+	ScopeTarget string
+}
 
 type ClaimDueRow struct {
 	ID          pgtype.UUID
@@ -83,15 +86,21 @@ type ClaimDueRow struct {
 	SenderNonce pgtype.Numeric
 }
 
-func (q *Queries) ClaimDue(ctx context.Context, leaseUs int64) (ClaimDueRow, error) {
-	row := q.db.QueryRow(ctx, claimDue, leaseUs)
+func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow, error) {
+	row := q.db.QueryRow(ctx, claimDue,
+		arg.LeaseUs,
+		arg.ScopeChain,
+		arg.ScopeSender,
+		arg.ScopeTarget,
+	)
 	var i ClaimDueRow
 	err := row.Scan(&i.ID, &i.Generation, &i.SenderNonce)
 	return i, err
 }
 
 const clearReceipt = `-- name: ClearReceipt :exec
-UPDATE admissions SET state = 'submitted', receipt_block_hash = NULL,
+UPDATE tx_requests SET state = 'submitted', receipt_block_hash = NULL, inclusion_revision = NULL,
+    outcome_revision = outcome_revision + 1, validated_branch = NULL,
     lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($1::bigint * interval '1 microsecond'))
 WHERE id = $2
 `
@@ -106,8 +115,28 @@ func (q *Queries) ClearReceipt(ctx context.Context, arg ClearReceiptParams) erro
 	return err
 }
 
+const findRequestByHash = `-- name: FindRequestByHash :one
+SELECT a.id
+FROM tx_attempts s JOIN tx_requests a ON a.id = s.request_id
+WHERE s.signed_hash = $1::text AND
+    ($2::text = '' OR s.chain_id = nullif($2::text, '')::numeric)
+ORDER BY s.chain_id LIMIT 1
+`
+
+type FindRequestByHashParams struct {
+	Hash    string
+	ChainID string
+}
+
+func (q *Queries) FindRequestByHash(ctx context.Context, arg FindRequestByHashParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, findRequestByHash, arg.Hash, arg.ChainID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const finish = `-- name: Finish :exec
-UPDATE admissions SET lease_until = NULL,
+UPDATE tx_requests SET lease_until = NULL,
     due_at = least(due_at, clock_timestamp() + ($1::bigint * interval '1 microsecond'))
 WHERE id = $2
 `
@@ -122,15 +151,28 @@ func (q *Queries) Finish(ctx context.Context, arg FinishParams) error {
 	return err
 }
 
+const firstHash = `-- name: FirstHash :one
+SELECT coalesce(s.signed_hash, '')::text AS hash FROM tx_requests a
+LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
+WHERE a.id = $1
+`
+
+func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, firstHash, id)
+	var hash string
+	err := row.Scan(&hash)
+	return hash, err
+}
+
 const insertReceipt = `-- name: InsertReceipt :execrows
-INSERT INTO receipts (admission_id, block_hash, block_number, success, dataset_id, piece_ids, raw)
+INSERT INTO tx_receipts (request_id, block_hash, block_number, success, dataset_id, piece_ids, raw)
 VALUES ($1, $2, $3::numeric,
         $4, nullif($5::text, '')::numeric, $6, $7)
-ON CONFLICT (admission_id, block_hash) DO NOTHING
+ON CONFLICT (request_id, block_hash) DO NOTHING
 `
 
 type InsertReceiptParams struct {
-	AdmissionID pgtype.UUID
+	RequestID   pgtype.UUID
 	BlockHash   string
 	BlockNumber pgtype.Numeric
 	Success     bool
@@ -141,7 +183,7 @@ type InsertReceiptParams struct {
 
 func (q *Queries) InsertReceipt(ctx context.Context, arg InsertReceiptParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertReceipt,
-		arg.AdmissionID,
+		arg.RequestID,
 		arg.BlockHash,
 		arg.BlockNumber,
 		arg.Success,
@@ -157,13 +199,15 @@ func (q *Queries) InsertReceipt(ctx context.Context, arg InsertReceiptParams) (i
 
 const lockClaim = `-- name: LockClaim :one
 WITH locked AS MATERIALIZED (
-    SELECT sender_nonce, signed_hash, receipt_block_hash,
-        entry_count, dataset_id, generation, lease_until
-    FROM admissions WHERE id = $2 FOR UPDATE
+    SELECT id, caller_module, wake_key, sender_nonce, receipt_block_hash, validated_branch,
+        expected_entry_count, expected_dataset_id, generation, lease_until
+    FROM tx_requests WHERE id = $2 FOR UPDATE
 )
-SELECT sender_nonce, signed_hash, receipt_block_hash,
-    entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
-FROM locked WHERE generation = $1::bigint AND lease_until > clock_timestamp()
+SELECT l.caller_module, l.wake_key, l.sender_nonce, (s.request_id IS NOT NULL)::boolean AS signed,
+    l.receipt_block_hash, l.validated_branch, l.expected_entry_count,
+    coalesce(l.expected_dataset_id::text, '')::text AS dataset_id
+FROM locked l LEFT JOIN tx_attempts s ON s.request_id = l.id AND s.attempt_number = 1
+WHERE l.generation = $1::bigint AND l.lease_until > clock_timestamp()
 `
 
 type LockClaimParams struct {
@@ -172,28 +216,44 @@ type LockClaimParams struct {
 }
 
 type LockClaimRow struct {
-	SenderNonce      pgtype.Numeric
-	SignedHash       pgtype.Text
-	ReceiptBlockHash pgtype.Text
-	EntryCount       int32
-	DatasetID        string
+	CallerModule       string
+	WakeKey            pgtype.UUID
+	SenderNonce        pgtype.Numeric
+	Signed             bool
+	ReceiptBlockHash   pgtype.Text
+	ValidatedBranch    pgtype.Int8
+	ExpectedEntryCount int32
+	DatasetID          string
 }
 
 func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaimRow, error) {
 	row := q.db.QueryRow(ctx, lockClaim, arg.Generation, arg.ID)
 	var i LockClaimRow
 	err := row.Scan(
+		&i.CallerModule,
+		&i.WakeKey,
 		&i.SenderNonce,
-		&i.SignedHash,
+		&i.Signed,
 		&i.ReceiptBlockHash,
-		&i.EntryCount,
+		&i.ValidatedBranch,
+		&i.ExpectedEntryCount,
 		&i.DatasetID,
 	)
 	return i, err
 }
 
+const lockOutcomeRequest = `-- name: LockOutcomeRequest :one
+SELECT id FROM tx_requests WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) LockOutcomeRequest(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockOutcomeRequest, id)
+	err := row.Scan(&id)
+	return id, err
+}
+
 const markSubmitted = `-- name: MarkSubmitted :exec
-UPDATE admissions SET state = 'submitted', lease_until = NULL,
+UPDATE tx_requests SET state = 'submitted', lease_until = NULL,
     due_at = least(due_at, clock_timestamp() + ($1::bigint * interval '1 microsecond'))
 WHERE id = $2
 `
@@ -209,7 +269,7 @@ func (q *Queries) MarkSubmitted(ctx context.Context, arg MarkSubmittedParams) er
 }
 
 const oldestDue = `-- name: OldestDue :one
-SELECT claim_at, statement_timestamp()::timestamptz AS now FROM admissions
+SELECT claim_at, statement_timestamp()::timestamptz AS now FROM tx_requests
 WHERE format = 1 AND receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
 ORDER BY claim_at LIMIT 1
 `
@@ -226,32 +286,50 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 	return i, err
 }
 
-const readClaimedTransaction = `-- name: ReadClaimedTransaction :one
-SELECT a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
-       a.gas_limit, a.calldata, a.state, a.signed_hash, a.signed_bytes, r.block_hash, r.block_number
-FROM admissions AS a
-LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
+const readRequest = `-- name: ReadRequest :one
+SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
+       a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
+       b.branch, s.signed_hash, s.signed_bytes,
+       r.block_hash, r.block_number, r.success, coalesce(r.dataset_id::text, '')::text AS dataset_id, r.piece_ids, r.raw
+FROM tx_requests a
+JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
+LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
+LEFT JOIN tx_receipts r ON r.request_id = a.id AND r.block_hash = a.receipt_block_hash
 WHERE a.id = $1
 `
 
-type ReadClaimedTransactionRow struct {
-	ChainID     string
-	Sender      string
-	Target      string
-	Value       string
-	GasLimit    pgtype.Numeric
-	Calldata    []byte
-	State       string
-	SignedHash  pgtype.Text
-	SignedBytes []byte
-	BlockHash   pgtype.Text
-	BlockNumber pgtype.Numeric
+type ReadRequestRow struct {
+	ID                pgtype.UUID
+	CallerModule      string
+	CallerOperationID pgtype.UUID
+	ChainID           string
+	Sender            string
+	Target            string
+	Value             string
+	GasLimit          pgtype.Numeric
+	Calldata          []byte
+	State             string
+	OutcomeRevision   int64
+	InclusionRevision pgtype.Int8
+	ValidatedBranch   pgtype.Int8
+	Branch            int64
+	SignedHash        pgtype.Text
+	SignedBytes       []byte
+	BlockHash         pgtype.Text
+	BlockNumber       pgtype.Numeric
+	Success           pgtype.Bool
+	DatasetID         string
+	PieceIds          []string
+	Raw               []byte
 }
 
-func (q *Queries) ReadClaimedTransaction(ctx context.Context, id pgtype.UUID) (ReadClaimedTransactionRow, error) {
-	row := q.db.QueryRow(ctx, readClaimedTransaction, id)
-	var i ReadClaimedTransactionRow
+func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestRow, error) {
+	row := q.db.QueryRow(ctx, readRequest, id)
+	var i ReadRequestRow
 	err := row.Scan(
+		&i.ID,
+		&i.CallerModule,
+		&i.CallerOperationID,
 		&i.ChainID,
 		&i.Sender,
 		&i.Target,
@@ -259,10 +337,18 @@ func (q *Queries) ReadClaimedTransaction(ctx context.Context, id pgtype.UUID) (R
 		&i.GasLimit,
 		&i.Calldata,
 		&i.State,
+		&i.OutcomeRevision,
+		&i.InclusionRevision,
+		&i.ValidatedBranch,
+		&i.Branch,
 		&i.SignedHash,
 		&i.SignedBytes,
 		&i.BlockHash,
 		&i.BlockNumber,
+		&i.Success,
+		&i.DatasetID,
+		&i.PieceIds,
+		&i.Raw,
 	)
 	return i, err
 }
@@ -271,7 +357,7 @@ const receiptMatches = `-- name: ReceiptMatches :one
 SELECT (block_number = $1::numeric AND success = $2::boolean
     AND dataset_id IS NOT DISTINCT FROM nullif($3::text, '')::numeric
     AND piece_ids = $4::text[])::boolean AS matches
-FROM receipts WHERE admission_id = $5 AND block_hash = $6
+FROM tx_receipts WHERE request_id = $5 AND block_hash = $6
 `
 
 type ReceiptMatchesParams struct {
@@ -279,7 +365,7 @@ type ReceiptMatchesParams struct {
 	Success     bool
 	DatasetID   string
 	PieceIds    []string
-	AdmissionID pgtype.UUID
+	RequestID   pgtype.UUID
 	BlockHash   string
 }
 
@@ -289,7 +375,7 @@ func (q *Queries) ReceiptMatches(ctx context.Context, arg ReceiptMatchesParams) 
 		arg.Success,
 		arg.DatasetID,
 		arg.PieceIds,
-		arg.AdmissionID,
+		arg.RequestID,
 		arg.BlockHash,
 	)
 	var matches bool
@@ -298,7 +384,7 @@ func (q *Queries) ReceiptMatches(ctx context.Context, arg ReceiptMatchesParams) 
 }
 
 const renew = `-- name: Renew :exec
-UPDATE admissions SET lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond')
+UPDATE tx_requests SET lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond')
 WHERE id = $2
 `
 
@@ -312,9 +398,28 @@ func (q *Queries) Renew(ctx context.Context, arg RenewParams) error {
 	return err
 }
 
+const requestSender = `-- name: RequestSender :one
+SELECT chain_id::text, sender FROM tx_requests WHERE id = $1
+`
+
+type RequestSenderRow struct {
+	ChainID string
+	Sender  string
+}
+
+func (q *Queries) RequestSender(ctx context.Context, id pgtype.UUID) (RequestSenderRow, error) {
+	row := q.db.QueryRow(ctx, requestSender, id)
+	var i RequestSenderRow
+	err := row.Scan(&i.ChainID, &i.Sender)
+	return i, err
+}
+
 const saveSigned = `-- name: SaveSigned :exec
-UPDATE admissions SET signed_hash = $1::text, signed_bytes = $2, state = 'signed'
-WHERE id = $3
+WITH signed AS (
+    UPDATE tx_requests SET state = 'signed' WHERE id = $3 RETURNING id, chain_id
+)
+INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
+SELECT id, 1, chain_id, $1::text, $2::bytea FROM signed
 `
 
 type SaveSignedParams struct {
@@ -330,7 +435,7 @@ func (q *Queries) SaveSigned(ctx context.Context, arg SaveSignedParams) error {
 
 const signedMatches = `-- name: SignedMatches :one
 SELECT (signed_hash = $1::text AND signed_bytes = $2::bytea)::boolean AS matches
-FROM admissions WHERE id = $3
+FROM tx_attempts WHERE request_id = $3 AND attempt_number = 1
 `
 
 type SignedMatchesParams struct {
@@ -344,4 +449,21 @@ func (q *Queries) SignedMatches(ctx context.Context, arg SignedMatchesParams) (b
 	var matches bool
 	err := row.Scan(&matches)
 	return matches, err
+}
+
+const validateReceiptBranch = `-- name: ValidateReceiptBranch :exec
+UPDATE tx_requests SET validated_branch = $1::bigint,
+    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($2::bigint * interval '1 microsecond'))
+WHERE id = $3
+`
+
+type ValidateReceiptBranchParams struct {
+	Branch  int64
+	DelayUs int64
+	ID      pgtype.UUID
+}
+
+func (q *Queries) ValidateReceiptBranch(ctx context.Context, arg ValidateReceiptBranchParams) error {
+	_, err := q.db.Exec(ctx, validateReceiptBranch, arg.Branch, arg.DelayUs, arg.ID)
+	return err
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/db"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -17,13 +18,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func postgres(t *testing.T) (context.Context, *pgxpool.Pool, *Store, *store.Store) {
+func postgres(t *testing.T) (context.Context, *pgxpool.Pool, *Store) {
 	t.Helper()
 	ctx, pools := testdb.Postgres(t, 1)
 	pool := pools[0]
-	legacy, workflow := store.New(pool), New(pool)
 	checkError(t, db.Migrate(ctx, pool), nil)
-	return ctx, pool, workflow, legacy
+	return ctx, pool, New(pool)
 }
 
 func must[T any](v T, err error) func(*testing.T) T {
@@ -42,7 +42,7 @@ func checkError(t *testing.T, got, want error) {
 }
 
 func TestPostgresLeaseTakeoverFencesStaleOwner(t *testing.T) {
-	ctx, pool, first, _ := postgres(t)
+	ctx, pool, first := postgres(t)
 	second := New(pool)
 	a := must(first.Acquire(ctx, "devnet", time.Minute))(t)
 	_, err := second.Acquire(ctx, a.Scope, time.Minute)
@@ -82,22 +82,31 @@ func TestPostgresLeaseTakeoverFencesStaleOwner(t *testing.T) {
 }
 
 func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
-	ctx, pool, db, admissions := postgres(t)
+	ctx, pool, db := postgres(t)
+	admissions := store.New(pool, storage.New(pool))
 	work := txmanager.NewStore(pool)
 	lease := must(db.Acquire(ctx, "devnet", time.Minute))(t)
 	call := store.Call{
 		ChainID: "314159", Sender: word("c", 40), Target: word("d", 40), Value: "0",
 		GasLimit: math.MaxUint64, Data: []byte{1, 2, 3},
 	}
-	route := store.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public"}
-	upload := must(admissions.CreateUpload(ctx, "alice", "curio", route, store.UploadConstraints{}))(t)
+	deployment := store.Deployment{ChainID: call.ChainID, FWSS: word("a", 40)}
+	route := store.ProviderRoute{
+		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public", CreationURL: "http://curio/tus",
+	}
+	const cid = "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy"
+	now := time.Now()
+	size := uint64(128)
+	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, "alice", "curio", route,
+		store.UploadConstraints{PieceCID: cid, Size: &size, MaxSize: 1024, CreationDeadline: now.Add(time.Hour)}))(t)
+	source := store.Entry{UploadID: upload.ID, PieceCID: cid, ObservedAt: now, RetainedUntil: now.Add(time.Hour), WitnessReady: true}
 	accept := func(nonce string) txmanager.Claim {
 		t.Helper()
 		accepted := must(admissions.Accept(ctx, store.Acceptance{
 			Client: upload.Client, ClientDatasetID: "54", DatasetID: "21",
 			PreflightBlockHash: word("a", 64), PreflightBlockNumber: 98,
-			AddNonce: store.NonceKey{ChainID: call.ChainID, FWSS: word("a", 40), Payer: word("b", 40), Nonce: nonce},
-			Binding:  []byte("call " + nonce), Entries: []store.Entry{{UploadID: upload.ID, PieceCID: "piece-a"}}, Call: call,
+			AddNonce: store.NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: word("b", 40), Nonce: nonce},
+			Binding:  []byte("call " + nonce), Entries: []store.Entry{source}, Call: call,
 		}))(t)
 		claim := must(work.ClaimDue(ctx, time.Hour))(t)
 		if claim.ID != accepted.ID {
@@ -153,7 +162,7 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	checkError(t, err, senderlane.ErrBusy)
 
 	// Re-including a historical admission may not release the active proof.
-	_, err = pool.Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, first.ID)
+	_, err = pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, first.ID)
 	checkError(t, err, nil)
 	recheck := must(work.ClaimDue(ctx, time.Hour))(t)
 	if recheck.ID != first.ID {
@@ -199,6 +208,9 @@ func TestPostgresProofAndAdmissionsShareNonceLaneAcrossReorg(t *testing.T) {
 	}
 	_, err = db.NextResolvedProof(ctx, lease.Scope, swept.Key)
 	checkError(t, err, ErrNotFound)
+	// Receipt reconciliation after the fork needs a fresh branch observation.
+	checkError(t, work.Retry(ctx, second, 0), nil)
+	second = must(work.ClaimDue(ctx, time.Hour))(t)
 	if n := must(work.ReserveNonce(ctx, second, 10))(t); n != 12 {
 		t.Fatalf("next admission nonce = %d; want 12 after proof cancellation", n)
 	}

@@ -17,10 +17,9 @@ type Backend interface {
 	Preflight(ctx context.Context, request PreflightRequest) (PreflightResponse, error)
 }
 
-// NewHandler serves the PDP submission/status paths and legacy preflight at
-// their standard paths. Configure request header limits and deadlines on the
-// surrounding http.Server.
-func NewHandler(backend Backend) http.Handler {
+// NewHandler matches paths relative to a deployment and emits status Locations
+// under its canonical path. The caller resolves the selector before delegation.
+func NewHandler(locationPrefix string, backend Backend) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+createPath, func(w http.ResponseWriter, r *http.Request) {
 		var req CreateRequest
@@ -28,7 +27,7 @@ func NewHandler(backend Backend) http.Handler {
 			return
 		}
 		hash, err := backend.CreateAndAdd(r.Context(), req)
-		writeAccepted(w, hash, err, createdPath)
+		writeAccepted(w, hash, err, locationPrefix+createdPath)
 	})
 	mux.HandleFunc("POST "+dataSetsPath+"/{dataSetID}/pieces", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := readDataSetID(w, r)
@@ -40,7 +39,7 @@ func NewHandler(backend Backend) http.Handler {
 			return
 		}
 		hash, err := backend.AddPieces(r.Context(), id, req)
-		writeAccepted(w, hash, err, piecesPath(id)+"/added/")
+		writeAccepted(w, hash, err, locationPrefix+piecesPath(id)+"/added/")
 	})
 	mux.HandleFunc("GET "+createdPath+"{txHash}", func(w http.ResponseWriter, r *http.Request) {
 		hash, ok := readHash(w, r)
@@ -85,8 +84,19 @@ func NewHandler(backend Backend) http.Handler {
 		}
 		writeJSON(w, result)
 	})
+	for _, path := range []string{createPath, dataSetsPath + "/{dataSetID}/pieces", preflightPath} {
+		mux.HandleFunc("OPTIONS "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Access-Control-Allow-Methods", "POST")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		// These requests do not use ambient authentication; commit authority
+		// comes from the signed FWSS payload, not the browser origin.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "Location")
 		mux.ServeHTTP(w, r)
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/evm"
 	"github.com/filecoin-project/rhizome/internal/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/piececid"
+	"github.com/filecoin-project/rhizome/internal/providerio"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/witness"
@@ -21,16 +22,6 @@ import (
 
 type httpAdapter struct {
 	core *service
-}
-
-func New(cfg Config, db *store.Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
-	pieceSource, err := newPieceSource(cfg.Route.RetrievalURL)
-	if err != nil {
-		return nil, errors.New("invalid Curio retrieval endpoint")
-	}
-	core := &service{chainConfig: cfg.Chain, client: cfg.Client.Hex(), payer: cfg.Client,
-		providerID: cfg.ProviderID, route: cfg.Route, pieceSource: pieceSource, db: db, chain: chain, obs: obs}
-	return pdphttp.NewHandler(&httpAdapter{core: core}), nil
 }
 
 func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightRequest) (response pdphttp.PreflightResponse, err error) {
@@ -41,11 +32,38 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 		return response, err
 	}
 	core := a.core
-	upload, err := core.db.CreateUpload(ctx, core.client, core.providerID, core.route, constraints)
+	cfg := core.cfg
+	if cfg.SelectUpload == nil || cfg.GrantSigner == nil || cfg.GrantTTL <= time.Second ||
+		cfg.Refresh == nil || cfg.MinimumRetention <= 0 {
+		return response, apiError(http.StatusServiceUnavailable, "direct upload is not configured")
+	}
+	provider, err := cfg.SelectUpload(ctx)
+	if err != nil || provider.ID == "" || provider.Audience == "" ||
+		!providerio.ValidHTTPSURL(provider.CreationURL) || !providerio.ValidHTTPSURL(provider.Route.RetrievalURL) ||
+		provider.MaxSize < 127 || provider.MaxSize > witness.MaxRawSize {
+		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
+	}
+	if constraints.Size != nil && *constraints.Size > provider.MaxSize {
+		return response, apiError(http.StatusBadRequest, "piece exceeds the provider upload size limit")
+	}
+	provider.Route.CreationURL = provider.CreationURL
+	constraints.MaxSize = provider.MaxSize
+	constraints.CreationDeadline = time.Now().UTC().Add(cfg.GrantTTL).Truncate(time.Second)
+	upload, err := core.db.CreateDeploymentUpload(ctx, core.deployment, core.client, provider.ID, provider.Route, constraints)
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
-	return pdphttp.PreflightResponse{UploadID: upload.ID, ServiceURL: upload.Route.ServiceURL}, nil
+	grant, err := cfg.GrantSigner.UploadCreationGrant(providerio.CreationGrant{
+		Audience: provider.Audience, UploadID: upload.ID, MaxSize: upload.Constraints.MaxSize,
+		Size: upload.Constraints.Size, PieceCID: upload.Constraints.PieceCID, ExpiresAt: upload.Constraints.CreationDeadline,
+	})
+	if err != nil {
+		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
+	}
+	return pdphttp.PreflightResponse{
+		UploadID: upload.ID, CreationURL: upload.Route.CreationURL, UploadGrant: grant,
+		MaxSize: upload.Constraints.MaxSize, CreationExpiresAt: upload.Constraints.CreationDeadline,
+	}, nil
 }
 
 func uploadConstraints(req pdphttp.PreflightRequest) (store.UploadConstraints, error) {
@@ -68,7 +86,7 @@ func uploadConstraints(req pdphttp.PreflightRequest) (store.UploadConstraints, e
 }
 
 func (a *httpAdapter) CreateAndAdd(ctx context.Context, req pdphttp.CreateRequest) (string, error) {
-	if !common.IsHexAddress(req.RecordKeeper) || common.HexToAddress(req.RecordKeeper) != a.core.chainConfig.FWSS {
+	if !common.IsHexAddress(req.RecordKeeper) || common.HexToAddress(req.RecordKeeper) != a.core.cfg.Chain.FWSS {
 		return "", apiError(http.StatusBadRequest, "unexpected record keeper")
 	}
 	return a.commitAdd(ctx, nil, req.AddRequest)
@@ -81,8 +99,10 @@ func (a *httpAdapter) AddPieces(ctx context.Context, dataset uint64, req pdphttp
 	return a.commitAdd(ctx, new(big.Int).SetUint64(dataset), req)
 }
 
+const commitWait = 9 * time.Second
+
 func (a *httpAdapter) commitAdd(ctx context.Context, dataset *big.Int, body pdphttp.AddRequest) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commitWait)
 	defer cancel()
 	req, err := addRequest(a.core.payer, dataset, body)
 	if err != nil {
@@ -127,7 +147,7 @@ func admissionHTTPError(err error) error {
 		return apiError(http.StatusConflict, err.Error())
 	case errSimulation:
 		return apiError(http.StatusUnprocessableEntity, err.Error())
-	case errUnavailable, errSourceUnconfirmed:
+	case errUnavailable, errSourceUnconfirmed, errBackendFunds, errBackendSPs:
 		return apiError(http.StatusServiceUnavailable, err.Error())
 	default:
 		return err
@@ -170,7 +190,7 @@ func (a *httpAdapter) CreateStatus(ctx context.Context, hash string) (pdphttp.Cr
 		if err != nil {
 			return out, err
 		}
-		out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, &id, pieces, op.Hash
+		out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, &id, pieces, op.ConfirmedHash
 	}
 	return out, nil
 }
@@ -189,13 +209,13 @@ func (a *httpAdapter) AddStatus(ctx context.Context, dataset uint64, hash string
 		if err != nil {
 			return out, err
 		}
-		out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, pieces, op.Hash
+		out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, pieces, op.ConfirmedHash
 	}
 	return out, nil
 }
 
 func (a *httpAdapter) status(ctx context.Context, hash string) (store.AdmissionStatus, error) {
-	op, err := a.core.db.StatusByHash(ctx, hash)
+	op, err := a.core.db.DeploymentStatusByHash(ctx, a.core.deployment, hash)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && op.Client != a.core.client) {
 		return op, apiError(http.StatusNotFound, "operation not found")
 	}

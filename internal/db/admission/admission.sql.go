@@ -12,12 +12,16 @@ import (
 )
 
 const admissionEntries = `-- name: AdmissionEntries :many
-SELECT upload_id::text, piece_cid FROM entries WHERE admission_id = $1 ORDER BY entry_index
+SELECT upload_id::text, piece_cid, observed_at, retained_until, witness_ready
+FROM client_entries WHERE admission_id = $1 ORDER BY entry_index
 `
 
 type AdmissionEntriesRow struct {
-	UploadID string
-	PieceCid string
+	UploadID      string
+	PieceCid      string
+	ObservedAt    pgtype.Timestamptz
+	RetainedUntil pgtype.Timestamptz
+	WitnessReady  bool
 }
 
 func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID) ([]AdmissionEntriesRow, error) {
@@ -29,7 +33,13 @@ func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID)
 	var items []AdmissionEntriesRow
 	for rows.Next() {
 		var i AdmissionEntriesRow
-		if err := rows.Scan(&i.UploadID, &i.PieceCid); err != nil {
+		if err := rows.Scan(
+			&i.UploadID,
+			&i.PieceCid,
+			&i.ObservedAt,
+			&i.RetainedUntil,
+			&i.WitnessReady,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -40,33 +50,214 @@ func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID)
 	return items, nil
 }
 
-const claimNonces = `-- name: ClaimNonces :execrows
-INSERT INTO fwss_nonce_claims (chain_id, fwss, payer, nonce, admission_id, role)
-SELECT $1::text::numeric, $2::text, $3::text, n.nonce,
-       $4::uuid, n.role
-FROM (VALUES ($5::text::numeric, 'add'),
-             (nullif($6::text, '')::numeric, 'create')) AS n(nonce, role)
-WHERE n.nonce IS NOT NULL ORDER BY n.nonce
-ON CONFLICT (chain_id, fwss, payer, nonce) DO NOTHING
+const admissionRequestID = `-- name: AdmissionRequestID :one
+SELECT transaction_request_id FROM client_admissions WHERE id = $1
 `
 
-type ClaimNoncesParams struct {
-	ChainID     string
-	Fwss        string
-	Payer       string
-	AdmissionID pgtype.UUID
-	AddNonce    string
-	CreateNonce string
+func (q *Queries) AdmissionRequestID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, admissionRequestID, id)
+	var transaction_request_id pgtype.UUID
+	err := row.Scan(&transaction_request_id)
+	return transaction_request_id, err
 }
 
-func (q *Queries) ClaimNonces(ctx context.Context, arg ClaimNoncesParams) (int64, error) {
-	result, err := q.db.Exec(ctx, claimNonces,
+const admissionSources = `-- name: AdmissionSources :many
+SELECT e.entry_index, e.piece_cid, e.observed_at, e.retained_until, e.service_requested, u.provider_id, u.retrieval_url
+FROM client_entries e JOIN client_uploads u ON u.id = e.upload_id
+WHERE e.admission_id = $1 ORDER BY e.entry_index
+`
+
+type AdmissionSourcesRow struct {
+	EntryIndex       int32
+	PieceCid         string
+	ObservedAt       pgtype.Timestamptz
+	RetainedUntil    pgtype.Timestamptz
+	ServiceRequested bool
+	ProviderID       string
+	RetrievalUrl     string
+}
+
+func (q *Queries) AdmissionSources(ctx context.Context, admissionID pgtype.UUID) ([]AdmissionSourcesRow, error) {
+	rows, err := q.db.Query(ctx, admissionSources, admissionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdmissionSourcesRow
+	for rows.Next() {
+		var i AdmissionSourcesRow
+		if err := rows.Scan(
+			&i.EntryIndex,
+			&i.PieceCid,
+			&i.ObservedAt,
+			&i.RetainedUntil,
+			&i.ServiceRequested,
+			&i.ProviderID,
+			&i.RetrievalUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const allocateAdmissionIDs = `-- name: AllocateAdmissionIDs :one
+SELECT gen_random_uuid()::uuid AS admission_id, gen_random_uuid()::uuid AS transaction_request_id
+`
+
+type AllocateAdmissionIDsRow struct {
+	AdmissionID          pgtype.UUID
+	TransactionRequestID pgtype.UUID
+}
+
+func (q *Queries) AllocateAdmissionIDs(ctx context.Context) (AllocateAdmissionIDsRow, error) {
+	row := q.db.QueryRow(ctx, allocateAdmissionIDs)
+	var i AllocateAdmissionIDsRow
+	err := row.Scan(&i.AdmissionID, &i.TransactionRequestID)
+	return i, err
+}
+
+const applyOutcome = `-- name: ApplyOutcome :exec
+UPDATE client_admissions SET applied_outcome_revision = $1, failed = $2,
+    current_inclusion_revision = $3
+WHERE id = $4
+`
+
+type ApplyOutcomeParams struct {
+	OutcomeRevision   int64
+	Failed            bool
+	InclusionRevision pgtype.Int8
+	ID                pgtype.UUID
+}
+
+func (q *Queries) ApplyOutcome(ctx context.Context, arg ApplyOutcomeParams) error {
+	_, err := q.db.Exec(ctx, applyOutcome,
+		arg.OutcomeRevision,
+		arg.Failed,
+		arg.InclusionRevision,
+		arg.ID,
+	)
+	return err
+}
+
+const checkOutcomeWake = `-- name: CheckOutcomeWake :one
+SELECT (due_at IS NOT NULL AND due_at <= clock_timestamp())::boolean
+FROM client_admission_work WHERE admission_id = $1 FOR UPDATE
+`
+
+func (q *Queries) CheckOutcomeWake(ctx context.Context, admissionID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, checkOutcomeWake, admissionID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const clearInclusion = `-- name: ClearInclusion :exec
+UPDATE client_admissions SET current_inclusion_revision = NULL WHERE id = $1
+`
+
+func (q *Queries) ClearInclusion(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, clearInclusion, id)
+	return err
+}
+
+const consumeOutcomeWake = `-- name: ConsumeOutcomeWake :execrows
+UPDATE client_admission_work SET due_at = NULL
+WHERE admission_id = $1 AND due_at <= clock_timestamp()
+`
+
+func (q *Queries) ConsumeOutcomeWake(ctx context.Context, admissionID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeOutcomeWake, admissionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const createAdmission = `-- name: CreateAdmission :exec
+INSERT INTO client_admissions
+    (id, transaction_request_id, client, chain_id, fwss, payer, add_nonce, create_nonce, client_dataset_id, dataset_id,
+     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity)
+VALUES ($1, $2, $3,
+        $4::text::numeric, $5, $6,
+        $7::text::numeric, nullif($8::text, '')::numeric,
+        $9::text::numeric, nullif($10::text, '')::numeric,
+        $11, $12, $13,
+        $14::numeric, $15, $16)
+`
+
+type CreateAdmissionParams struct {
+	ID                   pgtype.UUID
+	TransactionRequestID pgtype.UUID
+	Client               string
+	ChainID              string
+	Fwss                 string
+	Payer                string
+	AddNonce             string
+	CreateNonce          string
+	ClientDatasetID      string
+	DatasetID            string
+	Binding              []byte
+	EntryCount           int32
+	PreflightBlockHash   string
+	PreflightBlockNumber pgtype.Numeric
+	BackendFunding       string
+	BackendCapacity      string
+}
+
+func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams) error {
+	_, err := q.db.Exec(ctx, createAdmission,
+		arg.ID,
+		arg.TransactionRequestID,
+		arg.Client,
 		arg.ChainID,
 		arg.Fwss,
 		arg.Payer,
-		arg.AdmissionID,
 		arg.AddNonce,
 		arg.CreateNonce,
+		arg.ClientDatasetID,
+		arg.DatasetID,
+		arg.Binding,
+		arg.EntryCount,
+		arg.PreflightBlockHash,
+		arg.PreflightBlockNumber,
+		arg.BackendFunding,
+		arg.BackendCapacity,
+	)
+	return err
+}
+
+const createEntries = `-- name: CreateEntries :execrows
+INSERT INTO client_entries (admission_id, client, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
+SELECT a.id, a.client, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
+FROM client_admissions a
+CROSS JOIN ROWS FROM (unnest($1::uuid[]), unnest($2::text[]),
+                      unnest($3::timestamptz[]), unnest($4::timestamptz[]))
+    WITH ORDINALITY AS e(upload_id, piece_cid, observed_at, retained_until, n)
+JOIN client_uploads u ON u.id = e.upload_id
+WHERE a.id = $5 AND u.client = a.client
+  AND u.chain_id = a.chain_id AND u.fwss = a.fwss
+`
+
+type CreateEntriesParams struct {
+	UploadIds      []pgtype.UUID
+	PieceCids      []string
+	ObservedTimes  []pgtype.Timestamptz
+	RetentionTimes []pgtype.Timestamptz
+	AdmissionID    pgtype.UUID
+}
+
+func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createEntries,
+		arg.UploadIds,
+		arg.PieceCids,
+		arg.ObservedTimes,
+		arg.RetentionTimes,
+		arg.AdmissionID,
 	)
 	if err != nil {
 		return 0, err
@@ -74,138 +265,182 @@ func (q *Queries) ClaimNonces(ctx context.Context, arg ClaimNoncesParams) (int64
 	return result.RowsAffected(), nil
 }
 
-const createAdmission = `-- name: CreateAdmission :one
-INSERT INTO admissions
-    (client, client_dataset_id, dataset_id, binding, entry_count, chain_id, sender, target,
-     value, gas_limit, calldata, preflight_block_hash, preflight_block_number)
-VALUES ($1, $2::text::numeric, nullif($3::text, '')::numeric,
-        $4, $5, $6::text::numeric, $7, $8,
-        $9::text::numeric, $10::numeric, $11,
-        $12, $13::numeric)
-RETURNING id
-`
-
-type CreateAdmissionParams struct {
-	Client               string
-	ClientDatasetID      string
-	DatasetID            string
-	Binding              []byte
-	EntryCount           int32
-	ChainID              string
-	Sender               string
-	Target               string
-	Value                string
-	GasLimit             pgtype.Numeric
-	Calldata             []byte
-	PreflightBlockHash   string
-	PreflightBlockNumber pgtype.Numeric
-}
-
-func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, createAdmission,
-		arg.Client,
-		arg.ClientDatasetID,
-		arg.DatasetID,
-		arg.Binding,
-		arg.EntryCount,
-		arg.ChainID,
-		arg.Sender,
-		arg.Target,
-		arg.Value,
-		arg.GasLimit,
-		arg.Calldata,
-		arg.PreflightBlockHash,
-		arg.PreflightBlockNumber,
-	)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
-}
-
-const createEntries = `-- name: CreateEntries :exec
-INSERT INTO entries (admission_id, client, entry_index, upload_id, piece_cid)
-SELECT $1::uuid, $2::text, n - 1, upload_id, piece_cid
-FROM ROWS FROM (unnest($3::uuid[]), unnest($4::text[]))
-WITH ORDINALITY AS e(upload_id, piece_cid, n)
-`
-
-type CreateEntriesParams struct {
-	AdmissionID pgtype.UUID
-	Client      string
-	UploadIds   []pgtype.UUID
-	PieceCids   []string
-}
-
-func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) error {
-	_, err := q.db.Exec(ctx, createEntries,
-		arg.AdmissionID,
-		arg.Client,
-		arg.UploadIds,
-		arg.PieceCids,
-	)
-	return err
-}
-
 const createUpload = `-- name: CreateUpload :one
-INSERT INTO uploads (client, provider_id, service_url, retrieval_url, piece_cid, piece_size)
-VALUES ($1, $2,
-        $3, $4, nullif($5::text, ''), $6)
-RETURNING id, client, provider_id, service_url, retrieval_url, piece_cid, piece_size
+INSERT INTO client_uploads (client, chain_id, fwss, provider_id, service_url, retrieval_url,
+                            creation_url, creation_deadline, max_size, piece_cid, piece_size)
+VALUES ($1, $2::text::numeric, $3::text,
+        $4, $5, $6,
+        $7, $8, $9::numeric,
+        nullif($10::text, ''), $11)
+RETURNING id, client, chain_id, fwss, provider_id, service_url, retrieval_url, creation_url, creation_deadline, max_size, piece_cid, piece_size
 `
 
 type CreateUploadParams struct {
-	Client       string
-	ProviderID   string
-	ServiceUrl   string
-	RetrievalUrl string
-	PieceCid     string
-	PieceSize    pgtype.Int8
+	Client           string
+	ChainID          string
+	Fwss             string
+	ProviderID       string
+	ServiceUrl       string
+	RetrievalUrl     string
+	CreationUrl      string
+	CreationDeadline pgtype.Timestamptz
+	MaxSize          pgtype.Numeric
+	PieceCid         string
+	PieceSize        pgtype.Int8
 }
 
-func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Upload, error) {
+func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (ClientUpload, error) {
 	row := q.db.QueryRow(ctx, createUpload,
 		arg.Client,
+		arg.ChainID,
+		arg.Fwss,
 		arg.ProviderID,
 		arg.ServiceUrl,
 		arg.RetrievalUrl,
+		arg.CreationUrl,
+		arg.CreationDeadline,
+		arg.MaxSize,
 		arg.PieceCid,
 		arg.PieceSize,
 	)
-	var i Upload
+	var i ClientUpload
 	err := row.Scan(
 		&i.ID,
 		&i.Client,
+		&i.ChainID,
+		&i.Fwss,
 		&i.ProviderID,
 		&i.ServiceUrl,
 		&i.RetrievalUrl,
+		&i.CreationUrl,
+		&i.CreationDeadline,
+		&i.MaxSize,
 		&i.PieceCid,
 		&i.PieceSize,
 	)
 	return i, err
 }
 
-const firstHash = `-- name: FirstHash :one
-SELECT coalesce(signed_hash, '')::text AS hash FROM admissions WHERE id = $1
+const dueOutcomes = `-- name: DueOutcomes :many
+SELECT w.admission_id, w.due_at, a.chain_id::text AS chain_id
+FROM client_admission_work w JOIN client_admissions a ON a.id = w.admission_id
+WHERE w.due_at <= statement_timestamp()
+    AND (w.due_at, w.admission_id) > ($1::timestamptz, $2::uuid)
+ORDER BY w.due_at, w.admission_id LIMIT 32
 `
 
-func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {
-	row := q.db.QueryRow(ctx, firstHash, id)
-	var hash string
-	err := row.Scan(&hash)
-	return hash, err
+type DueOutcomesParams struct {
+	AfterDue pgtype.Timestamptz
+	AfterID  pgtype.UUID
+}
+
+type DueOutcomesRow struct {
+	AdmissionID pgtype.UUID
+	DueAt       pgtype.Timestamptz
+	ChainID     string
+}
+
+func (q *Queries) DueOutcomes(ctx context.Context, arg DueOutcomesParams) ([]DueOutcomesRow, error) {
+	rows, err := q.db.Query(ctx, dueOutcomes, arg.AfterDue, arg.AfterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DueOutcomesRow
+	for rows.Next() {
+		var i DueOutcomesRow
+		if err := rows.Scan(&i.AdmissionID, &i.DueAt, &i.ChainID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const insertInclusion = `-- name: InsertInclusion :exec
+INSERT INTO client_inclusions (admission_id, inclusion_revision, dataset_id, block_hash)
+VALUES ($1, $2, $3::text::numeric, $4)
+`
+
+type InsertInclusionParams struct {
+	AdmissionID       pgtype.UUID
+	InclusionRevision int64
+	DatasetID         string
+	BlockHash         string
+}
+
+func (q *Queries) InsertInclusion(ctx context.Context, arg InsertInclusionParams) error {
+	_, err := q.db.Exec(ctx, insertInclusion,
+		arg.AdmissionID,
+		arg.InclusionRevision,
+		arg.DatasetID,
+		arg.BlockHash,
+	)
+	return err
+}
+
+const installMemberships = `-- name: InstallMemberships :exec
+INSERT INTO client_memberships (chain_id, dataset_id, piece_id, admission_id, entry_index, inclusion_revision)
+SELECT a.chain_id, i.dataset_id, p.piece_id::numeric, a.id, p.n - 1, i.inclusion_revision
+FROM client_admissions a JOIN client_inclusions i ON i.admission_id = a.id
+CROSS JOIN unnest($1::text[]) WITH ORDINALITY AS p(piece_id, n)
+WHERE a.id = $2 AND i.inclusion_revision = $3
+`
+
+type InstallMembershipsParams struct {
+	PieceIds          []string
+	AdmissionID       pgtype.UUID
+	InclusionRevision int64
+}
+
+func (q *Queries) InstallMemberships(ctx context.Context, arg InstallMembershipsParams) error {
+	_, err := q.db.Exec(ctx, installMemberships, arg.PieceIds, arg.AdmissionID, arg.InclusionRevision)
+	return err
+}
+
+const lockAdmission = `-- name: LockAdmission :one
+SELECT transaction_request_id, applied_outcome_revision, current_inclusion_revision, failed, entry_count,
+       coalesce(dataset_id::text, '')::text AS dataset_id
+FROM client_admissions WHERE id = $1 FOR UPDATE
+`
+
+type LockAdmissionRow struct {
+	TransactionRequestID     pgtype.UUID
+	AppliedOutcomeRevision   int64
+	CurrentInclusionRevision pgtype.Int8
+	Failed                   bool
+	EntryCount               int32
+	DatasetID                string
+}
+
+func (q *Queries) LockAdmission(ctx context.Context, id pgtype.UUID) (LockAdmissionRow, error) {
+	row := q.db.QueryRow(ctx, lockAdmission, id)
+	var i LockAdmissionRow
+	err := row.Scan(
+		&i.TransactionRequestID,
+		&i.AppliedOutcomeRevision,
+		&i.CurrentInclusionRevision,
+		&i.Failed,
+		&i.EntryCount,
+		&i.DatasetID,
+	)
+	return i, err
 }
 
 const membership = `-- name: Membership :one
-SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url
-FROM admissions a
-JOIN receipts r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-JOIN entries e ON e.admission_id = a.id
-JOIN uploads u ON u.id = e.upload_id
-WHERE r.success AND r.dataset_id = $1::numeric AND r.piece_ids[e.entry_index + 1] = ($2::numeric)::text
-ORDER BY a.id LIMIT 1
+SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url, u.creation_url
+FROM client_memberships m
+JOIN client_entries e ON e.admission_id = m.admission_id AND e.entry_index = m.entry_index
+JOIN client_uploads u ON u.id = e.upload_id
+WHERE m.chain_id = $1::text::numeric
+    AND m.dataset_id = $2::numeric AND m.piece_id = $3::numeric
 `
 
 type MembershipParams struct {
+	ChainID string
 	Dataset pgtype.Numeric
 	Piece   pgtype.Numeric
 }
@@ -215,210 +450,183 @@ type MembershipRow struct {
 	ProviderID   string
 	ServiceUrl   string
 	RetrievalUrl string
+	CreationUrl  string
 }
 
 func (q *Queries) Membership(ctx context.Context, arg MembershipParams) (MembershipRow, error) {
-	row := q.db.QueryRow(ctx, membership, arg.Dataset, arg.Piece)
+	row := q.db.QueryRow(ctx, membership, arg.ChainID, arg.Dataset, arg.Piece)
 	var i MembershipRow
 	err := row.Scan(
 		&i.PieceCid,
 		&i.ProviderID,
 		&i.ServiceUrl,
 		&i.RetrievalUrl,
+		&i.CreationUrl,
 	)
 	return i, err
 }
 
 const nextProvingDataset = `-- name: NextProvingDataset :one
-SELECT r.dataset_id FROM admissions a
-JOIN receipts r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-WHERE r.success AND r.dataset_id > $1::numeric
-  AND EXISTS (SELECT 1 FROM entries e JOIN uploads u ON u.id = e.upload_id
-              WHERE e.admission_id = a.id AND u.provider_id = $2::text)
-ORDER BY r.dataset_id LIMIT 1
+SELECT dataset_id FROM client_memberships
+WHERE chain_id = $1::text::numeric AND dataset_id > $2::numeric
+ORDER BY dataset_id LIMIT 1
 `
 
 type NextProvingDatasetParams struct {
+	ChainID      string
 	AfterDataset pgtype.Numeric
-	ProviderID   string
 }
 
 func (q *Queries) NextProvingDataset(ctx context.Context, arg NextProvingDatasetParams) (pgtype.Numeric, error) {
-	row := q.db.QueryRow(ctx, nextProvingDataset, arg.AfterDataset, arg.ProviderID)
+	row := q.db.QueryRow(ctx, nextProvingDataset, arg.ChainID, arg.AfterDataset)
 	var dataset_id pgtype.Numeric
 	err := row.Scan(&dataset_id)
 	return dataset_id, err
 }
 
-const nextSourcePiece = `-- name: NextSourcePiece :one
-SELECT e.piece_cid FROM entries e
-JOIN uploads u ON u.id = e.upload_id
-JOIN admissions a ON a.id = e.admission_id
-WHERE u.provider_id = $1 AND e.piece_cid > $2 AND a.state <> 'reverted'
-ORDER BY e.piece_cid LIMIT 1
-`
-
-type NextSourcePieceParams struct {
-	ProviderID string
-	AfterPiece string
-}
-
-func (q *Queries) NextSourcePiece(ctx context.Context, arg NextSourcePieceParams) (string, error) {
-	row := q.db.QueryRow(ctx, nextSourcePiece, arg.ProviderID, arg.AfterPiece)
-	var piece_cid string
-	err := row.Scan(&piece_cid)
-	return piece_cid, err
-}
-
 const readAdmission = `-- name: ReadAdmission :one
-SELECT a.id, a.client, a.client_dataset_id::text AS client_dataset_id, coalesce(a.dataset_id::text, '')::text AS dataset_id,
-       a.binding, a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value, a.gas_limit, a.calldata,
-       a.preflight_block_hash, a.preflight_block_number, a.state, a.signed_hash, a.signed_bytes,
-       n.fwss, n.payer, n.nonce::text AS add_nonce, coalesce(c.nonce::text, '')::text AS create_nonce,
-       r.block_hash, r.block_number, r.success,
-       coalesce(r.dataset_id::text, '')::text AS receipt_dataset_id, r.piece_ids, r.raw
-FROM admissions AS a
-JOIN fwss_nonce_claims AS n ON n.admission_id = a.id AND n.role = 'add'
-LEFT JOIN fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
-LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-WHERE a.id = coalesce($1::uuid, (
-    SELECT admission_id FROM fwss_nonce_claims
-    WHERE chain_id = nullif($2::text, '')::numeric AND fwss = $3::text
-      AND payer = $4::text AND nonce = nullif($5::text, '')::numeric
-))
+SELECT id, transaction_request_id, client, chain_id::text AS chain_id, fwss, payer, add_nonce::text AS add_nonce,
+       coalesce(create_nonce::text, '')::text AS create_nonce, client_dataset_id::text AS client_dataset_id,
+       coalesce(dataset_id::text, '')::text AS dataset_id, binding, preflight_block_hash, preflight_block_number,
+       backend_funding, backend_capacity
+FROM client_admissions WHERE id = $1
 `
-
-type ReadAdmissionParams struct {
-	ID      pgtype.UUID
-	ChainID string
-	Fwss    string
-	Payer   string
-	Nonce   string
-}
 
 type ReadAdmissionRow struct {
 	ID                   pgtype.UUID
+	TransactionRequestID pgtype.UUID
 	Client               string
-	ClientDatasetID      string
-	DatasetID            string
-	Binding              []byte
 	ChainID              string
-	Sender               string
-	Target               string
-	Value                string
-	GasLimit             pgtype.Numeric
-	Calldata             []byte
-	PreflightBlockHash   string
-	PreflightBlockNumber pgtype.Numeric
-	State                string
-	SignedHash           pgtype.Text
-	SignedBytes          []byte
 	Fwss                 string
 	Payer                string
 	AddNonce             string
 	CreateNonce          string
-	BlockHash            pgtype.Text
-	BlockNumber          pgtype.Numeric
-	Success              pgtype.Bool
-	ReceiptDatasetID     string
-	PieceIds             []string
-	Raw                  []byte
+	ClientDatasetID      string
+	DatasetID            string
+	Binding              []byte
+	PreflightBlockHash   string
+	PreflightBlockNumber pgtype.Numeric
+	BackendFunding       string
+	BackendCapacity      string
 }
 
-func (q *Queries) ReadAdmission(ctx context.Context, arg ReadAdmissionParams) (ReadAdmissionRow, error) {
-	row := q.db.QueryRow(ctx, readAdmission,
-		arg.ID,
-		arg.ChainID,
-		arg.Fwss,
-		arg.Payer,
-		arg.Nonce,
-	)
+func (q *Queries) ReadAdmission(ctx context.Context, id pgtype.UUID) (ReadAdmissionRow, error) {
+	row := q.db.QueryRow(ctx, readAdmission, id)
 	var i ReadAdmissionRow
 	err := row.Scan(
 		&i.ID,
+		&i.TransactionRequestID,
 		&i.Client,
-		&i.ClientDatasetID,
-		&i.DatasetID,
-		&i.Binding,
 		&i.ChainID,
-		&i.Sender,
-		&i.Target,
-		&i.Value,
-		&i.GasLimit,
-		&i.Calldata,
-		&i.PreflightBlockHash,
-		&i.PreflightBlockNumber,
-		&i.State,
-		&i.SignedHash,
-		&i.SignedBytes,
 		&i.Fwss,
 		&i.Payer,
 		&i.AddNonce,
 		&i.CreateNonce,
-		&i.BlockHash,
-		&i.BlockNumber,
-		&i.Success,
-		&i.ReceiptDatasetID,
-		&i.PieceIds,
-		&i.Raw,
+		&i.ClientDatasetID,
+		&i.DatasetID,
+		&i.Binding,
+		&i.PreflightBlockHash,
+		&i.PreflightBlockNumber,
+		&i.BackendFunding,
+		&i.BackendCapacity,
 	)
 	return i, err
 }
 
-const statusByHash = `-- name: StatusByHash :one
-SELECT a.client, a.signed_hash, (c.admission_id IS NOT NULL)::boolean AS is_create,
-       a.entry_count, r.success, coalesce(a.dataset_id::text, r.dataset_id::text, '')::text AS dataset_id, r.piece_ids
-FROM admissions AS a
-LEFT JOIN fwss_nonce_claims AS c ON c.admission_id = a.id AND c.role = 'create'
-LEFT JOIN receipts AS r ON r.admission_id = a.id AND r.block_hash = a.receipt_block_hash
-WHERE a.signed_hash = $1::text
+const registerOutcomeWake = `-- name: RegisterOutcomeWake :exec
+INSERT INTO client_admission_work (admission_id) VALUES ($1)
 `
 
-type StatusByHashRow struct {
-	Client     string
-	SignedHash pgtype.Text
-	IsCreate   bool
-	EntryCount int32
-	Success    pgtype.Bool
-	DatasetID  string
-	PieceIds   []string
+func (q *Queries) RegisterOutcomeWake(ctx context.Context, admissionID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, registerOutcomeWake, admissionID)
+	return err
 }
 
-func (q *Queries) StatusByHash(ctx context.Context, hash string) (StatusByHashRow, error) {
-	row := q.db.QueryRow(ctx, statusByHash, hash)
-	var i StatusByHashRow
+const removeMemberships = `-- name: RemoveMemberships :exec
+DELETE FROM client_memberships WHERE admission_id = $1
+`
+
+func (q *Queries) RemoveMemberships(ctx context.Context, admissionID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, removeMemberships, admissionID)
+	return err
+}
+
+const statusAdmission = `-- name: StatusAdmission :one
+SELECT client, (create_nonce IS NOT NULL)::boolean AS is_create, entry_count, coalesce(dataset_id::text, '')::text AS dataset_id
+FROM client_admissions WHERE id = $1
+    AND ($2::text = '' OR chain_id = nullif($2::text, '')::numeric AND fwss = $3::text)
+`
+
+type StatusAdmissionParams struct {
+	ID      pgtype.UUID
+	ChainID string
+	Fwss    string
+}
+
+type StatusAdmissionRow struct {
+	Client     string
+	IsCreate   bool
+	EntryCount int32
+	DatasetID  string
+}
+
+func (q *Queries) StatusAdmission(ctx context.Context, arg StatusAdmissionParams) (StatusAdmissionRow, error) {
+	row := q.db.QueryRow(ctx, statusAdmission, arg.ID, arg.ChainID, arg.Fwss)
+	var i StatusAdmissionRow
 	err := row.Scan(
 		&i.Client,
-		&i.SignedHash,
 		&i.IsCreate,
 		&i.EntryCount,
-		&i.Success,
 		&i.DatasetID,
-		&i.PieceIds,
 	)
 	return i, err
 }
 
 const uploadByID = `-- name: UploadByID :one
-SELECT id, client, provider_id, service_url, retrieval_url, piece_cid, piece_size FROM uploads WHERE client = $1 AND id = $2
+SELECT id, client, chain_id, fwss, provider_id, service_url, retrieval_url, creation_url, creation_deadline, max_size, piece_cid, piece_size FROM client_uploads WHERE client = $1 AND id = $2
+    AND chain_id = $3::text::numeric AND fwss = $4::text
 `
 
 type UploadByIDParams struct {
-	Client string
-	ID     pgtype.UUID
+	Client  string
+	ID      pgtype.UUID
+	ChainID string
+	Fwss    string
 }
 
-func (q *Queries) UploadByID(ctx context.Context, arg UploadByIDParams) (Upload, error) {
-	row := q.db.QueryRow(ctx, uploadByID, arg.Client, arg.ID)
-	var i Upload
+func (q *Queries) UploadByID(ctx context.Context, arg UploadByIDParams) (ClientUpload, error) {
+	row := q.db.QueryRow(ctx, uploadByID,
+		arg.Client,
+		arg.ID,
+		arg.ChainID,
+		arg.Fwss,
+	)
+	var i ClientUpload
 	err := row.Scan(
 		&i.ID,
 		&i.Client,
+		&i.ChainID,
+		&i.Fwss,
 		&i.ProviderID,
 		&i.ServiceUrl,
 		&i.RetrievalUrl,
+		&i.CreationUrl,
+		&i.CreationDeadline,
+		&i.MaxSize,
 		&i.PieceCid,
 		&i.PieceSize,
 	)
 	return i, err
+}
+
+const wakeOutcome = `-- name: WakeOutcome :execrows
+UPDATE client_admission_work SET due_at = least(due_at, clock_timestamp()) WHERE admission_id = $1
+`
+
+func (q *Queries) WakeOutcome(ctx context.Context, admissionID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, wakeOutcome, admissionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

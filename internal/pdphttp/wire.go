@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -66,16 +67,17 @@ type AddStatus struct {
 	ConfirmedTxHash   string   `json:"confirmedTxHash,omitempty"`
 }
 
-// PreflightRequest and PreflightResponse are the disposable-devnet routing
-// contract used by the patched SDK for legacy Curio streaming uploads, not tus.
 type PreflightRequest struct {
 	Size     *uint64 `json:"size,omitempty"`
 	PieceCID string  `json:"pieceCid,omitempty"`
 }
 
 type PreflightResponse struct {
-	UploadID   string `json:"uploadId"`
-	ServiceURL string `json:"serviceURL"`
+	UploadID          string    `json:"uploadId"`
+	CreationURL       string    `json:"creationUrl"`
+	UploadGrant       string    `json:"uploadGrant"`
+	MaxSize           uint64    `json:"maxSize"`
+	CreationExpiresAt time.Time `json:"creationExpiresAt"`
 }
 
 // HTTPError is either a remote HTTP error or an explicitly public error from a

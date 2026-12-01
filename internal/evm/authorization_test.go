@@ -24,6 +24,11 @@ const (
 	fixtureCreate = "bbf73b4fd5add2c447adb587f102d8393b09e635eaa8bd964276354d1373fc9a6a6a5d8ab2d19fc1a68046f6ec08a36b0ec1333a57b2d17a73064ba55677f81f1c"
 	fixtureAdd    = "0ea75a4e65ea75130a2c17f6bec78ff0e830103bfe7a79cd8da6c1da7378fe834eb6cd324951a5b5e4e83fc11776d3e566fa5cdd2437432b874da1d18089ed151c"
 	fixtureAppend = "10e260b3442b3e7bf3b478eb5755c065af286dbabbf80cf4341de58f3b6eca1a3191d59240af90a879d58e1de983b7a282f878f45c77e82c41c2d8440dcd00441b"
+	// Independently signed with viem using the FWSS Solidity typed-data definition,
+	// including nonzero bytes at opposite ends of bytes32 and explicitly zero terms.
+	fixtureCreateTermsA    = "17208561b401e3b9173de9e7907b5f2bed084c8a20f099a0e5a13f0692567e011f71384194bc4448aa047f8f41d0ee1025123b4402a047cb4a84d6dd634959621b"
+	fixtureCreateTermsB    = "9f71e2a92fe3c105fce96cde42b03ef6e3bd9be4f9c39435680653a787077b261b19563fb8e0e5984347a9d91711137e40f6ab3b37e2c5fadc97cdd7653e67181c"
+	fixtureCreateTermsZero = "fe1ed709bea6126b29b6f92a25543ac6e133c90731740a648cd07f27f7df7e3264957da83d2e60369039047092d152993e28fd210394d3b75219041e82b6eb7b1b"
 )
 
 func fixtureConfig() Config {
@@ -126,32 +131,80 @@ func TestCreateExtraDataVariant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	terms := mustPack(t, chainevidence.MustArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32"),
-		cfg.Sender, big.NewInt(12345), []string{"title"}, []string{"dataset β"}, common.FromHex(fixtureCreate), common.Hash{1})
+	termsABI := chainevidence.MustArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32")
+	encodeTerms := func(id common.Hash, sig []byte) []byte {
+		return mustPack(t, termsABI, cfg.Sender, big.NewInt(12345), []string{"title"}, []string{"dataset β"}, sig, id)
+	}
+	newRequest := func(created []byte) Request {
+		request := req
+		request.ExtraData = mustPack(t, contractevents.PDPCreateAndAdd, created, add)
+		return request
+	}
+
+	idA, idB := common.Hash{1}, common.Hash{31: 2}
+	termsA := encodeTerms(idA, common.FromHex(fixtureCreateTermsA))
+	termsB := encodeTerms(idB, common.FromHex(fixtureCreateTermsB))
+	explicitZero := encodeTerms(common.Hash{}, common.FromHex(fixtureCreateTermsZero))
+	var firstTerms Authorization
+	bindings := make(map[string]string)
+	for _, tt := range []struct {
+		name         string
+		data         []byte
+		calldataHash string
+	}{
+		{"legacy", create, "0x57330dfe463200835b52b4392b6661dd81f9fca6ed5077fcf1e9fb46b2ac5a2d"},
+		{"terms A", termsA, "0xc65e44b492a31fbc0e71e5eec66fb9f341d0ff6890b82e32f6704d04ca8a8336"},
+		{"terms B", termsB, "0x0f1c68cfdcbc6acb04b74beb997b304db71f5bb0b4a7b545a1555aa85dad8b19"},
+		{"explicit zero terms", explicitZero, "0x092fa071a319a70d777db5696078ac99e1026c753866393a77ce69afe31d43e9"},
+	} {
+		auth, err := a.VerifySignedRequest(newRequest(tt.data), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if got := crypto.Keccak256Hash(auth.Calldata).Hex(); got != tt.calldataHash {
+			t.Fatalf("%s: calldata differs from viem: %s", tt.name, got)
+		}
+		if auth.CreateNonce.Int64() != 12345 || auth.AddNonce.Int64() != 1 {
+			t.Fatalf("%s: incorrect nonce roles: %+v", tt.name, auth)
+		}
+		if prior, exists := bindings[string(auth.Binding)]; exists {
+			t.Fatalf("%s and %s alias on replay", prior, tt.name)
+		}
+		bindings[string(auth.Binding)] = tt.name
+		if tt.name == "terms A" {
+			firstTerms = auth
+		}
+	}
+
+	sig := common.FromHex(fixtureCreateTermsA)
+	sig[crypto.RecoveryIDOffset] -= 27
+	replay, err := a.VerifySignedRequest(newRequest(encodeTerms(idA, sig)), nil)
+	if err != nil || !bytes.Equal(replay.Binding, firstTerms.Binding) || bytes.Equal(replay.Calldata, firstTerms.Calldata) {
+		t.Fatalf("equivalent terms signatures must replay without equating their calldata: %v", err)
+	}
+
 	unknown := bytes.Clone(create)
 	unknown[95] = 224 // Neither of the supported FWSS head lengths.
-	aliased := bytes.Clone(terms)
+	aliased := bytes.Clone(termsA)
 	copy(aliased[96:128], aliased[64:96]) // Metadata values alias metadata keys.
+	tampered := bytes.Clone(termsA)
+	tampered[191] ^= 1
+	legacyWithTermsSignature := mustPack(t, contractevents.FWSSCreate, cfg.Sender, big.NewInt(12345),
+		[]string{"title"}, []string{"dataset β"}, common.FromHex(fixtureCreateTermsZero))
 	for _, tt := range []struct {
 		name string
 		data []byte
 		want string
 	}{
-		{"Create", create, ""},
-		{"CreateWithTerms", terms, "CreateWithTerms is not supported"},
+		{"legacy signature in terms payload", encodeTerms(common.Hash{}, common.FromHex(fixtureCreate)), "create signature"},
+		{"terms signature in legacy payload", legacyWithTermsSignature, "create signature"},
+		{"terms ID changed without resigning", tampered, "create signature"},
 		{"unknown head", unknown, "invalid create extraData"},
-		{"truncated terms", terms[:len(terms)-1], "invalid create extraData"},
+		{"truncated terms", termsA[:len(termsA)-1], "invalid create extraData"},
 		{"aliased terms", aliased, "invalid create extraData"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			req := req
-			req.ExtraData = mustPack(t, contractevents.PDPCreateAndAdd, tt.data, add)
-			_, err := a.VerifySignedRequest(req, nil)
-			if tt.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), tt.want) {
+			if _, err := a.VerifySignedRequest(newRequest(tt.data), nil); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("got %v, want invalid request: %s", err, tt.want)
 			}
 		})

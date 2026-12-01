@@ -1,8 +1,7 @@
-# Disposable devnet only. Use a namespace with NetworkPolicy enforcement.
-# Set image to the same release digest as migrate.yaml and run that Job first.
+# Admission-to-protection slice. Use a namespace with NetworkPolicy enforcement.
+# Set the same image digest in migrate.yaml and install the baseline first.
 # Provision ConfigMap rhizome-devnet and Secrets rhizome-runtime and rhizome-signer
-# in the workload namespace, using the keys below. None are generated here.
-# The separate dev signer also needs RHIZOME_CURIO_PAYEE_ADDRESS and RHIZOME_RPC_URL.
+# in the workload namespace. See README.md for endpoint and grant configuration.
 # When changing ConfigMap or Secret values, restart the Deployment to reload them.
 # For a schema-only check without a cluster:
 # go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict deploy/migrate.yaml deploy/service.yaml
@@ -64,10 +63,16 @@ spec:
             - name: admin
               containerPort: 9090
           env:
-            - name: RHIZOME_MODE
-              value: devnet
             - name: RHIZOME_CHAIN_ID
-              value: "31415926"
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_CHAIN_ID
+            - name: RHIZOME_CHAIN_GENESIS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_CHAIN_GENESIS
             - name: RHIZOME_HTTP_ADDR
               value: ":8080"
             - name: RHIZOME_ADMIN_ADDR
@@ -97,6 +102,11 @@ spec:
                 configMapKeyRef:
                   name: rhizome-devnet
                   key: RHIZOME_PDP_ADDRESS
+            - name: RHIZOME_FILECOIN_PAY_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: rhizome-devnet
+                  key: RHIZOME_FILECOIN_PAY_ADDRESS
             - name: RHIZOME_SENDER_ADDRESS
               valueFrom:
                 configMapKeyRef:
@@ -112,27 +122,31 @@ spec:
                 configMapKeyRef:
                   name: rhizome-devnet
                   key: RHIZOME_CLIENT_ADDRESS
-            - name: RHIZOME_CURIO_SERVICE_URL
+            - name: RHIZOME_BACKEND
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-runtime
+                  key: RHIZOME_BACKEND
+            - name: RHIZOME_PROVIDERS
+              valueFrom:
+                secretKeyRef:
+                  name: rhizome-runtime
+                  key: RHIZOME_PROVIDERS
+            - name: RHIZOME_GRANT_ISSUER
               valueFrom:
                 configMapKeyRef:
                   name: rhizome-devnet
-                  key: RHIZOME_CURIO_SERVICE_URL
-            - name: RHIZOME_CURIO_PAYEE_ADDRESS
+                  key: RHIZOME_GRANT_ISSUER
+            - name: RHIZOME_GRANT_KEY_ID
               valueFrom:
                 configMapKeyRef:
                   name: rhizome-devnet
-                  key: RHIZOME_CURIO_PAYEE_ADDRESS
-            - name: RHIZOME_BACKEND_CONFIRMATIONS
+                  key: RHIZOME_GRANT_KEY_ID
+            - name: RHIZOME_GRANT_SIGNING_SEED
               valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_BACKEND_CONFIRMATIONS
-                  optional: true
-            - name: RHIZOME_CURIO_RETRIEVAL_URL
-              valueFrom:
-                configMapKeyRef:
-                  name: rhizome-devnet
-                  key: RHIZOME_CURIO_RETRIEVAL_URL
+                secretKeyRef:
+                  name: rhizome-signer
+                  key: RHIZOME_GRANT_SIGNING_SEED
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               valueFrom:
                 configMapKeyRef:

@@ -21,7 +21,7 @@ var (
 	PDPCreateAndAdd     = extraDataCodec{extraDataArguments.Combined}
 	FWSSCreate          = extraDataCodec{extraDataArguments.Create}
 	FWSSAdd             = extraDataCodec{extraDataArguments.Add}
-	fwssCreateWithTerms = extraDataCodec{extraDataArguments.CreateWithTerms}
+	FWSSCreateWithTerms = extraDataCodec{extraDataArguments.CreateWithTerms}
 )
 
 func parseExtraDataABI() (args struct {
@@ -57,7 +57,7 @@ func DetectFWSSCreateFormat(data []byte) FWSSCreateFormat {
 			return FWSSCreateFormatCreate
 		}
 	case 6 * 32:
-		if fwssCreateWithTerms.IsCanonical(data) {
+		if FWSSCreateWithTerms.IsCanonical(data) {
 			return FWSSCreateFormatCreateWithTerms
 		}
 	}

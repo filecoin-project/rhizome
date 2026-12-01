@@ -3,15 +3,16 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/admission"
+	"github.com/filecoin-project/rhizome/internal/store/admissionwake"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -20,7 +21,9 @@ type NonceKey struct {
 }
 
 type Entry struct {
-	UploadID, PieceCID string
+	UploadID, PieceCID        string
+	ObservedAt, RetainedUntil time.Time
+	WitnessReady              bool
 }
 
 type Call struct {
@@ -39,6 +42,8 @@ type Acceptance struct {
 
 	PreflightBlockHash   string
 	PreflightBlockNumber uint64
+	BackendFunding       string
+	BackendCapacity      string
 	Entries              []Entry
 	Call                 Call
 }
@@ -72,9 +77,14 @@ func (s *Store) FindByNonce(ctx context.Context, key NonceKey) (Admission, error
 }
 
 func (s *Store) findByNonce(ctx context.Context, key NonceKey) (Admission, error) {
-	return readAdmission(ctx, s.q, admission.ReadAdmissionParams{
-		ChainID: key.ChainID, Fwss: key.FWSS, Payer: key.Payer, Nonce: key.Nonce,
-	})
+	owner, id, err := s.transactions.FWSSOwner(ctx, key.ChainID, key.FWSS, key.Payer, key.Nonce)
+	if err != nil {
+		return Admission{}, notFound(err)
+	}
+	if owner != admissionwake.Module {
+		return Admission{}, ErrConflict
+	}
+	return s.readAdmission(ctx, id)
 }
 
 func (s *Store) LookupAcceptance(ctx context.Context, a Acceptance) (Admission, error) {
@@ -126,39 +136,72 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	if a.Call.GasLimit == 0 || len(a.Call.Data) == 0 {
 		return Admission{}, fmt.Errorf("%w: accepted intent requires gas limit and calldata", ErrInvalid)
 	}
-	var admissionID pgtype.UUID
-	uploads := make([]pgtype.UUID, len(a.Entries))
-	pieces := make([]string, len(a.Entries))
+	if a.BackendFunding == "" {
+		a.BackendFunding = "unknown"
+	}
+	if a.BackendCapacity == "" {
+		a.BackendCapacity = "unknown"
+	}
+	entries := admission.CreateEntriesParams{
+		UploadIds: make([]pgtype.UUID, len(a.Entries)), PieceCids: make([]string, len(a.Entries)),
+		ObservedTimes: make([]pgtype.Timestamptz, len(a.Entries)), RetentionTimes: make([]pgtype.Timestamptz, len(a.Entries)),
+	}
 	for i, entry := range a.Entries {
-		if err := uploads[i].Scan(entry.UploadID); err != nil {
+		if err := entries.UploadIds[i].Scan(entry.UploadID); err != nil {
 			return Admission{}, ErrNotFound
 		}
-		pieces[i] = entry.PieceCID
-	}
-	err = s.begin(ctx, func(tx pgx.Tx) error {
-		if err := senderlane.Ensure(ctx, tx, a.Call.ChainID, a.Call.Sender); err != nil {
-			return err
+		if !entry.WitnessReady || entry.ObservedAt.IsZero() || !entry.RetainedUntil.After(entry.ObservedAt) {
+			return Admission{}, fmt.Errorf("%w: entry %d lacks validated parked-source evidence", ErrInvalid, i)
 		}
+		entries.PieceCids[i] = entry.PieceCID
+		entries.ObservedTimes[i] = timestamp(entry.ObservedAt)
+		entries.RetentionTimes[i] = timestamp(entry.RetainedUntil)
+	}
+	var admissionID pgtype.UUID
+	err = s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
-		id, err := q.CreateAdmission(ctx, admission.CreateAdmissionParams{
-			Client: a.Client, ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID, Binding: a.Binding,
-			EntryCount: int32(len(a.Entries)), ChainID: a.Call.ChainID, Sender: a.Call.Sender, Target: a.Call.Target,
-			Value: a.Call.Value, GasLimit: db.NumericFromUint64(a.Call.GasLimit), Calldata: a.Call.Data,
-			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: db.NumericFromUint64(a.PreflightBlockNumber),
-		})
+		ids, err := q.AllocateAdmissionIDs(ctx)
 		if err != nil {
 			return err
 		}
-		admissionID = id
-		if err := claimNonces(ctx, q, id, a.AddNonce, a.CreateNonce); err != nil {
+		admissionID = ids.AdmissionID
+		var createNonce string
+		if a.CreateNonce != nil {
+			createNonce = a.CreateNonce.Nonce
+		}
+		if err := q.CreateAdmission(ctx, admission.CreateAdmissionParams{
+			ID: admissionID, TransactionRequestID: ids.TransactionRequestID, Client: a.Client,
+			ChainID: a.AddNonce.ChainID, Fwss: a.AddNonce.FWSS, Payer: a.AddNonce.Payer,
+			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce, ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID,
+			Binding: a.Binding, EntryCount: int32(len(a.Entries)),
+			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: db.NumericFromUint64(a.PreflightBlockNumber),
+			BackendFunding: a.BackendFunding, BackendCapacity: a.BackendCapacity,
+		}); err != nil {
 			return err
 		}
-		err = q.CreateEntries(ctx, admission.CreateEntriesParams{AdmissionID: id, Client: a.Client, UploadIds: uploads, PieceCids: pieces})
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.ConstraintName == "entries_upload_fk" {
+		entries.AdmissionID = admissionID
+		count, err := q.CreateEntries(ctx, entries)
+		if err != nil {
+			return err
+		}
+		if count != int64(len(a.Entries)) {
 			return ErrNotFound
 		}
-		return err
+		if err := s.acceptInterests(ctx, tx, q, admissionID, entries.PieceCids); err != nil {
+			return err
+		}
+		if err := claimNonces(ctx, tx, admissionID, a); err != nil {
+			return err
+		}
+		requestID, err := s.transactions.Enqueue(ctx, tx, ids.TransactionRequestID, admissionwake.Module,
+			admissionID, admissionID, txmanager.Call(a.Call), int32(len(a.Entries)), a.DatasetID)
+		if err != nil {
+			return err
+		}
+		if requestID != ids.TransactionRequestID {
+			return ErrConflict
+		}
+		return q.RegisterOutcomeWake(ctx, admissionID)
 	})
 	if errors.Is(err, ErrConflict) {
 		// A uniqueness conflict rolled back all attempted claims and entries. Read
@@ -175,19 +218,21 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	return Admission{ID: admissionID.String(), Acceptance: a, State: StateAccepted}, nil
 }
 
-func claimNonces(ctx context.Context, q *admission.Queries, id pgtype.UUID, add NonceKey, create *NonceKey) error {
-	var createNonce string
-	expected := int64(1)
-	if create != nil {
-		createNonce = create.Nonce
-		expected++
+func claimNonces(ctx context.Context, tx pgx.Tx, id pgtype.UUID, a Acceptance) error {
+	// The canonical binding commits to both typed authorizations, their roles,
+	// and exact signed semantics. Do not bind interchangeable signature bytes.
+	digest := sha256.Sum256(a.Binding)
+	var claims [2]txmanager.FWSSClaim
+	claims[0] = txmanager.FWSSClaim{ChainID: a.AddNonce.ChainID, FWSS: a.AddNonce.FWSS, Payer: a.AddNonce.Payer,
+		Nonce: a.AddNonce.Nonce, Role: "add", AuthorizationDigest: digest[:]}
+	count := 1
+	if a.CreateNonce != nil {
+		claims[1] = claims[0]
+		claims[1].Nonce, claims[1].Role = a.CreateNonce.Nonce, "create"
+		count++
 	}
-	// One INSERT, ordered by nonce within the shared chain/FWSS/payer scope.
-	// The ordering prevents deadlocks with a concurrent overlapping pair.
-	count, err := q.ClaimNonces(ctx, admission.ClaimNoncesParams{
-		ChainID: add.ChainID, Fwss: add.FWSS, Payer: add.Payer, AdmissionID: id, AddNonce: add.Nonce, CreateNonce: createNonce,
-	})
-	if err == nil && count != expected {
+	err := txmanager.ClaimFWSS(ctx, tx, admissionwake.Module, id, claims[:count])
+	if errors.Is(err, txmanager.ErrConflict) {
 		return ErrConflict
 	}
 	return err
@@ -199,7 +244,11 @@ func (s *Store) FirstHash(ctx context.Context, id string) (string, error) {
 	if err := uid.Scan(id); err != nil {
 		return "", ErrNotFound
 	}
-	hash, err := s.q.FirstHash(ctx, uid)
+	requestID, err := s.q.AdmissionRequestID(ctx, uid)
+	if err != nil {
+		return "", notFound(err)
+	}
+	hash, err := s.transactions.FirstHash(ctx, requestID)
 	return hash, notFound(err)
 }
 
@@ -208,59 +257,80 @@ func (s *Store) GetAdmission(ctx context.Context, id string) (Admission, error) 
 	if err := uid.Scan(id); err != nil {
 		return Admission{}, ErrNotFound
 	}
-	return readAdmission(ctx, s.q, admission.ReadAdmissionParams{ID: uid})
+	return s.readAdmission(ctx, uid)
 }
 
 // AdmissionStatus is the public status projection of a signed admission.
 // Success is nil until a current receipt is recorded. DatasetID is the append
 // target or, for create-and-add, the ID from the current successful receipt.
 type AdmissionStatus struct {
-	Client     string
-	Hash       string
-	Create     bool
-	PieceCount int
-	Success    *bool
-	DatasetID  string
-	PieceIDs   []string
+	Client        string
+	Hash          string
+	ConfirmedHash string
+	Create        bool
+	PieceCount    int
+	Success       *bool
+	DatasetID     string
+	PieceIDs      []string
 }
 
 func (s *Store) StatusByHash(ctx context.Context, hash string) (AdmissionStatus, error) {
+	return s.statusByHash(ctx, Deployment{}, hash)
+}
+
+func (s *Store) DeploymentStatusByHash(ctx context.Context, deployment Deployment, hash string) (AdmissionStatus, error) {
+	deployment, err := deployment.normalize()
+	if err != nil {
+		return AdmissionStatus{}, ErrNotFound
+	}
+	return s.statusByHash(ctx, deployment, hash)
+}
+
+func (s *Store) statusByHash(ctx context.Context, deployment Deployment, hash string) (AdmissionStatus, error) {
 	hash, err := hexWord(hash, 64)
 	if err != nil {
 		return AdmissionStatus{}, ErrNotFound
 	}
-	row, err := s.q.StatusByHash(ctx, hash)
+	request, err := s.transactions.RequestByHash(ctx, deployment.ChainID, hash)
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
 	}
-	status := AdmissionStatus{
-		Client: row.Client, Hash: row.SignedHash.String, Create: row.IsCreate,
-		PieceCount: int(row.EntryCount),
-		DatasetID:  row.DatasetID, PieceIDs: row.PieceIds,
+	if request.CallerModule != admissionwake.Module {
+		return AdmissionStatus{}, ErrNotFound
 	}
-	if row.Success.Valid {
-		success := row.Success.Bool
-		status.Success = &success
+	row, err := s.q.StatusAdmission(ctx, admission.StatusAdmissionParams{ID: request.OperationID,
+		ChainID: deployment.ChainID, Fwss: deployment.FWSS})
+	if err != nil {
+		return AdmissionStatus{}, notFound(err)
+	}
+	status := AdmissionStatus{Client: row.Client, Hash: request.Signed.Hash, Create: row.IsCreate,
+		PieceCount: int(row.EntryCount), DatasetID: row.DatasetID}
+	if receipt := request.Outcome.Receipt; receipt != nil {
+		status.Success = &receipt.Success
+		if receipt.Success {
+			status.ConfirmedHash = request.Signed.Hash
+			status.DatasetID, status.PieceIDs = receipt.DatasetID, receipt.PieceIDs
+		}
 	}
 	return status, nil
 }
 
-// The joined columns form one snapshot of current mutable state. Entries and
-// nonce claims are immutable after acceptance, so fetching entries separately is safe.
-func readAdmission(ctx context.Context, q *admission.Queries, params admission.ReadAdmissionParams) (Admission, error) {
-	row, err := q.ReadAdmission(ctx, params)
+func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, error) {
+	row, err := s.q.ReadAdmission(ctx, id)
 	if err != nil {
 		return Admission{}, notFound(err)
 	}
-	a := Admission{ID: row.ID.String(), State: State(row.State), Acceptance: Acceptance{
-		Client: row.Client, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
-		Call:               Call{ChainID: row.ChainID, Sender: row.Sender, Target: row.Target, Value: row.Value, Data: row.Calldata},
-		PreflightBlockHash: row.PreflightBlockHash,
-		AddNonce:           NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
-	}}
-	if a.Call.GasLimit, err = db.NumericToUint64(row.GasLimit); err != nil {
-		return Admission{}, fmt.Errorf("read gas limit: %w", err)
+	request, err := s.transactions.GetRequest(ctx, row.TransactionRequestID)
+	if err != nil {
+		return Admission{}, err
 	}
+	a := Admission{ID: row.ID.String(), State: State(request.State), Signed: request.Signed, Receipt: request.Outcome.Receipt,
+		Acceptance: Acceptance{
+			Client: row.Client, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
+			Call: Call(request.Call), PreflightBlockHash: row.PreflightBlockHash,
+			AddNonce:       NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
+			BackendFunding: row.BackendFunding, BackendCapacity: row.BackendCapacity,
+		}}
 	if a.PreflightBlockNumber, err = db.NumericToUint64(row.PreflightBlockNumber); err != nil {
 		return Admission{}, fmt.Errorf("read preflight block number: %w", err)
 	}
@@ -269,24 +339,14 @@ func readAdmission(ctx context.Context, q *admission.Queries, params admission.R
 		key.Nonce = row.CreateNonce
 		a.CreateNonce = &key
 	}
-	if row.SignedHash.Valid {
-		a.Signed = &txmanager.SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
-	}
-	if row.BlockHash.Valid {
-		number, err := db.NumericToUint64(row.BlockNumber)
-		if err != nil {
-			return Admission{}, fmt.Errorf("read receipt block number: %w", err)
-		}
-		a.Receipt = &txmanager.Receipt{BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
-			DatasetID: row.ReceiptDatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
-	}
-	entries, err := q.AdmissionEntries(ctx, row.ID)
+	entries, err := s.q.AdmissionEntries(ctx, id)
 	if err != nil {
 		return Admission{}, err
 	}
 	a.Entries = make([]Entry, len(entries))
 	for i, entry := range entries {
-		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid}
+		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid, WitnessReady: entry.WitnessReady,
+			ObservedAt: entry.ObservedAt.Time, RetainedUntil: entry.RetainedUntil.Time}
 	}
 	return a, nil
 }

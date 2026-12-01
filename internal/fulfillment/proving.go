@@ -38,7 +38,7 @@ func (w *Worker) advanceProving(ctx context.Context, lease fulfillmentstore.Leas
 	if !errors.Is(err, fulfillmentstore.ErrNotFound) {
 		return err
 	}
-	dataset, err := w.admission.NextProvingDataset(ctx, w.providerID, w.datasetCursor)
+	dataset, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID.String(), w.datasetCursor)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}

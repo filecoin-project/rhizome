@@ -63,14 +63,27 @@ func (s *RPCSigner) Close() { s.client.Close() }
 // CheckScope verifies a signer is reachable and configured for this sender,
 // deployment and backend payee without requesting a signature.
 func (s *RPCSigner) CheckScope(ctx context.Context, cfg Config, curioPayee common.Address) error {
+	return s.checkScope(ctx, cfg, &curioPayee)
+}
+
+// CheckTransactionScope verifies the client transaction role without assuming
+// that this signer also authorizes commitments for a particular backend SP.
+func (s *RPCSigner) CheckTransactionScope(ctx context.Context, cfg Config) error {
+	return s.checkScope(ctx, cfg, nil)
+}
+
+func (s *RPCSigner) checkScope(ctx context.Context, cfg Config, curioPayee *common.Address) error {
 	var actual signerwire.Scope
 	if err := s.client.CallContext(ctx, &actual, signerwire.InfoMethod); err != nil {
 		return fmt.Errorf("read signer scope: %w", err)
 	}
 	if cfg.ChainID == nil || !cfg.ChainID.IsUint64() ||
 		actual.ChainID != hexutil.Uint64(cfg.ChainID.Uint64()) || actual.Sender != cfg.Sender ||
-		actual.Verifier != cfg.Verifier || actual.FWSS != cfg.FWSS || actual.CurioPayee != curioPayee {
-		return errors.New("signer scope does not match configured chain, sender, verifier, FWSS, and Curio payee")
+		actual.Verifier != cfg.Verifier || actual.FWSS != cfg.FWSS {
+		return errors.New("signer scope does not match configured chain, sender, verifier and FWSS")
+	}
+	if curioPayee != nil && actual.CurioPayee != *curioPayee {
+		return errors.New("signer scope does not match configured Curio payee")
 	}
 	return nil
 }

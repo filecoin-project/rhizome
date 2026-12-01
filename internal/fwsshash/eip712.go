@@ -20,6 +20,7 @@ var (
 	nameHash              = hashText("FilecoinWarmStorageService")
 	versionHash           = hashText("1")
 	createTypeHash        = hashText("CreateDataSet(uint256 clientDataSetId,address payee,MetadataEntry[] metadata)" + metadataType)
+	createTermsTypeHash   = hashText("CreateDataSetWithStorageTerms(uint256 clientDataSetId,address payee,MetadataEntry[] metadata,bytes32 storageTermsId)" + metadataType)
 	addTypeHash           = hashText("AddPieces(uint256 clientDataSetId,uint256 nonce,Cid[] pieceData,PieceMetadata[] pieceMetadata)" + cidType + metadataType + pieceMetadataType)
 	metadataTypeHash      = hashText(metadataType)
 	pieceMetadataTypeHash = hashText(pieceMetadataType + metadataType)
@@ -44,6 +45,13 @@ func Domain(chainID *big.Int, fwss common.Address) common.Hash {
 func CreateDataSet(clientID *big.Int, payee common.Address, metadata common.Hash) common.Hash {
 	id, payeeWord := uintWord(clientID), common.BytesToHash(payee[:])
 	return crypto.Keccak256Hash(createTypeHash[:], id[:], payeeWord[:], metadata[:])
+}
+
+// CreateDataSetWithStorageTerms hashes the terms-aware authorization struct.
+// An all-zero storageTermsID is still signed as part of this distinct type.
+func CreateDataSetWithStorageTerms(clientID *big.Int, payee common.Address, metadata, storageTermsID common.Hash) common.Hash {
+	id, payeeWord := uintWord(clientID), common.BytesToHash(payee[:])
+	return crypto.Keccak256Hash(createTermsTypeHash[:], id[:], payeeWord[:], metadata[:], storageTermsID[:])
 }
 
 // AddPieces hashes the ordered CID and piece metadata arrays. The accessors let

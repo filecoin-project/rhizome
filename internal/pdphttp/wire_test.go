@@ -88,7 +88,8 @@ func TestSynapseSubmissionAndDistinctStatus(t *testing.T) {
 				PiecesAdded: true, ConfirmedPieceIDs: []uint64{12, 13}, ConfirmedTxHash: replacementHash}, nil
 		},
 	}
-	h := NewHandler(backend)
+	const prefix = "/deployments/314/0x1111111111111111111111111111111111111111"
+	h := http.StripPrefix(prefix, NewHandler(prefix, backend))
 	for _, tc := range []struct {
 		postPath string
 		location string
@@ -96,14 +97,14 @@ func TestSynapseSubmissionAndDistinctStatus(t *testing.T) {
 		status   string
 	}{
 		{
-			postPath: "/pdp/data-sets/create-and-add",
-			location: "/pdp/data-sets/created/" + originalHash,
+			postPath: prefix + "/pdp/data-sets/create-and-add",
+			location: prefix + "/pdp/data-sets/created/" + originalHash,
 			body:     `{"recordKeeper":"0xf100",` + addJSON[1:],
 			status:   `{"createMessageHash":"` + originalHash + `","dataSetCreated":false,"service":"rhizome","txStatus":"pending","ok":null}`,
 		},
 		{
-			postPath: "/pdp/data-sets/77/pieces",
-			location: "/pdp/data-sets/77/pieces/added/" + originalHash,
+			postPath: prefix + "/pdp/data-sets/77/pieces",
+			location: prefix + "/pdp/data-sets/77/pieces/added/" + originalHash,
 			body:     addJSON,
 			status: `{"txHash":"` + originalHash + `","txStatus":"confirmed","dataSetId":77,"pieceCount":2,` +
 				`"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[12,13],"confirmedTxHash":"` + replacementHash + `"}`,
@@ -127,25 +128,26 @@ func TestSynapseSubmissionAndDistinctStatus(t *testing.T) {
 	}
 }
 
-func TestLegacyPreflightAndRejectedBodies(t *testing.T) {
+func TestUploadPreflightAndRejectedBodies(t *testing.T) {
+	expires := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
 	backend := backendStub{pre: func(req PreflightRequest) (PreflightResponse, error) {
 		if req.PieceCID == "" && req.Size == nil {
-			return PreflightResponse{UploadID: "u0", ServiceURL: "http://curio.example/sp"}, nil
+			return PreflightResponse{UploadID: "u0", CreationURL: "https://curio.example/sp/tus", UploadGrant: "grant", MaxSize: 4096, CreationExpiresAt: expires}, nil
 		}
 		if req.PieceCID == "P" && req.Size != nil && *req.Size == 127 {
-			return PreflightResponse{UploadID: "u1", ServiceURL: "http://curio.example/sp"}, nil
+			return PreflightResponse{UploadID: "u1", CreationURL: "https://curio.example/sp/tus", UploadGrant: "grant", MaxSize: 4096, CreationExpiresAt: expires}, nil
 		}
 		return PreflightResponse{}, fmt.Errorf("unexpected preflight input: %+v", req)
 	}}
-	h := NewHandler(backend)
+	h := NewHandler("", backend)
 	for _, tc := range []struct {
 		name, body, expected string
 		chunked              bool
 		code                 int
 	}{
-		{name: "SDK stream", body: `{}`, code: 200, expected: `{"uploadId":"u0","serviceURL":"http://curio.example/sp"}`},
+		{name: "unknown upload size", body: `{}`, code: 200, expected: `{"uploadId":"u0","creationUrl":"https://curio.example/sp/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`},
 		{name: "known size and CID", body: `{"size":127,"pieceCid":"P"}`, code: 200,
-			expected: `{"uploadId":"u1","serviceURL":"http://curio.example/sp"}`},
+			expected: `{"uploadId":"u1","creationUrl":"https://curio.example/sp/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`},
 		{name: "null document", body: `null`, code: 400},
 		{name: "trailing JSON", body: `{} {}`, code: 400},
 		{name: "wrong size type", body: `{"size":"127"}`, code: 400},
@@ -174,7 +176,7 @@ func TestSubmissionNeverAcknowledgesAnErrorOrInvalidHash(t *testing.T) {
 		{name: "not a hash", hash: "operation-1", code: 500, expected: "Internal Server Error\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := NewHandler(backendStub{add: func(uint64, AddRequest) (string, error) {
+			h := NewHandler("", backendStub{add: func(uint64, AddRequest) (string, error) {
 				return tc.hash, tc.err
 			}})
 			w := request(t, h, http.MethodPost, "/pdp/data-sets/77/pieces", addJSON, false)
@@ -212,7 +214,7 @@ func TestPDPClientInteroperatesWithPrefixedCurio(t *testing.T) {
 		case "GET /service/pdp/data-sets/created/" + originalHash:
 			_, _ = io.WriteString(w, `{"createMessageHash":"`+originalHash+`","txStatus":"confirmed","service":"curio","dataSetCreated":true,"ok":true,"dataSetId":0}`)
 		case "POST /service/uploads/preflight":
-			_, _ = io.WriteString(w, `{"uploadId":"u0","serviceURL":"https://curio.example/provider"}`)
+			_, _ = io.WriteString(w, `{"uploadId":"u0","creationUrl":"https://curio.example/provider/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -243,7 +245,7 @@ func TestPDPClientInteroperatesWithPrefixedCurio(t *testing.T) {
 		t.Fatalf("create status = %+v, error = %v", created, err)
 	}
 	route, err := c.Preflight(ctx, PreflightRequest{})
-	if err != nil || route.UploadID != "u0" || route.ServiceURL != "https://curio.example/provider" {
+	if err != nil || route.UploadID != "u0" || route.CreationURL != "https://curio.example/provider/tus" || route.UploadGrant != "grant" {
 		t.Fatalf("preflight = %+v, error = %v", route, err)
 	}
 }
@@ -256,7 +258,7 @@ func TestPDPClientRejectsUncorrelatedAndOversizedResponses(t *testing.T) {
 		case "/pdp/data-sets/created/" + originalHash:
 			_, _ = io.WriteString(w, `{"createMessageHash":"`+replacementHash+`","dataSetCreated":true,"ok":true,"dataSetId":4}`)
 		case "/uploads/preflight":
-			_, _ = io.WriteString(w, `{"uploadId":"u0","serviceURL":"https://curio.example/"}`)
+			_, _ = io.WriteString(w, `{"uploadId":"u0","creationUrl":"https://curio.example/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`)
 			_, _ = io.WriteString(w, strings.Repeat(" ", maxJSONBytes))
 		}
 	}))

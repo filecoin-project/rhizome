@@ -9,10 +9,11 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/filecoin-project/rhizome/internal/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/piececid"
 )
 
-// Request is the legacy Synapse wire authorization after HTTP authentication.
+// Request is the FWSS wire authorization after HTTP authentication.
 // A nil DataSetID selects combined creation and addition; zero is not an append ID.
 type Request struct {
 	Payer     common.Address
@@ -42,11 +43,13 @@ type addPayload struct {
 }
 
 type createPayload struct {
-	payer     common.Address
-	clientID  *big.Int
-	keys      []string
-	values    []string
-	signature []byte
+	payer            common.Address
+	clientID         *big.Int
+	keys             []string
+	values           []string
+	signature        []byte
+	withStorageTerms bool
+	storageTermsID   common.Hash
 }
 
 // Filecoin's 64 KiB invoke message cap leaves 128 bytes for envelope/signature
@@ -137,9 +140,13 @@ func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Au
 			return Authorization{}, fmt.Errorf("%w: invalid combined payer or colliding FWSS nonce claims", ErrInvalidRequest)
 		}
 		setID, clientID, listener = new(big.Int), created.clientID, a.cfg.FWSS
-		createHash = hashCreate(clientID, a.cfg.Payee, created)
+		if created.withStorageTerms {
+			createHash = fwsshash.CreateDataSetWithStorageTerms(clientID, a.cfg.Payee, hashMetadata(created.keys, created.values), created.storageTermsID)
+		} else {
+			createHash = hashCreate(clientID, a.cfg.Payee, created)
+		}
 		if !a.verify(req.Payer, createHash, created.signature) {
-			return Authorization{}, fmt.Errorf("%w: create signature does not authorize this payer and payee", ErrInvalidRequest)
+			return Authorization{}, fmt.Errorf("%w: create signature does not authorize this payer, payee and creation payload", ErrInvalidRequest)
 		}
 		auth.CreateNonce = clientID
 	} else {
@@ -168,8 +175,8 @@ func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Au
 		return Authorization{}, fmt.Errorf("%w: addPieces exceeds the Filecoin message limit", ErrInvalidRequest)
 	}
 	auth.ClientDataSetID = new(big.Int).Set(clientID)
-	// The two typed hashes commit to ordered contents and the exact metadata
-	// shape. Add the unsigned routing/authentication facts and an explicit version.
+	// The typed hashes commit to ordered contents, metadata shape, and the
+	// creation variant and its terms. Retain the binding prefix for legacy replay.
 	var setWord [32]byte
 	setID.FillBytes(setWord[:])
 	auth.Binding = crypto.Keccak256([]byte("rhizome:legacy-fwss-commit:v1"), a.domain[:], a.cfg.Verifier[:], a.cfg.Sender[:], a.cfg.Payee[:], req.Payer[:], setWord[:], createHash[:], addHash[:])
@@ -184,18 +191,27 @@ func decodePayloads(combined bool, wire []byte) (createPayload, addPayload, erro
 		return create, add, err
 	}
 	if combined {
-		switch contractevents.DetectFWSSCreateFormat(created) {
+		format := contractevents.DetectFWSSCreateFormat(created)
+		codec := contractevents.FWSSCreate
+		switch format {
 		case contractevents.FWSSCreateFormatCreate:
 		case contractevents.FWSSCreateFormatCreateWithTerms:
-			return create, add, fmt.Errorf("%w: CreateWithTerms is not supported", ErrInvalidRequest)
+			codec = contractevents.FWSSCreateWithTerms
 		default:
 			return create, add, fmt.Errorf("%w: invalid create extraData", ErrInvalidRequest)
 		}
-		fields, err := contractevents.FWSSCreate.Unpack(created)
+		fields, err := codec.Unpack(created)
 		if err != nil {
 			return create, add, fmt.Errorf("%w: invalid create extraData: %v", ErrInvalidRequest, err)
 		}
-		create = createPayload{fields[0].(common.Address), fields[1].(*big.Int), fields[2].([]string), fields[3].([]string), fields[4].([]byte)}
+		create = createPayload{
+			payer: fields[0].(common.Address), clientID: fields[1].(*big.Int),
+			keys: fields[2].([]string), values: fields[3].([]string), signature: fields[4].([]byte),
+		}
+		if format == contractevents.FWSSCreateFormatCreateWithTerms {
+			create.withStorageTerms = true
+			create.storageTermsID = fields[5].([32]byte)
+		}
 		if len(create.keys) != len(create.values) {
 			return create, add, fmt.Errorf("%w: mismatched create metadata keys and values", ErrInvalidRequest)
 		}

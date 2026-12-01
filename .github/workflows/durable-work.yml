@@ -18,4 +18,6 @@ jobs:
         run: >-
           env -u TEST_DATABASE_URL go test -count=1
           -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)'
-          ./internal/db ./internal/store ./internal/txmanager ./internal/fulfillmentstore ./internal/fulfillment
+          ./internal/db ./internal/chainevidence ./internal/store ./internal/txmanager ./internal/fulfillmentstore ./internal/storage
+      - name: Check admission and provider boundaries
+        run: go test ./cmd/rhizome ./internal/clientservice ./internal/providerio ./internal/pdphttp ./internal/evm ./internal/backend

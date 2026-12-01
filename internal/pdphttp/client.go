@@ -125,8 +125,9 @@ func (c *Client) Preflight(ctx context.Context, request PreflightRequest) (Prefl
 	if err := readResponse(resp, &result); err != nil {
 		return PreflightResponse{}, err
 	}
-	if _, err := parseBaseURL(result.ServiceURL); err != nil || result.UploadID == "" {
-		return PreflightResponse{}, errors.New("preflight response did not return an upload ID and valid provider service URL")
+	if u, err := parseBaseURL(result.CreationURL); err != nil || u.Scheme != "https" ||
+		result.UploadID == "" || result.UploadGrant == "" || result.MaxSize == 0 || !result.CreationExpiresAt.After(time.Now()) {
+		return PreflightResponse{}, errors.New("preflight response did not return valid tus creation authorization")
 	}
 	return result, nil
 }

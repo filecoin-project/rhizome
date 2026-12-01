@@ -13,9 +13,7 @@ import (
 )
 
 type status struct {
-	BackendDatasetID string            `json:"backendDatasetId,omitempty"`
-	Placements       []placementStatus `json:"placements"`
-	Proofs           []proofStatus     `json:"proofs"`
+	Proofs []proofStatus `json:"proofs"`
 }
 
 type proofStatus struct {
@@ -40,11 +38,6 @@ func (w *Worker) Status(rw http.ResponseWriter, req *http.Request) {
 
 func (w *Worker) readStatus(ctx context.Context) (status, error) {
 	out := status{Proofs: []proofStatus{}}
-	placement, err := w.readPlacementEvidence(ctx)
-	if err != nil {
-		return out, err
-	}
-	out.BackendDatasetID, out.Placements = placement.DatasetID, placement.Placements
 	rows, err := w.saved.List(ctx, w.scope, proofDatasetPrefix, 128)
 	if err != nil {
 		return out, err

@@ -3,21 +3,32 @@ package clientservice
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/filecoin-project/rhizome/internal/contractevents"
+	dbschema "github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/pdphttp"
+	"github.com/filecoin-project/rhizome/internal/piececid"
+	"github.com/filecoin-project/rhizome/internal/providerio"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
+	"github.com/filecoin-project/rhizome/internal/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
@@ -41,8 +52,7 @@ func TestAddRequestPreservesSignedPieceOrder(t *testing.T) {
 
 func TestCreateHTTPRejectsMalformedEnvelopeInOrder(t *testing.T) {
 	const keeper = "0x1111111111111111111111111111111111111111"
-	h, err := New(Config{Chain: evm.Config{FWSS: common.HexToAddress(keeper)},
-		Route: store.ProviderRoute{RetrievalURL: "http://curio/public"}}, nil, nil, nil)
+	h, err := deploymentHandler(&service{cfg: Config{Chain: evm.Config{ChainID: big.NewInt(314), FWSS: common.HexToAddress(keeper)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +66,7 @@ func TestCreateHTTPRejectsMalformedEnvelopeInOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := `{"recordKeeper":"` + tc.keeper + `","uploadIds":` + tc.ids + `,"extraData":"` + tc.data + `","pieces":[{"pieceCid":"outer","subPieces":[{"subPieceCid":"inner"}]}]}`
-			r := httptest.NewRequest(http.MethodPost, "/pdp/data-sets/create-and-add", strings.NewReader(body))
+			r := httptest.NewRequest(http.MethodPost, "/deployments/314/"+keeper+"/pdp/data-sets/create-and-add", strings.NewReader(body))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 			if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != tc.message {
@@ -78,24 +88,114 @@ func TestUploadConstraintsInferPieceSize(t *testing.T) {
 	}
 }
 
+func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
+	const fwss = "0x1111111111111111111111111111111111111111"
+	const providerID = "eligible-provider"
+	const creation = "https://provider.example/deployment/tus"
+	signer, err := providerio.NewSigner("msp", "test-key", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, _, err := telemetry.New(t.Context(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &preflightStore{}
+	selections := 0
+	core := &service{
+		cfg: Config{
+			Chain: evm.Config{ChainID: big.NewInt(314), FWSS: common.HexToAddress(fwss)},
+			SelectUpload: func(context.Context) (UploadProvider, error) {
+				selections++
+				return UploadProvider{
+					ID: providerID, CreationURL: creation, Audience: "provider", MaxSize: 1024,
+					Route: store.ProviderRoute{ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public"},
+				}, nil
+			},
+			GrantSigner: signer, GrantTTL: time.Minute, MinimumRetention: time.Hour,
+			Refresh: func(context.Context, store.ProviderID, store.ProviderRoute, providerio.RefreshRequest) (providerio.RefreshResult, error) {
+				t.Fatal("preflight contacted provider instead of returning staging authority")
+				return providerio.RefreshResult{}, nil
+			},
+		},
+		db: db, obs: obs,
+	}
+	h, err := deploymentHandler(core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		return w
+	}
+	if w := post("/deployments/315/"+fwss+"/uploads/preflight", `{}`); w.Code != http.StatusNotFound || selections != 0 {
+		t.Fatalf("unknown deployment response = %d, selections = %d", w.Code, selections)
+	}
+	path := "/deployments/314/" + fwss + "/uploads/preflight"
+	if w := post(path, `{"size":1025}`); w.Code != http.StatusBadRequest || db.upload.ID != "" {
+		t.Fatalf("oversized preflight response = %d, upload = %+v", w.Code, db.upload)
+	}
+	w := post(path, `{}`)
+	var grant pdphttp.PreflightResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &grant); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("preflight = %d %q, decode error = %v", w.Code, w.Body, err)
+	}
+	if db.deployment != (store.Deployment{ChainID: "314", FWSS: fwss}) ||
+		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.Route.CreationURL != creation ||
+		grant.UploadID != db.upload.ID || grant.CreationURL != creation || grant.UploadGrant == "" ||
+		grant.MaxSize != 1024 || !grant.CreationExpiresAt.Equal(db.upload.Constraints.CreationDeadline) {
+		t.Fatalf("preflight grant does not match scoped upload: response = %+v, upload = %+v", grant, db.upload)
+	}
+}
+
+type preflightStore struct {
+	clientStore
+	deployment store.Deployment
+	upload     store.Upload
+}
+
+func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment store.Deployment, client string, provider store.ProviderID,
+	route store.ProviderRoute, constraints store.UploadConstraints) (store.Upload, error) {
+	s.deployment = deployment
+	s.upload = store.Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client, ProviderID: provider, Route: route, Constraints: constraints}
+	return s.upload, nil
+}
+
 func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	const (
-		cid    = "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy"
-		upload = "11111111-1111-1111-1111-111111111111"
-		hash   = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-		// Pinned Synapse SDK append signature for this CID, nonce 2 and client dataset 12345.
-		sig = "10e260b3442b3e7bf3b478eb5755c065af286dbabbf80cf4341de58f3b6eca1a3191d59240af90a879d58e1de983b7a282f878f45c77e82c41c2d8440dcd00441b"
+		cid  = "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy"
+		hash = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	)
+	ctx, pools := testdb.Postgres(t, 2)
+	if err := dbschema.Migrate(ctx, pools[0]); err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := evm.Config{
 		ChainID: big.NewInt(31415926), Verifier: common.HexToAddress("0x9d9"), FWSS: common.HexToAddress("0xf055"),
-		Sender: common.HexToAddress("0x2e988A386a799F506693793c6A5AF6B54dfAaBfB"),
+		Sender: crypto.PubkeyToAddress(key.PublicKey),
 		Payee:  common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
 	}
 	chain, err := evm.New(cfg, new(ethclient.Client), new(evm.LocalSigner))
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := contractevents.FWSSAdd.Pack(big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(sig))
+	piece, err := piececid.ParseText(cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := big.NewInt(2)
+	meaning := fwsshash.AddPieces(big.NewInt(12345), nonce, 2, func(int) []byte { return piece.Bytes }, 0, nil)
+	digest := fwsshash.Digest(fwsshash.Domain(cfg.ChainID, cfg.FWSS), meaning)
+	sig, err := crypto.Sign(digest[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := contractevents.FWSSAdd.Pack(nonce, [][]string{}, [][]string{}, sig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,43 +203,144 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		w.Header().Set("Content-Length", "128")
 	}))
 	defer provider.Close()
-	source, err := newPieceSource(provider.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
 	obs, _, err := telemetry.New(context.Background(), nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, disconnect := context.WithCancel(context.Background())
+	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
-	route := store.ProviderRoute{RetrievalURL: provider.URL}
-	db := &disconnectStore{disconnect: disconnect, upload: store.Upload{ID: upload, Route: route}}
-	h := pdphttp.NewHandler(&httpAdapter{
-		core: &service{chainConfig: cfg, client: cfg.Sender.Hex(), payer: cfg.Sender, route: route,
-			pieceSource: source, db: db, chain: appendAdmissionChain{chain}, obs: obs},
-	})
+	admissions := store.New(pools[0], storage.New(pools[0]))
+	reader := store.New(pools[1], storage.New(pools[1]))
+	db := &disconnectStore{Store: admissions, disconnect: disconnect}
+	deployment := store.Deployment{ChainID: cfg.ChainID.String(), FWSS: cfg.FWSS.Hex()}
+	nonceKey := store.NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: nonce.String()}
+	route := store.ProviderRoute{ServiceURL: provider.URL, RetrievalURL: provider.URL, CreationURL: provider.URL + "/tus"}
+	upload, err := admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "selected", route,
+		store.UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessReady, sufficientRetention := true, true
+	funding, capacity := Unknown, Unknown
+	refresh := func(_ context.Context, provider store.ProviderID, selected store.ProviderRoute, req providerio.RefreshRequest) (providerio.RefreshResult, error) {
+		if provider != upload.ProviderID || selected != upload.Route || req.PieceCID != cid || req.StagingRef != "" {
+			t.Fatalf("incorrect source refresh provider=%q route=%+v request=%+v", provider, selected, req)
+		}
+		until := req.RetainUntil
+		if !sufficientRetention {
+			until = time.Now().Add(time.Minute)
+		}
+		return providerio.RefreshResult{PieceCID: cid, WitnessReady: witnessReady, RetainedUntil: until}, nil
+	}
+	core := &service{
+		cfg: Config{
+			Chain: cfg, Client: cfg.Sender, BasePath: "/msp", MinimumRetention: time.Hour,
+			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding, Capacity: capacity} },
+		},
+		db: db, chain: appendAdmissionChain{chain}, obs: obs,
+	}
+	// A second configured address must not be able to resolve this hash.
+	otherCfg := core.cfg
+	otherCfg.Chain.FWSS = common.HexToAddress("0x9876")
+	h, err := deploymentHandler(core, &service{cfg: otherCfg, db: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "/msp/deployments/" + cfg.ChainID.String() + "/" + strings.ToLower(cfg.FWSS.Hex())
+	requestPrefix := "/msp/deployments/" + cfg.ChainID.String() + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
 	post := func(ctx context.Context, dataset, uploadID string, payload []byte) *httptest.ResponseRecorder {
-		body := `{"uploadIds":["` + uploadID + `"],"extraData":"0x` + hex.EncodeToString(payload) +
-			`","pieces":[{"pieceCid":"` + cid + `","subPieces":[{"subPieceCid":"` + cid + `"}]}]}`
-		r := httptest.NewRequest(http.MethodPost, "/pdp/data-sets/"+dataset+"/pieces", strings.NewReader(body)).WithContext(ctx)
+		entry := `{"pieceCid":"` + cid + `","subPieces":[{"subPieceCid":"` + cid + `"}]}`
+		body := `{"uploadIds":["` + uploadID + `","` + uploadID + `"],"extraData":"0x` + hex.EncodeToString(payload) +
+			`","pieces":[` + entry + `,` + entry + `]}`
+		r := httptest.NewRequest(http.MethodPost, requestPrefix+"/pdp/data-sets/"+dataset+"/pieces", strings.NewReader(body)).WithContext(ctx)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
 
-	w := post(ctx, "42", upload, data)
+	blocked := func(message string) {
+		t.Helper()
+		w := post(requestCtx, "42", upload.ID, data)
+		if w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != message {
+			t.Fatalf("response = %d %q; want 503 %q", w.Code, w.Body, message)
+		}
+		if _, err := reader.FindByNonce(ctx, nonceKey); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("rejected admission left a nonce owner: %v", err)
+		}
+	}
+	blocked(errSourceUnconfirmed.Error())
+	core.cfg.Refresh = refresh
+	witnessReady = false
+	blocked(errSourceUnconfirmed.Error())
+	witnessReady, sufficientRetention = true, false
+	blocked(errSourceUnconfirmed.Error())
+	sufficientRetention, funding = true, KnownShortfall
+	blocked(errBackendFunds.Error())
+	funding, capacity = Unknown, KnownShortfall
+	blocked(errBackendSPs.Error())
+	capacity = Unknown
+
+	w := post(requestCtx, "42", upload.ID, data)
 	if want := "operation saved; resend the original signed request to recover its transaction hash"; w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("disconnected response = %d %q; want 503 %q", w.Code, w.Body, want)
 	}
+	saved, err := reader.FindByNonce(ctx, nonceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Entries) != 2 || saved.BackendFunding != string(Unknown) || saved.BackendCapacity != string(Unknown) {
+		t.Fatalf("missing ordered entries or eligibility evidence: %+v", saved.Acceptance)
+	}
+	for _, entry := range saved.Entries {
+		if entry.PieceCID != cid || !entry.WitnessReady || entry.ObservedAt.IsZero() || entry.RetainedUntil.Sub(entry.ObservedAt) < time.Hour {
+			t.Fatalf("missing accepted source evidence: %+v", entry)
+		}
+	}
+	assertInterests := func() {
+		t.Helper()
+		var count int
+		err := pools[1].QueryRow(ctx, `SELECT count(*) FROM storage_interests WHERE admission_id = $1::text::uuid AND protect`, saved.ID).Scan(&count)
+		if err != nil || count != 2 {
+			t.Fatalf("repeated piece has %d protected interests; want 2 (error: %v)", count, err)
+		}
+	}
+	assertInterests()
 
 	// The worker can sign after the HTTP request is gone. Neither the old
 	// staging endpoint nor the original upload ID is needed for a replay.
 	provider.Close()
-	db.saved.Signed = &txmanager.SignedTx{Hash: hash}
-	w = post(context.Background(), "42", "replacement", data)
-	if want := "/pdp/data-sets/42/pieces/added/" + hash; w.Code != http.StatusCreated || w.Header().Get("Location") != want {
+	funding = KnownShortfall
+	worker := txmanager.NewStore(pools[1])
+	claim, err := worker.ClaimDue(ctx, time.Minute)
+	if err != nil || claim.ID != saved.ID {
+		t.Fatalf("accepted work not discoverable: %+v, %v", claim, err)
+	}
+	if _, err := worker.ReserveNonce(ctx, claim, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+	w = post(ctx, "42", "replacement", data)
+	if want := prefix + "/pdp/data-sets/42/pieces/added/" + hash; w.Code != http.StatusCreated || w.Header().Get("Location") != want {
 		t.Fatalf("replay response = %d location %q body %q; want 201 location %q", w.Code, w.Header().Get("Location"), w.Body, want)
+	}
+	assertInterests()
+
+	for _, status := range []struct {
+		path string
+		code int
+	}{
+		{w.Header().Get("Location"), http.StatusOK},
+		{"/msp/deployments/" + cfg.ChainID.String() + "/" + otherCfg.Chain.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusNotFound},
+		{"/msp/deployments/0" + cfg.ChainID.String() + "/" + cfg.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusBadRequest},
+		{"/pdp/data-sets/42/pieces/added/" + hash, http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, status.path, nil))
+		if w.Code != status.code {
+			t.Fatalf("status at %s = %d %q; want %d", status.path, w.Code, w.Body, status.code)
+		}
 	}
 
 	w = post(context.Background(), "43", "replacement", data)
@@ -160,7 +361,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 type appendAdmissionChain struct{ *evm.Adapter }
 
 func (a appendAdmissionChain) VerifyAuthorizationAgainstChain(_ context.Context, req evm.Request) (evm.Authorization, error) {
-	return a.VerifySignedRequest(req, big.NewInt(12345))
+	auth, err := a.VerifySignedRequest(req, big.NewInt(12345))
+	auth.View = evm.View{BlockHash: common.HexToHash("0x1234"), BlockNumber: 8}
+	return auth, err
 }
 
 func (appendAdmissionChain) EstimateGasLimit(context.Context, []byte, *big.Int, evm.View) (uint64, error) {
@@ -168,28 +371,14 @@ func (appendAdmissionChain) EstimateGasLimit(context.Context, []byte, *big.Int, 
 }
 
 type disconnectStore struct {
-	clientStore
+	*store.Store
 	disconnect context.CancelFunc
-	upload     store.Upload
-	saved      store.Admission
 }
 
-func (s *disconnectStore) GetUpload(_ context.Context, _, id string) (store.Upload, error) {
-	if id != s.upload.ID {
-		return store.Upload{}, store.ErrNotFound
+func (s *disconnectStore) Accept(ctx context.Context, intent store.Acceptance) (store.Admission, error) {
+	saved, err := s.Store.Accept(ctx, intent)
+	if err == nil {
+		s.disconnect()
 	}
-	return s.upload, nil
-}
-
-func (s *disconnectStore) FindByNonce(_ context.Context, key store.NonceKey) (store.Admission, error) {
-	if s.saved.ID == "" || s.saved.AddNonce != key {
-		return store.Admission{}, store.ErrNotFound
-	}
-	return s.saved, nil
-}
-
-func (s *disconnectStore) Accept(_ context.Context, intent store.Acceptance) (store.Admission, error) {
-	s.saved = store.Admission{ID: "accepted-operation", Acceptance: intent}
-	s.disconnect()
-	return s.saved, nil
+	return saved, err
 }

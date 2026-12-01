@@ -20,6 +20,16 @@ import (
 
 func TestInvalidDatabaseURLDoesNotLeak(t *testing.T) {
 	t.Setenv("RHIZOME_DATABASE_URL", "postgres://private-user:private-password@127.0.0.1:bad-port/private-database")
+	genesis := "0x" + strings.Repeat("12", 32)
+	address := "0x" + strings.Repeat("ab", 20)
+	t.Setenv("RHIZOME_BACKEND", fmt.Sprintf(`{"ChainID":"1","Genesis":%q,"FWSS":%q,"Verifier":%q,"FilecoinPay":%q,"Payer":%q,"RPCURL":"http://127.0.0.1:18545","CreationDepth":2}`,
+		genesis, address, address, address, address))
+	t.Setenv("RHIZOME_CHAIN_ID", "1")
+	t.Setenv("RHIZOME_CHAIN_GENESIS", genesis)
+	t.Setenv("RHIZOME_RPC_URL", "http://127.0.0.1:18545")
+	t.Setenv("RHIZOME_FWSS_ADDRESS", address)
+	t.Setenv("RHIZOME_PDP_ADDRESS", address)
+	t.Setenv("RHIZOME_FILECOIN_PAY_ADDRESS", address)
 	err := run(t.Context(), slog.New(slog.NewTextHandler(io.Discard, nil)), []string{"migrate"})
 	if err == nil || err.Error() != "invalid RHIZOME_DATABASE_URL: invalid PostgreSQL connection settings" {
 		t.Fatalf("unexpected migration startup error: %v", err)

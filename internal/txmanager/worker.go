@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -82,7 +83,8 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 // claim errors (including ErrNotFound); the worker handles execution retries.
 func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
 	ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
-	claim, err := a.db.ClaimDue(ctx, workLease)
+	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: a.scope.ChainID.String(),
+		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex())})
 	cancel()
 	if err != nil {
 		return err
@@ -97,7 +99,7 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 	ctx, done := a.obs.StartStep(ctx, "advance_transaction")
 	telemetry.TagOperation(ctx, claim.ID)
 	err := a.advance(ctx, claim)
-	normal := errors.Is(err, senderlane.ErrBusy) || errors.Is(err, ErrLostClaim)
+	normal := errors.Is(err, senderlane.ErrBusy) || errors.Is(err, ErrLostClaim) || errors.Is(err, errStaleObservation)
 	if normal {
 		done(nil)
 	} else {
@@ -135,7 +137,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		if !canonical {
 			return a.db.ClearReceipt(ctx, claim, 0)
 		}
-		return a.db.Retry(ctx, claim, recheckAfter)
+		return a.db.validateReceiptBranch(ctx, claim, recheckAfter)
 	}
 
 	var raw []byte

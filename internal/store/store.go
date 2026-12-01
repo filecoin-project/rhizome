@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
+	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/db/admission"
+	"github.com/filecoin-project/rhizome/internal/storage"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,20 +24,35 @@ var (
 	ErrInvalid  = errors.New("store: invalid input or transition")
 )
 
-type Store struct {
-	pool *pgxpool.Pool
-	q    *admission.Queries
+// Storage applies protection demand inside a Client-owned local transaction.
+type Storage interface {
+	LockPieces(context.Context, pgx.Tx, []string) error
+	ApplyInterests(context.Context, pgx.Tx, []storage.Interest) error
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, q: admission.New(pool)} }
+type Store struct {
+	pool         *pgxpool.Pool
+	q            *admission.Queries
+	transactions *txmanager.Store
+	storage      Storage
+}
+
+func New(pool *pgxpool.Pool, backend Storage) *Store {
+	if backend == nil {
+		panic("store: admission requires Storage")
+	}
+	return &Store{pool: pool, q: admission.New(pool), transactions: txmanager.NewStore(pool), storage: backend}
+}
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
 }
 
 type UploadConstraints struct {
-	PieceCID string
-	Size     *uint64
+	PieceCID         string
+	Size             *uint64
+	MaxSize          uint64
+	CreationDeadline time.Time
 }
 
 type Upload struct {
@@ -43,7 +62,33 @@ type Upload struct {
 	Constraints UploadConstraints
 }
 
-func (s *Store) CreateUpload(ctx context.Context, client string, providerID ProviderID, route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+// Deployment identifies a client-facing FWSS authorization namespace.
+type Deployment struct {
+	ChainID, FWSS string
+}
+
+func (d Deployment) normalize() (Deployment, error) {
+	var err error
+	d.ChainID, err = uint256(d.ChainID)
+	if err != nil {
+		return d, err
+	}
+	d.FWSS, err = hexWord(d.FWSS, 40)
+	return d, err
+}
+
+func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deployment, client string, providerID ProviderID,
+	route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+	deployment, err := deployment.normalize()
+	if err != nil {
+		return Upload{}, err
+	}
+	if route.CreationURL == "" || constraints.CreationDeadline.IsZero() || constraints.MaxSize == 0 {
+		return Upload{}, fmt.Errorf("%w: scoped upload needs creation URL, deadline and size limit", ErrInvalid)
+	}
+	if constraints.Size != nil && *constraints.Size > constraints.MaxSize {
+		return Upload{}, fmt.Errorf("%w: piece exceeds upload size limit", ErrInvalid)
+	}
 	if client == "" || providerID == "" || route.ServiceURL == "" || route.RetrievalURL == "" {
 		return Upload{}, fmt.Errorf("%w: client, provider and route are required", ErrInvalid)
 	}
@@ -54,35 +99,49 @@ func (s *Store) CreateUpload(ctx context.Context, client string, providerID Prov
 		}
 		size = pgtype.Int8{Int64: int64(*constraints.Size), Valid: true}
 	}
+	maxSize := db.NumericFromUint64(constraints.MaxSize)
 	return readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
-		Client: client, ProviderID: string(providerID),
-		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL,
+		Client: client, ChainID: deployment.ChainID, Fwss: deployment.FWSS, ProviderID: string(providerID),
+		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL, CreationUrl: route.CreationURL,
+		CreationDeadline: timestamp(constraints.CreationDeadline), MaxSize: maxSize,
 		PieceCid: constraints.PieceCID, PieceSize: size,
 	}))
 }
 
-func (s *Store) GetUpload(ctx context.Context, client, id string) (Upload, error) {
+func (s *Store) GetDeploymentUpload(ctx context.Context, deployment Deployment, client, id string) (Upload, error) {
+	deployment, err := deployment.normalize()
+	if err != nil {
+		return Upload{}, ErrNotFound
+	}
 	var uid pgtype.UUID
 	if err := uid.Scan(id); err != nil {
 		return Upload{}, ErrNotFound
 	}
-	return readUpload(s.q.UploadByID(ctx, admission.UploadByIDParams{Client: client, ID: uid}))
+	return readUpload(s.q.UploadByID(ctx, admission.UploadByIDParams{Client: client, ID: uid, ChainID: deployment.ChainID, Fwss: deployment.FWSS}))
 }
 
-func readUpload(row admission.Upload, err error) (Upload, error) {
+func readUpload(row admission.ClientUpload, err error) (Upload, error) {
 	if err != nil {
 		return Upload{}, notFound(err)
 	}
 	upload := Upload{
 		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
-		Route:       ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl},
-		Constraints: UploadConstraints{PieceCID: row.PieceCid.String},
+		Route:       ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl, CreationURL: row.CreationUrl},
+		Constraints: UploadConstraints{PieceCID: row.PieceCid.String, CreationDeadline: row.CreationDeadline.Time},
 	}
 	if row.PieceSize.Valid {
 		size := uint64(row.PieceSize.Int64)
 		upload.Constraints.Size = &size
 	}
+	upload.Constraints.MaxSize, err = db.NumericToUint64(row.MaxSize)
+	if err != nil {
+		return Upload{}, err
+	}
 	return upload, nil
+}
+
+func timestamp(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: true}
 }
 
 func notFound(err error) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/db"
 	"github.com/filecoin-project/rhizome/internal/evm"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/store"
 	"github.com/filecoin-project/rhizome/internal/telemetry"
 	"github.com/filecoin-project/rhizome/internal/testdb"
@@ -24,11 +25,8 @@ import (
 func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	acceptor := store.New(pools[0])
-	upload := must(acceptor.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
-		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
-	}, store.UploadConstraints{}))(t)
-	input := acceptance(upload, "81")
+	acceptor := store.New(pools[0], storage.New(pools[0]))
+	input := acceptance(scopedUploads(t, ctx, acceptor), "81")
 	input.Call.Value = "7"
 	admission := must(acceptor.Accept(ctx, input))(t)
 	pools[0].Close()
@@ -62,7 +60,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
 
-	reader := store.New(pools[1])
+	reader := store.New(pools[1], storage.New(pools[1]))
 	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
 	if saved.State != store.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
 		t.Fatalf("original admission %s did not publish the submitted hash %s: state=%s signed=%+v",
@@ -73,11 +71,8 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	one, two := store.New(pools[0]), store.New(pools[1])
-	upload := must(one.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
-		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
-	}, store.UploadConstraints{}))(t)
-	input := acceptance(upload, "81")
+	one, two := store.New(pools[0], storage.New(pools[0])), store.New(pools[1], storage.New(pools[1]))
+	input := acceptance(scopedUploads(t, ctx, one), "81")
 	input.Call.Value = "7"
 	admission := must(one.Accept(ctx, input))(t)
 	scope := evm.Config{
@@ -104,7 +99,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 		}
 		var assigned string
 		var generation int64
-		requireError(t, pools[1].QueryRow(ctx, `SELECT sender_nonce::text, generation FROM admissions WHERE id = $1::text::uuid`, admission.ID).
+		requireError(t, pools[1].QueryRow(ctx, `SELECT sender_nonce::text, generation FROM tx_requests WHERE caller_operation_id = $1::text::uuid`, admission.ID).
 			Scan(&assigned, &generation), nil)
 		if assigned != strconv.FormatUint(nonce, 10) {
 			t.Fatalf("admission %s persisted sender nonce %q, want %d", admission.ID, assigned, nonce)
@@ -159,8 +154,8 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	}
 	chain.requireDone()
 
-	expired := must(pools[0].Exec(ctx, `UPDATE admissions SET lease_until = clock_timestamp() - interval '1 second'
-		WHERE id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
+	expired := must(pools[0].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
+		WHERE caller_operation_id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
 	if expired.RowsAffected() != 1 {
 		t.Fatalf("worker A did not leave its lease on admission %s (generation %d)", admission.ID, generationA)
 	}
@@ -171,7 +166,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	}
 	chain.requireDone()
 
-	status := must(one.StatusByHash(ctx, signed.Hash.Hex()))(t)
+	status := must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 	wantIDs := []string{"502", "500", "501"}
 	if status.Hash != signed.Hash.Hex() || status.Success == nil || !*status.Success ||
 		status.DatasetID != input.DatasetID || !slices.Equal(status.PieceIDs, wantIDs) {
@@ -182,11 +177,8 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, db.Migrate(ctx, pools[0]), nil)
-	reader := store.New(pools[0])
-	upload := must(reader.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
-		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
-	}, store.UploadConstraints{}))(t)
-	input := acceptance(upload, "81")
+	reader := store.New(pools[0], storage.New(pools[0]))
+	input := acceptance(scopedUploads(t, ctx, reader), "81")
 	admission := must(reader.Accept(ctx, input))(t)
 	scope := evm.Config{
 		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
@@ -250,8 +242,8 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	makeDue := func() {
 		t.Helper()
 		// Advance the persisted schedule without waiting for the worker's timers.
-		updated := must(pools[0].Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() - interval '1 second'
-			WHERE id = $1::text::uuid`, admission.ID))(t)
+		updated := must(pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() - interval '1 second'
+			WHERE caller_operation_id = $1::text::uuid`, admission.ID))(t)
 		if updated.RowsAffected() != 1 {
 			t.Fatalf("could not advance schedule for admission %s", admission.ID)
 		}
@@ -259,9 +251,9 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	assertCurrent := func(want *evm.Inclusion, ids []string) {
 		t.Helper()
 		saved := must(reader.GetAdmission(ctx, admission.ID))(t)
-		status := must(reader.StatusByHash(ctx, signed.Hash.Hex()))(t)
+		status := must(reader.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 		var assigned string
-		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce::text FROM admissions WHERE id = $1::text::uuid`, admission.ID).
+		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce::text FROM tx_requests WHERE caller_operation_id = $1::text::uuid`, admission.ID).
 			Scan(&assigned), nil)
 		if saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) ||
 			assigned != strconv.FormatUint(nonce, 10) || status.Hash != signed.Hash.Hex() {
