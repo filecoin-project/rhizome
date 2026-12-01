@@ -6,6 +6,7 @@ ignore ./extern
 
 require (
 	github.com/ethereum/go-ethereum v1.17.1
+	github.com/fergusstrange/embedded-postgres/v2 v2.0.1
 	github.com/go-logr/logr v1.4.3
 	github.com/jackc/pgx/v5 v5.9.1
 	github.com/prometheus/client_golang v1.23.2

@@ -29,7 +29,14 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 		var installed bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass(format('%I.schema_version', current_schema())) IS NOT NULL`).Scan(&installed); err != nil {
+		// Read the catalogs through the statement snapshot after acquiring the
+		// lock, rather than resolving the name through the catalog cache.
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_class c
+				JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema() AND c.relname = 'schema_version'
+			)`).Scan(&installed); err != nil {
 			return err
 		}
 		if installed {

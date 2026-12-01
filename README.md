@@ -16,7 +16,7 @@ The launcher provisions the pinned local chain, writable Skiff, and databases. F
 
 Run the normal smoke first. `bash dev/smoke.sh RUN_DIR --reorg` then rewinds the disposable chain to test Rhizome’s client-facing append and proof recovery. The rewind can orphan concurrent transactions from the pinned Curio sender and leave Curio with nonce gaps; this mode does not verify Curio-side reorg recovery.
 
-For the fast loop, run `go test ./cmd/... ./internal/...`; set `TEST_DATABASE_URL` to a scratch PostgreSQL database to include the durable-work tests.
+For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests start disposable PostgreSQL 17 automatically, without Docker. The first run downloads native binaries; later runs use the cache. Use `TEST_DATABASE_URL` with an existing scratch PostgreSQL database if running as root or if the [native runtime requirements](https://github.com/fergusstrange/embedded-postgres/blob/v2.0.1/docs/non-root.md) are not met (for example, glibc older than 2.36).
 
 The Kubernetes manifests in [`deploy/`](deploy/) install the PostgreSQL baseline separately from the two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 

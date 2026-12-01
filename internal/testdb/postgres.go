@@ -9,16 +9,20 @@ import (
 	"testing"
 	"time"
 
+	postgres "github.com/fergusstrange/embedded-postgres/v2"
+	"github.com/fergusstrange/embedded-postgres/v2/eptest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Postgres opens n pools sharing one fresh schema. Callers install their own migrations.
+// Postgres opens n pools sharing one fresh schema on a disposable instance
+// unless TEST_DATABASE_URL is set. Callers install their own migrations.
 func Postgres(t *testing.T, n int) (context.Context, []*pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
+		pg := eptest.Start(t, postgres.DefaultConfig().Version(postgres.V17).Port(0).Password(rand.Text()))
+		url = pg.ConnectionURL()
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(cancel)
