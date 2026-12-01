@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="What Rhizome demonstrated in a local Filecoin storage integration test, and what remains unproven.">
+  <title>Rhizome · Integration report</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101413;
+      --text: #edf2ef;
+      --muted: #aab9b1;
+      --line: #33423a;
+      --accent: #9de0b7;
+      --panel: #18211c;
+      font: 100%/1.6 system-ui, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    main { max-width: 52rem; margin-inline: auto; padding: 3.5rem clamp(1.25rem, 5vw, 3rem) 2rem; }
+    header { padding-bottom: 2rem; border-bottom: 1px solid var(--line); }
+    .label { color: var(--accent); font: 650 .78rem/1.5 system-ui, sans-serif; letter-spacing: .14em; text-transform: uppercase; }
+    h1 { font-size: clamp(2.4rem, 7vw, 3.8rem); line-height: 1.08; letter-spacing: -.055em; margin: .45rem 0 1rem; text-wrap: balance; }
+    h2 { font-size: 1.25rem; line-height: 1.25; margin: 0 0 .75rem; }
+    p, dd { color: var(--muted); margin: 0; }
+    header p { max-width: 56ch; font-size: 1.08rem; }
+    section { margin-top: 2rem; }
+    .flows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+    figure { margin: 0; border: 1px solid var(--line); border-radius: .55rem; padding: 1rem; }
+    figure h3 { margin: 0; font-size: 1rem; }
+    figure svg { display: block; width: 100%; max-width: 22rem; margin: .6rem auto; }
+    figcaption { color: var(--muted); font-size: .9rem; }
+    .node { fill: var(--panel); stroke: var(--line); }
+    .node-primary { stroke: var(--accent); }
+    .node-text { fill: var(--text); font-size: 15px; font-weight: 650; text-anchor: middle; }
+    .edge-text { fill: var(--muted); font-size: 13px; }
+    .edge { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+    .arrow { fill: var(--accent); }
+    dl { margin: 0; }
+    dl > div { display: grid; grid-template-columns: minmax(9rem, 1fr) 2.5fr; gap: .75rem; padding: .8rem 0; border-top: 1px solid var(--line); }
+    dt { font-weight: 650; }
+    aside { margin-top: 1.8rem; padding: 1rem 1.2rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--panel); }
+    footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: 1rem; color: var(--muted); font-size: .85rem; }
+    code { color: var(--text); }
+    @media (max-width: 34rem) {
+      main { padding-top: 2rem; }
+      dl > div { grid-template-columns: 1fr; gap: .15rem; }
+      .flows { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="label">Rhizome / Local integration report</div>
+      <h1>One upload, three verified copies.</h1>
+      <p>Rhizome is a managed storage service for Filecoin. A client uploads data once, directly to a storage provider. Rhizome coordinates the extra copies and records the storage commitments on-chain.</p>
+    </header>
+    <section aria-labelledby="flows">
+      <h2 id="flows">How the test flowed</h2>
+      <div class="flows">
+        <figure>
+          <h3>Where the bytes went</h3>
+          <svg viewBox="0 0 320 214" role="img" aria-labelledby="transfer-title transfer-desc">
+            <title id="transfer-title">Direct upload followed by two provider pulls</title>
+            <desc id="transfer-desc">Synapse uploads to Curio A. Curio B and Curio C each pull directly from Curio A.</desc>
+            <defs><marker id="transfer-arrow" viewBox="0 0 6 6" refX="6" refY="3" markerWidth="6" markerHeight="6" orient="auto"><path class="arrow" d="M0 0 6 3 0 6Z"/></marker></defs>
+            <path class="edge" marker-end="url(#transfer-arrow)" d="M160 44V86"/>
+            <path class="edge" marker-end="url(#transfer-arrow)" d="M160 128V149H78V170"/>
+            <path class="edge" marker-end="url(#transfer-arrow)" d="M160 149H242V170"/>
+            <rect class="node" x="85" y="2" width="150" height="42" rx="8"/>
+            <rect class="node node-primary" x="42" y="86" width="236" height="42" rx="8"/>
+            <rect class="node" x="14" y="170" width="128" height="42" rx="8"/>
+            <rect class="node" x="178" y="170" width="128" height="42" rx="8"/>
+            <text class="node-text" x="160" y="28">Synapse client</text>
+            <text class="edge-text" x="171" y="69">direct upload</text>
+            <text class="node-text" x="160" y="112">Curio A · upload provider</text>
+            <text class="edge-text" x="38" y="163">pull</text>
+            <text class="edge-text" x="253" y="163">pull</text>
+            <text class="node-text" x="78" y="196">Curio B</text>
+            <text class="node-text" x="242" y="196">Curio C</text>
+          </svg>
+          <figcaption>Rhizome selected the upload provider and scheduled the pulls. It did not relay the upload or replica transfers.</figcaption>
+        </figure>
+        <figure>
+          <h3>Who proved what</h3>
+          <svg viewBox="0 0 320 214" role="img" aria-labelledby="proof-title proof-desc">
+            <title id="proof-title">Separate client and provider proofs reach the Filecoin test chain</title>
+            <desc id="proof-desc">Rhizome proves the client dataset. Curio A, B and C each prove their own dataset. The test chain checks their proofs independently.</desc>
+            <defs><marker id="proof-arrow" viewBox="0 0 6 6" refX="6" refY="3" markerWidth="6" markerHeight="6" orient="auto"><path class="arrow" d="M0 0 6 3 0 6Z"/></marker></defs>
+            <path class="edge" marker-end="url(#proof-arrow)" d="M78 77V136H130V170"/>
+            <path class="edge" marker-end="url(#proof-arrow)" d="M242 77V136H190V170"/>
+            <rect class="node" x="5" y="2" width="146" height="75" rx="8"/>
+            <rect class="node" x="169" y="2" width="146" height="75" rx="8"/>
+            <rect class="node node-primary" x="65" y="170" width="190" height="42" rx="8"/>
+            <text class="node-text" x="78" y="30">Rhizome</text>
+            <text class="edge-text" text-anchor="middle" x="78" y="53">Client dataset</text>
+            <text class="node-text" x="242" y="30">Curio A, B &amp; C</text>
+            <text class="edge-text" text-anchor="middle" x="242" y="53">Own dataset each</text>
+            <text class="edge-text" x="88" y="111">1 proof</text>
+            <text class="edge-text" text-anchor="end" x="232" y="111">3 proofs</text>
+            <text class="node-text" x="160" y="196">Filecoin test chain</text>
+          </svg>
+          <figcaption>The client’s storage commitment and the providers’ storage commitments were separate.</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section aria-labelledby="verified">
+      <h2 id="verified">What passed</h2>
+      <dl>
+        <div><dt>Upload and append</dt><dd>A Synapse client streamed two test pieces to one Curio provider. Rhizome created the client’s dataset with the first piece and added the second to the same dataset.</dd></div>
+        <div><dt>Initial replication</dt><dd>Two other Curio providers pulled the pieces directly from the upload provider. All three committed both pieces on-chain and returned bytes identical to the originals.</dd></div>
+        <div><dt>Proofs of possession</dt><dd>The test chain accepted four proofs: one from Rhizome for the client’s dataset and one from each Curio provider for its own dataset.</dd></div>
+        <div><dt>Safe retries</dt><dd>Resending the original signed requests returned the original transaction hashes and left the stored placements unchanged.</dd></div>
+        <div><dt>Chain reorganization</dt><dd>In a separate run before removing direct Skiff database access, Rhizome recovered an append on a new branch using the original transaction hash and nonce. A subsequent client proof passed.</dd></div>
+      </dl>
+    </section>
+    <aside aria-labelledby="limits">
+      <h2 id="limits">What this does not prove</h2>
+      <p>This was a local test with two small pieces, not a production deployment. Initial replication works; automatic replacement of a lost copy is not yet available end to end. The smoke used native Curio uploads, not tus, and did not verify long-term staging retention or production-scale proving.</p>
+    </aside>
+    <footer>Latest smoke and replay: a restored fvm-anvil checkpoint, Synapse, Rhizome, and three Curio Skiff processes. Rhizome talked to Skiff over HTTP only. Code revision <code>8a31327e6d</code>.</footer>
+  </main>
+</body>
+</html>
