@@ -21,6 +21,55 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
+func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, db.Migrate(ctx, pools[0]), nil)
+	acceptor := store.New(pools[0])
+	upload := must(acceptor.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
+		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
+	}, store.UploadConstraints{}))(t)
+	input := acceptance(upload, "81")
+	input.Call.Value = "7"
+	admission := must(acceptor.Accept(ctx, input))(t)
+	pools[0].Close()
+
+	const nonce = uint64(42)
+	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
+	chain := &takeoverChain{
+		t: t, want: []string{"sender nonce", "sign", "broadcast"}, nonce: nonce,
+		sign: func(assigned uint64, data []byte, value *big.Int, gas uint64) evm.Signed {
+			if assigned != nonce || !bytes.Equal(data, input.Call.Data) || value.String() != input.Call.Value || gas != input.Call.GasLimit {
+				t.Fatalf("signed wrong call: nonce=%d calldata=%x value=%s gas=%d", assigned, data, value, gas)
+			}
+			return signed
+		},
+		broadcast: func(_ context.Context, raw []byte) error {
+			if !bytes.Equal(raw, signed.Raw) {
+				t.Fatalf("broadcast bytes = %x, want %x", raw, signed.Raw)
+			}
+			return nil
+		},
+	}
+	scope := evm.Config{
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+
+	// No request, operation ID, or wake is handed to the fresh worker.
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+	chain.requireDone()
+
+	reader := store.New(pools[1])
+	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
+	if saved.State != store.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
+		t.Fatalf("original admission %s did not publish the submitted hash %s: state=%s signed=%+v",
+			admission.ID, signed.Hash, saved.State, saved.Signed)
+	}
+}
+
 func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, db.Migrate(ctx, pools[0]), nil)
@@ -130,10 +179,138 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	}
 }
 
+func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, db.Migrate(ctx, pools[0]), nil)
+	reader := store.New(pools[0])
+	upload := must(reader.CreateUpload(ctx, "alice", "provider-A", store.ProviderRoute{
+		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public",
+	}, store.UploadConstraints{}))(t)
+	input := acceptance(upload, "81")
+	admission := must(reader.Accept(ctx, input))(t)
+	scope := evm.Config{
+		ChainID: big.NewInt(314159), Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+
+	const nonce = uint64(42)
+	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
+	orphan := evm.Inclusion{
+		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
+		Success: true, DataSetID: big.NewInt(21), PieceIDs: []*big.Int{big.NewInt(502), big.NewInt(500), big.NewInt(501)},
+		Raw: []byte("orphaned inclusion"),
+	}
+	reincluded := evm.Inclusion{
+		BlockHash: common.HexToHash("0x" + strings.Repeat("2", 64)), BlockNumber: 101,
+		Success: true, DataSetID: big.NewInt(21), PieceIDs: []*big.Int{big.NewInt(602), big.NewInt(600), big.NewInt(601)},
+		Raw: []byte("canonical inclusion"),
+	}
+	var mined *evm.Inclusion
+	chain := &takeoverChain{
+		t: t, nonce: nonce,
+		sign: func(assigned uint64, _ []byte, _ *big.Int, _ uint64) evm.Signed {
+			if assigned != nonce {
+				t.Fatalf("signing nonce = %d, want %d", assigned, nonce)
+			}
+			return signed
+		},
+		broadcast: func(_ context.Context, raw []byte) error {
+			if !bytes.Equal(raw, signed.Raw) {
+				t.Fatalf("broadcast bytes = %x, want %x", raw, signed.Raw)
+			}
+			return nil
+		},
+		receipt: func(_ context.Context, hash common.Hash, _ []byte, _ *big.Int) *evm.Inclusion {
+			if hash != signed.Hash {
+				t.Fatalf("receipt lookup hash = %s, want %s", hash, signed.Hash)
+			}
+			return mined
+		},
+		canonical: func(number uint64, hash common.Hash) bool {
+			want := &orphan
+			if mined != nil {
+				want = mined
+			}
+			if number != want.BlockNumber || hash != want.BlockHash {
+				t.Fatalf("canonical check for block %d (%s), want %d (%s)", number, hash, want.BlockNumber, want.BlockHash)
+			}
+			return mined != nil
+		},
+	}
+	initial := txmanager.New(txmanager.NewStore(pools[0]), chain, scope, obs, logger)
+	recovery := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger)
+	reconcile := func(worker *txmanager.Worker, calls ...string) {
+		t.Helper()
+		chain.want = calls
+		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+		chain.requireDone()
+	}
+	makeDue := func() {
+		t.Helper()
+		// Advance the persisted schedule without waiting for the worker's timers.
+		updated := must(pools[0].Exec(ctx, `UPDATE admissions SET due_at = clock_timestamp() - interval '1 second'
+			WHERE id = $1::text::uuid`, admission.ID))(t)
+		if updated.RowsAffected() != 1 {
+			t.Fatalf("could not advance schedule for admission %s", admission.ID)
+		}
+	}
+	assertCurrent := func(want *evm.Inclusion, ids []string) {
+		t.Helper()
+		saved := must(reader.GetAdmission(ctx, admission.ID))(t)
+		status := must(reader.StatusByHash(ctx, signed.Hash.Hex()))(t)
+		var assigned string
+		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce::text FROM admissions WHERE id = $1::text::uuid`, admission.ID).
+			Scan(&assigned), nil)
+		if saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) ||
+			assigned != strconv.FormatUint(nonce, 10) || status.Hash != signed.Hash.Hex() {
+			t.Fatalf("transaction identity changed: signed=%+v nonce=%q status=%+v", saved.Signed, assigned, status)
+		}
+		if want == nil {
+			if saved.State != store.StateSubmitted || saved.Receipt != nil || status.Success != nil ||
+				status.DatasetID != input.DatasetID || len(status.PieceIDs) != 0 {
+				t.Fatalf("orphaned outcome still current: state=%s receipt=%+v status=%+v", saved.State, saved.Receipt, status)
+			}
+			return
+		}
+		if saved.State != store.StateConfirmed || saved.Receipt == nil ||
+			saved.Receipt.BlockHash != want.BlockHash.Hex() || saved.Receipt.BlockNumber != want.BlockNumber ||
+			!bytes.Equal(saved.Receipt.Raw, want.Raw) || status.Success == nil || !*status.Success ||
+			status.DatasetID != input.DatasetID || !slices.Equal(status.PieceIDs, ids) {
+			t.Fatalf("inclusion at block %d not published: state=%s receipt=%+v status=%+v",
+				want.BlockNumber, saved.State, saved.Receipt, status)
+		}
+	}
+
+	reconcile(initial, "sender nonce", "sign", "broadcast")
+	mined = &orphan
+	makeDue()
+	reconcile(initial, "receipt")
+	assertCurrent(&orphan, []string{"502", "500", "501"})
+
+	mined = nil
+	makeDue()
+	reconcile(recovery, "canonical")
+	assertCurrent(nil, nil)
+	// Clearing the receipt makes the saved transaction immediately due.
+	reconcile(recovery, "receipt", "broadcast")
+	assertCurrent(nil, nil)
+
+	mined = &reincluded
+	makeDue()
+	reconcile(recovery, "receipt")
+	assertCurrent(&reincluded, []string{"602", "600", "601"})
+	makeDue()
+	reconcile(recovery, "canonical")
+	assertCurrent(&reincluded, []string{"602", "600", "601"})
+}
+
 type takeoverChain struct {
 	t         *testing.T
 	want      []string
 	nonce     uint64
+	canonical func(uint64, common.Hash) bool
 	sign      func(uint64, []byte, *big.Int, uint64) evm.Signed
 	broadcast func(context.Context, []byte) error
 	receipt   func(context.Context, common.Hash, []byte, *big.Int) *evm.Inclusion
@@ -154,9 +331,9 @@ func (c *takeoverChain) requireDone() {
 	}
 }
 
-func (c *takeoverChain) Canonical(context.Context, uint64, common.Hash) (bool, error) {
+func (c *takeoverChain) Canonical(_ context.Context, number uint64, hash common.Hash) (bool, error) {
 	c.step("canonical")
-	return false, nil
+	return c.canonical(number, hash), nil
 }
 
 func (c *takeoverChain) SenderNonce(context.Context) (uint64, error) {

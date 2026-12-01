@@ -18,6 +18,12 @@ Run the normal smoke first. `bash dev/smoke.sh RUN_DIR --reorg` then rewinds the
 
 For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests start disposable PostgreSQL 17 automatically, without Docker. The first run downloads native binaries; later runs use the cache. Use `TEST_DATABASE_URL` with an existing scratch PostgreSQL database if running as root or if the [native runtime requirements](https://github.com/fergusstrange/embedded-postgres/blob/v2.0.1/docs/non-root.md) are not met (for example, glibc older than 2.36).
 
+Run the same focused durable-work tests as CI with embedded PostgreSQL:
+
+```sh
+env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)' ./internal/db ./internal/store ./internal/txmanager ./internal/fulfillmentstore ./internal/fulfillment
+```
+
 The Kubernetes manifests in [`deploy/`](deploy/) install the PostgreSQL baseline separately from the two service replicas. Supply an image, external PostgreSQL, the disposable stack's endpoint configuration, and an external signer implementing the [signer RPC](internal/signerwire/wire.go). The private admin port exposes `/livez`, `/readyz`, and `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
 
 Rhizome installs one PostgreSQL baseline in the configured schema. If reusing an external PostgreSQL instance from an earlier spike revision, point Rhizome at a fresh dev database before running `rhizome migrate`; the spike does not upgrade existing databases in place.
