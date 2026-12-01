@@ -57,7 +57,7 @@ func TestSignerScopeDiagnostics(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{"different scope", http.StatusOK, `"result":{"chainId":"0x1"}`, "signer scope check failed (check signer availability and configuration)"},
+		{"different scope", http.StatusOK, `"result":[{"chainId":"0x1"}]`, "signer scope check failed (check signer availability and configuration)"},
 		{"HTTP failure", http.StatusUnauthorized, `private response text`, "signer scope check failed (check signer availability and configuration): HTTP status 401"},
 		{"RPC failure", http.StatusOK, `"error":{"code":-32601,"message":"private response text","data":"private signed payload"}`, "signer scope check failed (check signer availability and configuration): JSON-RPC code -32601"},
 	} {

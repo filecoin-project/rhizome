@@ -28,9 +28,10 @@ const (
 )
 
 type Config struct {
-	Sender, Verifier, FWSS, CurioPayee common.Address
-	CleanupDepositWei, MaxProofFeeWei  string // decimal attoFIL
-	Chain                              *rpc.Client
+	Sender, Verifier, FWSS            common.Address
+	CurioPayees                       []common.Address
+	CleanupDepositWei, MaxProofFeeWei string // decimal attoFIL
+	Chain                             *rpc.Client
 }
 
 // New returns a disposable devnet signer restricted to the configured verifier
@@ -46,8 +47,15 @@ func New(privateKey string, cfg Config) (http.Handler, error) {
 	if cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) {
 		return nil, errors.New("devnet PDP and FWSS addresses must not be zero")
 	}
-	if cfg.CurioPayee == (common.Address{}) || cfg.Chain == nil {
-		return nil, errors.New("devnet Curio payee and chain RPC are required")
+	if len(cfg.CurioPayees) == 0 || cfg.Chain == nil {
+		return nil, errors.New("devnet Curio payees and chain RPC are required")
+	}
+	payees := make(map[common.Address]struct{}, len(cfg.CurioPayees))
+	for _, payee := range cfg.CurioPayees {
+		if payee == (common.Address{}) {
+			return nil, errors.New("devnet Curio payee must not be zero")
+		}
+		payees[payee] = struct{}{}
 	}
 	deposit, ok := new(big.Int).SetString(cfg.CleanupDepositWei, 10)
 	if !ok || deposit.Sign() <= 0 || deposit.BitLen() > 256 {
@@ -69,7 +77,8 @@ func New(privateKey string, cfg Config) (http.Handler, error) {
 		fwssWord:       common.BytesToHash(cfg.FWSS[:]),
 		cleanupDeposit: deposit,
 		maxProofFee:    maxProofFee,
-		scope:          signerwire.Scope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: cfg.CurioPayee},
+		scope:          signerwire.Scope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayees: append([]common.Address(nil), cfg.CurioPayees...)},
+		payees:         payees,
 	}, nil
 }
 
@@ -80,6 +89,7 @@ type handler struct {
 	domain         common.Hash
 	fwssWord       common.Hash
 	scope          signerwire.Scope
+	payees         map[common.Address]struct{}
 	cleanupDeposit *big.Int
 	maxProofFee    *big.Int
 }
@@ -150,11 +160,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res.ID = req.ID
 		switch req.Method {
 		case signerwire.SignMethod, signerwire.SignCreateDataSetMethod, signerwire.SignAddPiecesMethod:
+			var args []json.RawMessage
+			var scope signerwire.SigningScope
+			if json.Unmarshal(req.Params, &args) != nil || len(args) < 1 ||
+				json.Unmarshal(args[0], &scope) != nil || !h.permitsScope(scope) {
+				res.Error = &rpcError{-32602, "signing scope is not configured"}
+				break
+			}
+			params, _ := json.Marshal(args[1:])
 			var signed string
 			if req.Method == signerwire.SignMethod {
-				signed, res.Error = h.sign(r.Context(), req.Params)
+				signed, res.Error = h.sign(r.Context(), params)
 			} else {
-				signed, res.Error = h.signAuthorization(r.Context(), req.Method, req.Params)
+				signed, res.Error = h.signAuthorization(r.Context(), req.Method, params, scope.CurioPayee)
 			}
 			if res.Error == nil {
 				res.Result = signed
@@ -164,7 +182,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(req.Params) != 0 && (json.Unmarshal(req.Params, &params) != nil || len(params) != 0) {
 				res.Error = &rpcError{-32602, "expected no parameters"}
 			} else {
-				res.Result = h.scope
+				res.Result = []signerwire.Scope{h.scope}
 			}
 		default:
 			res.Error = &rpcError{-32601, "method not found"}
@@ -172,6 +190,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (h *handler) permitsScope(scope signerwire.SigningScope) bool {
+	return scope.ChainID == h.scope.ChainID && scope.Sender == h.scope.Sender &&
+		scope.Verifier == h.scope.Verifier && scope.FWSS == h.scope.FWSS &&
+		(scope.CurioPayee == nil || h.permitsPayee(*scope.CurioPayee))
 }
 
 func validID(id json.RawMessage) bool {

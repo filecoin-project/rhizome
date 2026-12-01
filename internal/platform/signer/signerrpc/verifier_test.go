@@ -20,7 +20,7 @@ import (
 
 func TestSignVerifierProofAndCancellation(t *testing.T) {
 	h, cfg := newTestSigner(t)
-	signer := dialTestSigner(t, h)
+	signer := dialTestSigner(t, h, cfg)
 	pdp := contractevents.PDP
 	proofs := []contractevents.IPDPTypesProof{
 		{Leaf: [32]byte{1}, Proof: [][32]byte{{2}, {3}}},
@@ -89,7 +89,7 @@ func TestSignVerifierProofAndCancellation(t *testing.T) {
 	}
 }
 
-func dialTestSigner(t *testing.T, h http.Handler) *signer.Client {
+func dialTestSigner(t *testing.T, h http.Handler, cfg Config) *signer.Client {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
@@ -98,7 +98,7 @@ func dialTestSigner(t *testing.T, h http.Handler) *signer.Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	return client
+	return client.Bind(signer.Scope{ChainID: big.NewInt(DevnetChainID), Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: &cfg.CurioPayees[0]})
 }
 
 func requireRPCError(t *testing.T, err error, code int) {
@@ -163,7 +163,10 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 					res.Result = hexutil.Bytes(data[:32])
 				}
 			case call.To == cfg.FWSS && bytes.Equal(call.Data[:4], fwss["getDataSet"].ID):
-				payer, payee := cfg.Sender, cfg.CurioPayee
+				payer, payee := cfg.Sender, cfg.CurioPayees[0]
+				if id == 14 {
+					payee = cfg.CurioPayees[1]
+				}
 				if id == 8 {
 					payee = other
 				}

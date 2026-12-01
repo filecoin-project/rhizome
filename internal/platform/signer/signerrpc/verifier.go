@@ -46,12 +46,12 @@ func (h *handler) checkTransactionCall(ctx context.Context, tx *types.Transactio
 				if len(data) == 4+4*32 && tx.Value().Sign() == 0 {
 					epoch, ok := wordUint64(data[36:68])
 					if ok && epoch != 0 && common.Hash(data[68:100]) == uintWord(96) && common.Hash(data[100:132]) == (common.Hash{}) {
-						return h.checkDataset(ctx, dataSetID, nil)
+						return h.checkDataset(ctx, dataSetID, nil, nil)
 					}
 				}
 			case proveSelector:
 				if tx.Value().Cmp(h.maxProofFee) <= 0 && canonicalProofs(data[36:]) {
-					return h.checkDataset(ctx, dataSetID, nil)
+					return h.checkDataset(ctx, dataSetID, nil, nil)
 				}
 			case cancelSelector:
 				// A possibly escaped proof may need its nonce consumed after the dataset
@@ -103,7 +103,7 @@ func wordUint64(word []byte) (uint64, bool) {
 // Backend admission supplies the finalized creation; this independent latest
 // canonical view checks the route again at signing time. Proving sends use
 // the same verifier/listener scope but require the signer to own the dataset.
-func (h *handler) checkDataset(ctx context.Context, id uint64, clientID *hexutil.Big) *rpcError {
+func (h *handler) checkDataset(ctx context.Context, id uint64, clientID *hexutil.Big, payee *common.Address) *rpcError {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var block struct {
@@ -139,7 +139,7 @@ func (h *handler) checkDataset(ctx context.Context, id uint64, clientID *hexutil
 	if err != nil {
 		return &rpcError{-32603, "could not read the backend FWSS dataset route"}
 	}
-	if info.PdpRailId.Sign() == 0 || info.Payer != h.scope.Sender || info.Payee != h.scope.CurioPayee ||
+	if info.PdpRailId.Sign() == 0 || info.Payer != h.scope.Sender || info.Payee != *payee ||
 		info.ClientDataSetId.Cmp((*big.Int)(clientID)) != 0 || info.DataSetId.Cmp(dataset) != 0 {
 		return &rpcError{-32602, "backend dataset is outside the configured payer and payee route"}
 	}

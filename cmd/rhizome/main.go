@@ -110,7 +110,8 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return err
 	}
 	defer signer.Close()
-	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, signer)
+	clientSigner := signer.Bind(signerScope(cfg))
+	chain, err := evm.Dial(startup, cfg.rpcURL, cfg.chain, clientSigner)
 	if err != nil {
 		return diagnostic("could not verify client chain", err)
 	}
@@ -148,7 +149,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	})
 	admissions := clientservice.NewStore(pool, transactions, storageDB)
 	workDB := proving.NewStore(pool)
-	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg)
+	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg, signer)
 	defer closeProviders()
 	if err != nil {
 		return err
@@ -172,13 +173,17 @@ func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
 	if err != nil {
 		return nil, diagnostic("could not initialize signer connection", err)
 	}
-	if err := client.CheckScope(ctx, signer.Scope{
-		ChainID: cfg.chain.ChainID, Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
-	}); err != nil {
+	if err := client.CheckScope(ctx, signerScope(cfg)); err != nil {
 		client.Close()
 		return nil, diagnostic("signer scope check failed (check signer availability and configuration)", err)
 	}
 	return client, nil
+}
+
+func signerScope(cfg config) signer.Scope {
+	return signer.Scope{
+		ChainID: cfg.chain.ChainID, Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
+	}
 }
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,

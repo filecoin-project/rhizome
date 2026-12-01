@@ -16,7 +16,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/storage/curio"
 )
 
-func configureProviders(ctx context.Context, cfg config) (storage.Config, clientservice.Config, func(), error) {
+func configureProviders(ctx context.Context, cfg config, signerClient *signer.Client) (storage.Config, clientservice.Config, func(), error) {
 	binding := cfg.backend.binding()
 	back := storage.Config{Binding: binding}
 	client := clientservice.Config{Chain: cfg.chain, Client: cfg.client, GrantTTL: 15 * time.Minute, MinimumRetention: 30 * time.Minute}
@@ -51,19 +51,15 @@ func configureProviders(ctx context.Context, cfg config) (storage.Config, client
 			ID: id, CreationURL: p.CreationURL, Audience: p.Audience, MaxSize: p.MaxSize,
 			Route: clientservice.ProviderRoute{ServiceURL: p.PDPURL, RetrievalURL: p.RetrievalURL},
 		}}
-		signerClient, err := signer.Dial(ctx, p.SignerURL)
-		if err != nil {
-			return back, client, closeAll, diagnostic("could not dial backend signer", err)
-		}
-		closers = append(closers, signerClient.Close)
 		adapterConfig := commitment.Config{RPCURL: cfg.backend.RPCURL, ServiceURL: p.PDPURL, ChainID: chainID,
 			FWSS: common.HexToAddress(binding.FWSS), Verifier: common.HexToAddress(binding.Verifier),
 			Payer: common.HexToAddress(binding.Payer), Payee: common.HexToAddress(p.Payee), Depth: cfg.backend.CreationDepth}
-		if err := signerClient.CheckScope(ctx, signer.Scope{ChainID: adapterConfig.ChainID, FWSS: adapterConfig.FWSS,
-			Verifier: adapterConfig.Verifier, Sender: adapterConfig.Payer, CurioPayee: &adapterConfig.Payee}); err != nil {
+		scope := signer.Scope{ChainID: adapterConfig.ChainID, FWSS: adapterConfig.FWSS,
+			Verifier: adapterConfig.Verifier, Sender: adapterConfig.Payer, CurioPayee: &adapterConfig.Payee}
+		if err := signerClient.CheckScope(ctx, scope); err != nil {
 			return back, client, closeAll, diagnostic("backend signer scope check failed", err)
 		}
-		adapter, err := commitment.Open(ctx, adapterConfig, signerClient)
+		adapter, err := commitment.Open(ctx, adapterConfig, signerClient.Bind(scope))
 		if err != nil {
 			return back, client, closeAll, diagnostic("could not open backend adapter", err)
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
+	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 )
 
@@ -37,11 +38,15 @@ func TestSignTransaction(t *testing.T) {
 
 	chain := hexutil.EncodeUint64(31415926)
 	signer := types.NewLondonSigner(big.NewInt(31415926))
+	scopeJSON, err := json.Marshal(testSigningScope(cfg, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var signedTx *types.Transaction
 	for _, valid := range []types.DynamicFeeTx{dynamic, combined} {
 		unsigned := types.NewTx(&valid)
 		txJSON := encodeTx(t, unsigned)
-		res := invoke(t, h, `{"jsonrpc":"2.0","id":"sign-17","method":"rhizome_signTransaction","params":["`+txJSON+`","`+chain+`"]}`)
+		res := invoke(t, h, `{"jsonrpc":"2.0","id":"sign-17","method":"rhizome_signTransaction","params":[`+string(scopeJSON)+`,"`+txJSON+`","`+chain+`"]}`)
 		if res.Error != nil || string(res.ID) != `"sign-17"` || res.Version != "2.0" {
 			t.Fatalf("unexpected RPC response: version=%q id=%s error=%+v", res.Version, res.ID, res.Error)
 		}
@@ -104,7 +109,7 @@ func TestSignTransaction(t *testing.T) {
 		{"legacy input", legacy, chain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res := invoke(t, h, `{"jsonrpc":"2.0","id":1,"method":"rhizome_signTransaction","params":["`+encodeTx(t, tc.tx)+`","`+tc.chain+`"]}`)
+			res := invoke(t, h, `{"jsonrpc":"2.0","id":1,"method":"rhizome_signTransaction","params":[`+string(scopeJSON)+`,"`+encodeTx(t, tc.tx)+`","`+tc.chain+`"]}`)
 			if res.Result != nil || res.Error == nil || res.Error.Code != -32602 {
 				t.Fatalf("expected rejected signing request, got %+v", res)
 			}
@@ -122,7 +127,11 @@ func TestSignerClientRejectsMisconfiguredScope(t *testing.T) {
 	}
 	defer client.Close()
 	scope := signer.Scope{ChainID: big.NewInt(DevnetChainID), Sender: allowed.Sender, Verifier: allowed.Verifier,
-		FWSS: allowed.FWSS, CurioPayee: &allowed.CurioPayee}
+		FWSS: allowed.FWSS, CurioPayee: &allowed.CurioPayees[0]}
+	if err := client.CheckScope(t.Context(), scope); err != nil {
+		t.Fatal(err)
+	}
+	scope.CurioPayee = &allowed.CurioPayees[1]
 	if err := client.CheckScope(t.Context(), scope); err != nil {
 		t.Fatal(err)
 	}
@@ -130,10 +139,59 @@ func TestSignerClientRejectsMisconfiguredScope(t *testing.T) {
 	if err := client.CheckScope(t.Context(), scope); err == nil {
 		t.Fatal("service would start with a signer configured for another Curio payee")
 	}
-	scope.CurioPayee = &allowed.CurioPayee
+	scope.CurioPayee = &allowed.CurioPayees[0]
 	scope.Verifier = common.HexToAddress("0x1235")
 	if err := client.CheckScope(t.Context(), scope); err == nil {
 		t.Fatal("service would start with a signer configured for another verifier")
+	}
+}
+
+func TestSigningRejectsOtherScopes(t *testing.T) {
+	h, cfg := newTestSigner(t)
+	client := dialTestSigner(t, h, cfg)
+	base := signer.Scope{ChainID: big.NewInt(DevnetChainID), Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: &cfg.CurioPayees[0]}
+	other := common.HexToAddress("0xbad1")
+	for _, change := range []func(*signer.Scope){
+		func(s *signer.Scope) { s.ChainID = big.NewInt(1) },
+		func(s *signer.Scope) { s.Sender = other },
+		func(s *signer.Scope) { s.Verifier = other },
+		func(s *signer.Scope) { s.FWSS = other },
+		func(s *signer.Scope) { s.CurioPayee = &other },
+		func(s *signer.Scope) { s.CurioPayee = nil },
+	} {
+		scope := base
+		change(&scope)
+		_, err := client.Bind(scope).SignCreateDataSet(t.Context(), signerwire.CreateDataSet{
+			Payer: cfg.Sender, Payee: cfg.CurioPayees[0], ClientDataSetID: testID(91),
+		})
+		requireRPCError(t, err, -32602)
+	}
+}
+
+func TestSignerClientChecksCompleteScopeAcrossDeployments(t *testing.T) {
+	first := signerwire.Scope{ChainID: 1, Sender: common.HexToAddress("0x1"), Verifier: common.HexToAddress("0x2"), FWSS: common.HexToAddress("0x3"), CurioPayees: []common.Address{common.HexToAddress("0x4")}}
+	second := signerwire.Scope{ChainID: 2, Sender: common.HexToAddress("0x5"), Verifier: common.HexToAddress("0x6"), FWSS: common.HexToAddress("0x7"), CurioPayees: []common.Address{common.HexToAddress("0x8")}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(response{Version: "2.0", ID: req.ID, Result: []signerwire.Scope{first, second}})
+	}))
+	defer server.Close()
+	client, err := signer.Dial(t.Context(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	scope := signer.Scope{ChainID: big.NewInt(2), Sender: second.Sender, Verifier: second.Verifier, FWSS: second.FWSS, CurioPayee: &second.CurioPayees[0]}
+	if err := client.CheckScope(t.Context(), scope); err != nil {
+		t.Fatal(err)
+	}
+	scope.CurioPayee = &first.CurioPayees[0]
+	if err := client.CheckScope(t.Context(), scope); err == nil {
+		t.Fatal("accepted a payee from a different deployment")
 	}
 }
 
@@ -159,7 +217,7 @@ func newTestSigner(t *testing.T) (http.Handler, Config) {
 		Sender:            common.HexToAddress("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"),
 		Verifier:          common.HexToAddress("0x1234"),
 		FWSS:              common.HexToAddress("0x9abc"),
-		CurioPayee:        common.HexToAddress("0xcafe"),
+		CurioPayees:       []common.Address{common.HexToAddress("0xcafe"), common.HexToAddress("0xcaff")},
 		CleanupDepositWei: "100000000000000000",
 		MaxProofFeeWei:    "5000",
 	}
@@ -169,6 +227,10 @@ func newTestSigner(t *testing.T) (http.Handler, Config) {
 		t.Fatal(err)
 	}
 	return h, cfg
+}
+
+func testSigningScope(cfg Config, payee *common.Address) signerwire.SigningScope {
+	return signerwire.SigningScope{ChainID: DevnetChainID, Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: payee}
 }
 
 func addPiecesData(dataset int64, listener common.Address) []byte {

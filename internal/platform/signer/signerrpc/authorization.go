@@ -38,13 +38,16 @@ func hashMetadata(entries []signerwire.MetadataEntry) common.Hash {
 	return fwsshash.Metadata(len(entries), func(i int) (string, string) { return entries[i].Key, entries[i].Value })
 }
 
-func (h *handler) signAuthorization(ctx context.Context, method string, params json.RawMessage) (string, *rpcError) {
+func (h *handler) signAuthorization(ctx context.Context, method string, params json.RawMessage, payee *common.Address) (string, *rpcError) {
+	if payee == nil {
+		return "", &rpcError{-32602, "backend signing scope requires a payee"}
+	}
 	var structure common.Hash
 	switch method {
 	case signerwire.SignCreateDataSetMethod:
 		var req signerwire.CreateDataSet
 		budget := maxMetadataBytes
-		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender || req.Payee != h.scope.CurioPayee ||
+		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender || req.Payee != *payee ||
 			!validAuthorizationID(req.ClientDataSetID) || !validMetadata(req.Metadata, maxMetadataEntries, &budget) {
 			return "", &rpcError{-32602, "create authorization outside configured scope or limits"}
 		}
@@ -55,7 +58,7 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 			!validAuthorizationID(req.DataSetID) || !req.DataSetID.ToInt().IsUint64() || !validAdd(req) {
 			return "", &rpcError{-32602, "add authorization outside configured scope or limits"}
 		}
-		if err := h.checkDataset(ctx, req.DataSetID.ToInt().Uint64(), req.ClientDataSetID); err != nil {
+		if err := h.checkDataset(ctx, req.DataSetID.ToInt().Uint64(), req.ClientDataSetID, payee); err != nil {
 			return "", err
 		}
 		structure = addHash(req)
@@ -69,6 +72,11 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 	}
 	signature[crypto.RecoveryIDOffset] += 27
 	return hexutil.Encode(signature), nil
+}
+
+func (h *handler) permitsPayee(payee common.Address) bool {
+	_, ok := h.payees[payee]
+	return ok
 }
 
 func decodeAuthorization(params json.RawMessage, dst any) bool {

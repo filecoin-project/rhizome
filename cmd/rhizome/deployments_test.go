@@ -47,3 +47,14 @@ func TestCheckNetworkRejectsSameChainIDDifferentGenesis(t *testing.T) {
 		t.Fatal("accepted different chain ID with the configured genesis")
 	}
 }
+
+func TestLoadProvidersWithoutSignerEndpoint(t *testing.T) {
+	t.Setenv("RHIZOME_PROVIDERS", `[{"ID":"sp1","Audience":"sp1","Payee":"0x1111111111111111111111111111111111111111","PDPURL":"https://sp.example/pdp","RetrievalURL":"https://sp.example/retrieve","RefreshURL":"https://sp.example/refresh","PullURL":"https://sp.example/pull","PullStatusURL":"https://sp.example/status"}]`)
+	providers, err := loadProviders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(providers) != 1 || providers[0].ID != "sp1" {
+		t.Fatalf("unexpected providers: %+v", providers)
+	}
+}

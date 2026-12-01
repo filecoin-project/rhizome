@@ -14,11 +14,20 @@ const (
 )
 
 type Scope struct {
-	ChainID    hexutil.Uint64 `json:"chainId"`
-	Sender     common.Address `json:"sender"`
-	Verifier   common.Address `json:"verifier"`
-	FWSS       common.Address `json:"fwss"`
-	CurioPayee common.Address `json:"curioPayee"`
+	ChainID     hexutil.Uint64   `json:"chainId"`
+	Sender      common.Address   `json:"sender"`
+	Verifier    common.Address   `json:"verifier"`
+	FWSS        common.Address   `json:"fwss"`
+	CurioPayees []common.Address `json:"curioPayees"`
+}
+
+// SigningScope identifies the authority and domain for an individual request.
+type SigningScope struct {
+	ChainID    hexutil.Uint64  `json:"chainId"`
+	Sender     common.Address  `json:"sender"`
+	Verifier   common.Address  `json:"verifier"`
+	FWSS       common.Address  `json:"fwss"`
+	CurioPayee *common.Address `json:"curioPayee,omitempty"`
 }
 
 type MetadataEntry struct {

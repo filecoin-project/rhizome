@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,9 +52,13 @@ func run(ctx context.Context) error {
 	if !common.IsHexAddress(fwss) {
 		return errors.New("RHIZOME_FWSS_ADDRESS must be an EVM address")
 	}
-	curioPayee := os.Getenv("RHIZOME_CURIO_PAYEE_ADDRESS")
-	if !common.IsHexAddress(curioPayee) {
-		return errors.New("RHIZOME_CURIO_PAYEE_ADDRESS must be an EVM address")
+	var curioPayees []common.Address
+	for _, payee := range strings.Split(os.Getenv("RHIZOME_CURIO_PAYEE_ADDRESSES"), ",") {
+		payee = strings.TrimSpace(payee)
+		if !common.IsHexAddress(payee) || common.HexToAddress(payee) == (common.Address{}) {
+			return errors.New("RHIZOME_CURIO_PAYEE_ADDRESSES must contain nonzero EVM addresses separated by commas")
+		}
+		curioPayees = append(curioPayees, common.HexToAddress(payee))
 	}
 	addr, err := listenAddress(os.Getenv("RHIZOME_SIGNER_ADDR"))
 	if err != nil {
@@ -72,7 +77,7 @@ func run(ctx context.Context) error {
 		Sender:            common.HexToAddress(sender),
 		Verifier:          common.HexToAddress(verifier),
 		FWSS:              common.HexToAddress(fwss),
-		CurioPayee:        common.HexToAddress(curioPayee),
+		CurioPayees:       curioPayees,
 		CleanupDepositWei: deposit,
 		MaxProofFeeWei:    os.Getenv("RHIZOME_SIGNER_MAX_PROOF_FEE_WEI"),
 		Chain:             chain,

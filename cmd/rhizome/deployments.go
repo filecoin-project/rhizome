@@ -43,7 +43,7 @@ func (c config) deployments() (client, backend chainevidence.Deployment) {
 }
 
 type providerConfig struct {
-	ID, Audience, Payee, SignerURL          string
+	ID, Audience, Payee                     string
 	PDPURL, RetrievalURL, CreationURL       string
 	RefreshURL, PullURL, PullStatusURL      string
 	MaxSize                                 uint64
@@ -85,8 +85,8 @@ func loadProviders() ([]providerConfig, error) {
 	}
 	seen := make(map[string]bool, len(providers))
 	for _, p := range providers {
-		if p.ID == "" || seen[p.ID] || !validAddress(p.Payee) || p.Audience == "" || !validURL(p.SignerURL, false) {
-			return nil, errors.New("provider requires unique ID, payee, audience and signer endpoint")
+		if p.ID == "" || seen[p.ID] || !validAddress(p.Payee) || p.Audience == "" {
+			return nil, errors.New("provider requires unique ID, payee and audience")
 		}
 		seen[p.ID] = true
 		for _, endpoint := range []string{p.PDPURL, p.RetrievalURL, p.RefreshURL, p.PullURL, p.PullStatusURL} {

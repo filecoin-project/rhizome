@@ -12,16 +12,17 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
+	"github.com/filecoin-project/rhizome/internal/platform/signer"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 )
 
 func TestSignBackendAuthorization(t *testing.T) {
 	h, cfg := newTestSigner(t)
-	signer := dialTestSigner(t, h)
+	signerClient := dialTestSigner(t, h, cfg)
 	first := testPiece(0x11)
 	second := testPiece(0x22)
 	create := signerwire.CreateDataSet{
-		Payer: cfg.Sender, Payee: cfg.CurioPayee, ClientDataSetID: testID(91),
+		Payer: cfg.Sender, Payee: cfg.CurioPayees[0], ClientDataSetID: testID(91),
 		Metadata: []signerwire.MetadataEntry{{Key: "withCDN", Value: "false"}, {Key: "name", Value: "rhizome"}},
 	}
 	add := signerwire.AddPieces{
@@ -32,12 +33,22 @@ func TestSignBackendAuthorization(t *testing.T) {
 			{PieceIndex: 1},
 		},
 	}
-	createSig, err := signer.SignCreateDataSet(t.Context(), create)
+	createSig, err := signerClient.SignCreateDataSet(t.Context(), create)
 	if err != nil {
 		t.Fatal(err)
 	}
 	requireFWSSSignature(t, cfg, "CreateDataSet", apitypes.TypedDataMessage{
-		"clientDataSetId": big.NewInt(91), "payee": cfg.CurioPayee.Hex(),
+		"clientDataSetId": big.NewInt(91), "payee": cfg.CurioPayees[0].Hex(),
+		"metadata": []apitypes.TypedDataMessage{{"key": "withCDN", "value": "false"}, {"key": "name", "value": "rhizome"}},
+	}, createSig)
+	create.Payee = cfg.CurioPayees[1]
+	secondClient := signerClient.Bind(signer.Scope{ChainID: big.NewInt(DevnetChainID), Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: &cfg.CurioPayees[1]})
+	createSig, err = secondClient.SignCreateDataSet(t.Context(), create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireFWSSSignature(t, cfg, "CreateDataSet", apitypes.TypedDataMessage{
+		"clientDataSetId": big.NewInt(91), "payee": cfg.CurioPayees[1].Hex(),
 		"metadata": []apitypes.TypedDataMessage{{"key": "withCDN", "value": "false"}, {"key": "name", "value": "rhizome"}},
 	}, createSig)
 
@@ -49,14 +60,20 @@ func TestSignBackendAuthorization(t *testing.T) {
 			{"pieceIndex": big.NewInt(1), "metadata": []apitypes.TypedDataMessage{}},
 		},
 	}
-	addSig, err := signer.SignAddPieces(t.Context(), add)
+	addSig, err := signerClient.SignAddPieces(t.Context(), add)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireFWSSSignature(t, cfg, "AddPieces", addMessage, addSig)
+	add.DataSetID = testID(14)
+	addSig, err = secondClient.SignAddPieces(t.Context(), add)
 	if err != nil {
 		t.Fatal(err)
 	}
 	requireFWSSSignature(t, cfg, "AddPieces", addMessage, addSig)
 	add.PieceMetadata = nil
 	addMessage["pieceMetadata"] = []apitypes.TypedDataMessage{}
-	addSig, err = signer.SignAddPieces(t.Context(), add)
+	addSig, err = secondClient.SignAddPieces(t.Context(), add)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,19 +110,29 @@ func TestAddHashUsesExplicitMetadataIndices(t *testing.T) {
 
 func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 	h, cfg := newTestSigner(t)
-	signer := dialTestSigner(t, h)
+	signerClient := dialTestSigner(t, h, cfg)
 	other := common.HexToAddress("0xbad1")
-	create := signerwire.CreateDataSet{Payer: cfg.Sender, Payee: cfg.CurioPayee, ClientDataSetID: testID(91)}
+	create := signerwire.CreateDataSet{Payer: cfg.Sender, Payee: cfg.CurioPayees[0], ClientDataSetID: testID(91)}
 	wrongPayee, wrongPayer := create, create
 	wrongPayee.Payee, wrongPayer.Payer = other, other
 	for _, req := range []signerwire.CreateDataSet{wrongPayee, wrongPayer} {
-		_, err := signer.SignCreateDataSet(t.Context(), req)
+		_, err := signerClient.SignCreateDataSet(t.Context(), req)
 		requireRPCError(t, err, -32602)
 	}
+	// A different allowed payee must not be usable through this bound scope.
+	create.Payee = cfg.CurioPayees[1]
+	_, err := signerClient.SignCreateDataSet(t.Context(), create)
+	requireRPCError(t, err, -32602)
+	_, err = signerClient.SignAddPieces(t.Context(), signerwire.AddPieces{
+		Payer: cfg.Sender, DataSetID: testID(14), ClientDataSetID: testID(91), Nonce: testID(92),
+		PieceData: []hexutil.Bytes{testPiece(0x11)},
+	})
+	requireRPCError(t, err, -32602)
+	create.Payee = cfg.CurioPayees[0]
 
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": signerwire.SignCreateDataSetMethod,
-		"params": []map[string]any{{"payer": cfg.Sender, "payee": cfg.CurioPayee, "clientDataSetId": "0x5b", "domain": other}},
+		"params": []any{testSigningScope(cfg, &cfg.CurioPayees[0]), map[string]any{"payer": cfg.Sender, "payee": cfg.CurioPayees[0], "clientDataSetId": "0x5b", "domain": other}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +188,7 @@ func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := add
 			tc.change(&req)
-			_, err := signer.SignAddPieces(t.Context(), req)
+			_, err := signerClient.SignAddPieces(t.Context(), req)
 			requireRPCError(t, err, tc.code)
 		})
 	}

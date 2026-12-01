@@ -274,14 +274,15 @@ COMMIT;
             'RHIZOME_PDP_ADDRESS': c['pdp'], 'RHIZOME_FWSS_ADDRESS': c['fwss'],
             'RHIZOME_FILECOIN_PAY_ADDRESS': c['payments'],
             'RHIZOME_SENDER_ADDRESS': msp, 'RHIZOME_PAYEE_ADDRESS': msp,
-            'RHIZOME_CURIO_PAYEE_ADDRESS': worker, 'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
+            'RHIZOME_SIGNER_URL': SIGNER, 'RHIZOME_CLIENT_ADDRESS': payer,
             'RHIZOME_BACKEND': json.dumps(backend),
             'RHIZOME_HTTP_ADDR': '127.0.0.1:8080', 'RHIZOME_ADMIN_ADDR': '127.0.0.1:9090',
         }
         signer_env = {key: rhizome_env[key] for key in ('RHIZOME_MODE', 'RHIZOME_CHAIN_ID',
                       'RHIZOME_PDP_ADDRESS', 'RHIZOME_FWSS_ADDRESS', 'RHIZOME_SENDER_ADDRESS',
-                      'RHIZOME_CURIO_PAYEE_ADDRESS', 'RHIZOME_RPC_URL')}
-        signer_env.update(RHIZOME_SIGNER_ADDR='127.0.0.1:9091', RHIZOME_SIGNER_PRIVATE_KEY=keys[1])
+                      'RHIZOME_RPC_URL')}
+        signer_env.update(RHIZOME_SIGNER_ADDR='127.0.0.1:9091', RHIZOME_SIGNER_PRIVATE_KEY=keys[1],
+                          RHIZOME_CURIO_PAYEE_ADDRESSES=worker)
         write_env(work / 'rhizome.env', rhizome_env)
         write_env(work / 'signer.env', signer_env)
         (work / 'smoke.json').write_text(json.dumps({
