@@ -27,17 +27,19 @@ For a separate inbox, claims and renewals touch only the work row. In a transact
 
 ### Transaction outcome publication
 
-Enqueue a logical transaction with its domain intent and the caller's reconciliation key in the same local transaction. Transaction management owns the exact signed attempts, sender reservations, receipts and current outcome. Publish a changed outcome revision and wake the caller atomically. Also wake it when revalidation makes a previously unavailable outcome applicable again, even if the outcome revision is unchanged. The caller reads through the owner API and records what it applied with its domain changes; there is no acknowledgement back to Transaction management.
+Enqueue a logical transaction with its domain intent and the caller's reconciliation key in the same local transaction. Transaction management owns the request identity, exact signed attempts, sender reservations, receipt evidence, current correlated outcome revision and its applicability on the chain. Publish a changed outcome revision and wake the caller atomically. Also wake it when revalidation restores applicability without changing the outcome revision. Client service and Proving read through the owner API and record the applied revision and domain decision with their own writes, not a second branch stamp; there is no separate acknowledgement back to Transaction management.
 
-One caller wake may cover several requests, but replace only complete snapshots of the same logical request. Preserve exact receipt evidence needed by replay or downstream effects. A consumer that cannot finish applying the current outcome leaves its own key due. Unresolved requests retain timed retries; a known branch change makes stale outcomes discoverable for revalidation, including previously resolved requests. A wake does not replace a chain-applicability check.
+One wake may cover several requests; only a complete snapshot of the same logical request can supersede an earlier one. Discover application work without locking the request. Take domain locks first, then read the current outcome and consume its application due marker atomically with the domain writes. A concurrent publisher either wins before the read or leaves new work due. If application cannot finish, leave it due. Keep exact historical receipt and binding evidence while replay or downstream effects reference it.
+
+Unresolved requests retain timed retries. A known fork makes stale outcomes discoverable for Transaction management revalidation, including previously resolved requests. A wake is not evidence that an outcome is applicable. Client membership lookup requires the applied inclusion to match the currently applicable result before authorizing a witness or treating an on-chain ID as bound. Reconcile an escaped append against its original dataset creation binding and route even if the same verifier ID has since been assigned elsewhere.
 
 ## Deployment-scoped client API
 
 Configure Synapse's MSP base URL with `/deployments/{chainId}/{fwssAddress}` already included. `chainId` is the EVM chain ID in canonical decimal, and `fwssAddress` is the FWSS EIP-712 verifying-contract address (`0x` and 40 hex digits; compare decoded bytes and emit lowercase). Use this base URL for `POST /uploads/preflight`, `POST /pdp/data-sets/{dataSetId}/pieces`, `POST /pdp/data-sets/create-and-add`, and the corresponding status URLs. Direct provider URLs are outside this namespace.
 
-Resolve both path values against operator configuration before any dataset lookup or provider selection. A chain can have multiple client-facing FWSS deployments at distinct addresses, including during an incompatible replacement. Each selector must resolve unambiguously within an endpoint. Reject missing, malformed, or unsupported selectors without a default. Use the configured network, RPCs, contracts, and MSP accounts. Verify each RPC's chain ID against configuration. Never repoint an existing selector or chain ID to a different network.
+Resolve `chainId` against client-enabled chain configuration before any dataset lookup or provider selection and require the decoded `fwssAddress` to match that chain's single pinned FWSS. Reject missing, malformed, or unsupported selectors without a default. Use the configured network, RPCs, contracts, and MSP accounts. Verify each RPC's chain ID against configuration. The FWSS address remains part of the SDK selector and contract domain; it is not a second deployment key.
 
-Configure [one shared backend deployment](storage-model.md#reuse-compatibility) separately. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
+Use [exactly one pinned backend chain](storage-model.md#reuse-compatibility), which may also be client-enabled. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
 
 Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. For an existing dataset, resolve it on the configured verifier and correlate its listener with the selected FWSS before binding a new admission. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
 
@@ -45,12 +47,12 @@ Use the deployment selected by the configured MSP base URL for dataset lookup, s
 
 Keep saved bindings usable for reconciliation, status, and supported [replay](#replay-behavior) across configuration changes. Reject replay or recovery with a mismatched client configuration.
 
-Configure exactly one PDP verifier and one Filecoin Pay v1 contract per chain. The [PostgreSQL bindings](storage-model.md#acceptance-records) store those addresses on the chain row, not on each FWSS deployment. A replacement FWSS address creates a new authorization namespace, not a new dataset, payment, or sender-nonce namespace. Changing a verifier or Filecoin Pay v1 address for an existing chain binding is outside this design.
+Pin exactly one immutable FWSS, PDP verifier, and Filecoin Pay v1 binding per chain. The [PostgreSQL chain record](storage-model.md#acceptance-records) keys this binding by `chain_id`. Do not repoint a registered chain or add a second FWSS selector for it.
 
 ### Deployment routing verification
 
-- Exercise colliding dataset IDs and payer nonces on client chains A and B, with both using the same backend on chain C. Admit the same PieceCID on both: the admissions, proofs, and client funding stay on their respective chains, while the two interests can share one set of suitable backend placements. Removing or invalidating one interest must not release placements still needed by the other.
-- Configure two FWSS addresses on one client chain. The same payer nonce can be claimed once per FWSS, but a verifier dataset, payment account, or rail has one identity across both. Reject a configuration that gives either FWSS a different verifier or Filecoin Pay v1 address. Replay an old deployment's accepted request after introducing its replacement; it must stay on the original binding.
+- Exercise colliding dataset IDs and payer nonces on client chains A and B, with both using the same backend on chain C. Admit the same PieceCID with compatible requirements on both: the admissions, proofs, and client funding stay on their respective chains, while demand can share one set of suitable backend placements. Removing or invalidating one entry must not release placements still needed by the other.
+- Reject a second FWSS address on a registered chain, or an attempt to replace its pinned FWSS, verifier, or Filecoin Pay v1 binding. Verify that client and backend authorizations for the same payer on the same chain cannot claim the same nonce, including creation IDs.
 - Reject an unknown selector before provider or chain I/O. Reject mismatched signing domains, record keepers, dataset listeners and upload IDs. A status hash from a different deployment must not resolve through the requested prefix.
 - Lose the commit response and restart. After upload expiry, resubmit under the saved prefix and recover the same admission and original hash. Wait for the receipt and exercise nonce fallback against the original deployment. A reorg on A must not invalidate B's evidence; an outage on C can affect both clients but must not retarget either client's backend work.
 
@@ -60,7 +62,7 @@ The FWSS and PDP contracts define the following rules for admissions, meaning ac
 
 | Fact | Consequence for MSP |
 | --- | --- |
-| FWSS stores `clientNonces[payer][nonce]` in contract state | Scope each nonce to the chain, FWSS contract, and payer. |
+| FWSS stores `clientNonces[payer][nonce]` in contract state | Enforce nonce uniqueness by `(chain_id, payer, nonce)` with one pinned FWSS per chain; query and validate the pinned contract. |
 | CreateDataSet consumes `clientDataSetId` in the same map | Creation and addition share one nonce namespace. A combined request uses different values for its creation ID and addition nonce. |
 | AddPieces signs `clientDataSetId`, `nonce`, ordered `Cid[]`, and indexed piece metadata under an EIP-712 domain | Preserve the complete domain and signed payload, including order and metadata encoding. |
 | Existing-dataset HTTP requests route by on-chain `dataSetId`; the signature names the client-chosen `clientDataSetId` | Resolve the route's payer and client ID from the expected FWSS relationship before binding the operation. |
@@ -76,9 +78,9 @@ Use the dataset's validated payer in the nonce key, including when a session key
 
 For an AddPieces authorization, use the logical key:
 
-`(chain identity, FWSS verifying-contract address, payer, client nonce)`
+`(chain_id, payer, nonce)`
 
-Persist one admission for that key. The [FWSS nonce claims](storage-model.md#acceptance-records) enforce uniqueness and identify the owning admission across operation kinds and datasets. Client service uses those claims to resolve the key.
+Persist one admission for that key. The [FWSS nonce claims](storage-model.md#acceptance-records) enforce uniqueness across operation kinds, datasets and client/backend use and identify the owning authorization. Client service uses those claims to resolve accepted admissions.
 
 Bind that key to:
 
@@ -97,17 +99,17 @@ Each accepted ordered entry is identified by:
 
 `(logical request identity, zero-based entry index)`
 
-Client service retains this identity before on-chain piece IDs exist. Storage management uses it to record interest at acceptance and to apply later changes to that same interest.
+Client service retains this identity before on-chain piece IDs exist. Storage management derives demand from the ordered Client entries and their applied outcome and retention decisions; it does not persist a second copy of their interests.
 
-After confirmation, retain the entry's association with `(chain_id, on-chain client-facing dataset ID, assigned piece ID)` so membership removal can withdraw the correct interest. The chain binding identifies the verifier; retain the exact observed target in receipt evidence.
+After confirmation, retain the entry's association with `(chain_id, on-chain client-facing dataset ID, assigned piece ID)` and the corresponding inclusion identity so membership removal can withdraw demand for the correct entry. The chain binding identifies the verifier; retain the exact observed target in receipt evidence.
 
-A fresh nonce creates a distinct addition even for the same PieceCID and dataset. Repeated PieceCIDs within one request also stay distinct: `[P, P]` creates two interests, two assigned piece IDs, and independently removable memberships, each with its own metadata. Share compatible source evidence and backend placements; deduplicate content lookups and coordination-lock keys while preserving every signed entry and its ordered outcome.
+A fresh nonce creates a distinct addition even for the same PieceCID and dataset. Repeated PieceCIDs within one request also stay distinct: `[P, P]` creates two ordered entries and, upon inclusion, two assigned piece IDs and independently removable memberships, each with its own metadata. Share compatible source evidence and backend placements; deduplicate content lookups and coordination-lock keys while preserving every signed entry and its ordered outcome.
 
 Curio rejects duplicate subpieces in one HTTP addition. MSP submits the client-facing call through Transaction management and applies Curio's rule to backend batches. Reuse compatible placements, and put any required distinct placements of the same piece at one SP in separate compatible batches. Keep the signed client request, entry outcomes, memberships, and payment semantics intact.
 
 ### Interest application
 
-Apply interest changes under the [piece-locked transaction contract](storage-model.md#interest-application-and-reconciliation). Ordinary confirmation leaves protection unchanged. Failure or removal applies only to its original entry and, for membership-specific evidence, its exact inclusion.
+Apply demand changes under the [piece-locked transaction contract](storage-model.md#interest-application-and-reconciliation). Ordinary confirmation leaves protection unchanged. An applied definitive failure suppresses demand only for that admission; if that failure is orphaned, restore demand under the same locks. Deletion releases only the original entry after the applicable evidence for its exact membership meets the [release gate](storage-model.md#client-piece-deletion).
 
 ## Replay behavior
 
@@ -172,31 +174,32 @@ A zero outcome establishes only that the nonce has no successful consumption in 
 
 ## Curio backend commitments
 
-This contract applies only to provider-relayed backend dataset creation and AddPieces. It does not replace the client-facing submission, receipt, and nonce recovery contracts or the applicability and confidence checks for destructive removals.
+This live execution contract applies to provider-relayed backend AddPieces on operator-provisioned destinations. Operators verify the exact creation and configured SP on the pinned backend chain at the required canonical depth before registering the destination. The executor does not issue backend dataset creation. This contract does not replace client-facing submission, receipt, and nonce recovery or the applicability and confidence checks for destructive removals.
 
 | Evidence | What MSP may conclude |
 | --- | --- |
 | POST returns `201 Created` with a valid operation-specific status `Location` | Curio acknowledged the request and supplied a status handle. Persist the original hash from that location; this is not success. Resolve status against the configured provider and expected operation route. |
-| Status GET returns `200 OK` with `txStatus: "confirmed"` | This is success only if the operation-specific checks below pass. A non-empty `confirmedTxHash` must be a valid nonzero transaction hash and may differ from the original status hash. Only dataset creation may fall back to the original hash if `confirmedTxHash` is absent or empty. |
-| Confirmed dataset creation | `createMessageHash` matches the saved original hash, `ok: true` and `dataSetCreated: true`, `dataSetId` is a nonzero `uint64`, and `confirmedPieceIds` has no entries. |
+| Status GET returns `200 OK` with `txStatus: "confirmed"` | This is success only if the AddPieces checks below pass. The reported `confirmedTxHash` must be a valid nonzero transaction hash and may differ from the original status hash. |
 | Confirmed AddPieces | An explicit `confirmedTxHash` is required. `txHash` matches the saved original hash, `addMessageOk: true` and `piecesAdded: true`, `dataSetId` matches the frozen destination, and `pieceCount` and the length of `confirmedPieceIds` both equal the frozen entry count. The IDs must be non-null `uint64` values in entry order, consecutive from the first assigned ID without overflow; `[41, 43]` is not a valid two-piece result. |
 | Any other result | No new confirmation. This includes absent or unusable `Location`, missing or unavailable status, malformed or mismatched results, `pending`, `failed`, and `reorged`. A `confirmed` response without both positive flags does not establish success. Do not treat stale applied flags on a `reorged` response as success. Nonconfirmation does not show that no effect occurred or that bytes can safely be removed. |
 
 Freeze one exact intent before signing; save the exact authorized request and mark it possibly issued before making the POST. Keep the issue identity, target, issue time, and status handle if available. A takeover polls a saved handle instead of POSTing again. If the POST or `Location` is lost, or the process stops after marking the request possibly issued but before saving the handle, do not replay the POST or search chain events or nonce outcomes for unreported effects. Keep compact issue evidence for diagnosis; work without a handle is not an open-ended effect recovery queue.
 
-Only a correlated positive result can establish a backend placement; AddPieces needs no further chain depth or first PDP proof. Apply exact memberships only to the frozen attempt that earned them. A positively invalidated result stops counting and triggers repair; a transient status error alone does not erase a historical binding. Backend dataset creation also needs the configured canonical creation depth before accepting batches. Check that gate against the known creation transaction hash, not by searching for one. Recheck applicability before issuing against that dataset; a loss of applicability closes it to new work until reconciled.
+Only a correlated positive result can establish a backend placement. Trust the ordered assignment as evidence of storage and witness availability; require no additional receipt decoding, chain depth, first PDP proof or committed-witness readiness gate. Independent monitoring verifies these claims and feeds repair. Apply exact memberships only to the frozen attempt that earned them. A positively invalidated result stops counting and triggers repair; a transient status error alone does not erase a historical binding.
+
+Rotate across eligible compatible destinations at the selected SP at batch boundaries, with no dataset reserved for normal work or repair. Freeze the exact destination incarnation, nonce and entry order before signing. Recheck applicability, compatibility and eligibility of that destination before marking the batch possibly issued. If it becomes ineligible, release its unissued frozen reservations and replan; keep reconciling possibly issued batches against their original incarnation. Eligibility for new batches does not decide the validity of existing memberships. The [storage model](storage-model.md#reuse-compatibility) owns compatibility and counting rules.
 
 **Pinned Skiff compatibility.** The [AddPieces status GET](https://github.com/filecoin-project/curio/blob/f5a416f633d82d293e278e7b1bb4ca135e0b6e16/pdp/handlers.go#L934-L956) returns no receipt block. [Receipt synchronization](https://github.com/filecoin-project/curio/blob/f5a416f633d82d293e278e7b1bb4ca135e0b6e16/tasks/pdpv0/receipt_wait_sync.go#L699-L712) and [reorg checking](https://github.com/filecoin-project/curio/blob/f5a416f633d82d293e278e7b1bb4ca135e0b6e16/tasks/pdpv0/task_reorg_check.go#L201-L231) leave a window in which status can retain an earlier assignment after the same hash is re-included. Rhizome attaches only the canonical receipt block for the explicitly reported `confirmedTxHash`; it does not inspect logs or calldata to reconstruct the assignment or search for unknown outcomes. If that known block is invalidated, the result stops counting and Rhizome replans rather than readopting stale status. If the stale same-hash assignment is first observed after re-inclusion, the blockless response cannot distinguish it from a fresh assignment; Rhizome accepts it under the provider trust model. Binding the assignment to its receipt block at the producer is separate future hardening, not a new integration gate.
 
-Unconfirmed work counts as planned protection only within its bounded coverage window. When it no longer covers the deficit, replan under the piece lock with a fresh attempt and authorization, bounded concurrency, and backoff. Preserve continuing demand and reuse suitable staged bytes. When an attempt is still unresolved and has a saved handle at release of its planning reservation, persist a late-polling deadline, currently 15 minutes after release. Takeover honors the same deadline. Do not start new polls for the unresolved attempt at or after the cutoff; confirmed memberships still need reconciliation. An observed late result belongs to the original attempt and cannot overwrite a replacement.
+Unconfirmed work counts as planned protection only within its bounded coverage window. When it no longer covers the deficit, replan under the affected [planning-key locks](storage-model.md#planning-consistency-protocol) with fresh attempts and authorizations, bounded concurrency, and backoff. Preserve demand and reuse suitable staged bytes. For an unresolved attempt with a saved handle, derive its durable late-polling deadline from effective reservation release (currently 15 minutes after release), not from when a worker notices the release. Takeover honors that deadline. Do not start new polls for the unresolved attempt at or after the cutoff; confirmed memberships still need reconciliation. An observed late result belongs to the original attempt.
 
-The SDK can succeed on the independent client transaction before backend confirmation and can remain successful even if usable Curio confirmation never arrives. Curio may commit a copy on-chain without reporting a usable result; Rhizome cannot count that copy as established protection and may commission a replacement. Bounded replanning avoids replaying a possibly issued mutation or discovering and adopting unreported effects. It can leave an extra commitment or dataset on-chain; finding and cleaning up such effects belongs to a future inventory process, not the fulfillment loop.
+The SDK can succeed on the independent client transaction before backend confirmation and can remain successful even if usable Curio confirmation never arrives. Curio may commit a copy on-chain without reporting a usable result; Rhizome cannot count that copy as established protection and may commission a replacement. Bounded replanning avoids replaying a possibly issued mutation or discovering and adopting unreported effects. It can leave an extra commitment on-chain; finding and cleaning up such effects belongs to a future inventory process, not the fulfillment loop.
 
 Verify lost POST responses, interruption before the status handle is saved, takeover with a handle, `200` pending, and malformed or mismatched `200` success, including incorrect flags, count, or nonconsecutive IDs. Verify that a late result inside the window applies only to its original attempt, that polling an unresolved attempt stops at the cutoff, and that positive invalidation stops a known confirmation from counting. The lost-response path must converge on protection without an event search or operator action.
 
 ## Combined dataset creation and addition
 
-The SDK's first commit can create a dataset and add its first pieces through `POST /pdp/data-sets/create-and-add`. Persist both signed authorizations, the complete ordered body, both FWSS nonce claims, the transaction request, and initial protection demand atomically. Creation claims the `clientDataSetId`; addition claims the nonce. Both use the same payer/FWSS namespace and must be distinct.
+The SDK's first commit can create a dataset and add its first pieces through `POST /pdp/data-sets/create-and-add`. Persist both signed authorizations, the complete ordered body, both FWSS nonce claims, the transaction request, and the entries from which initial protection demand is derived atomically. Creation claims the `clientDataSetId`; addition claims the nonce. Both use the same `(chain_id, payer, nonce)` namespace and must be distinct.
 
 Until the transaction succeeds, identify each entry by the accepted request and its index. On success, attach the on-chain dataset and piece IDs to those entries. The verifier creates the dataset and appends pieces in a single transaction; a revert rolls back both actions.
 
@@ -238,7 +241,7 @@ Confirm the selected Upload SP. Repeated entries for the same source and PieceCI
 
 HEAD confirms current readable access and advertised length under the trusted Upload-SP model. It neither proves the content nor establishes retention or witness readiness. Destination pulls verify the full content.
 
-If initial HEAD does not confirm the source, reject or defer before durable acceptance, leaving interests, transaction work, and nonce claims uncreated. Keep attribution and distinguish unavailable or unknown evidence from a confirmed length mismatch. Source loss after acceptance triggers fulfillment and reconciliation while demand remains in force.
+If initial HEAD does not confirm the source, reject or defer before durable acceptance, leaving admission entries, transaction work, and nonce claims uncreated. Keep attribution and distinguish unavailable or unknown evidence from a confirmed length mismatch. Source loss after acceptance triggers fulfillment and reconciliation while demand remains in force.
 
 ### Parking refresh and retention
 
@@ -252,13 +255,17 @@ The creation deadline does not limit an existing upload. Unfinished-resource exp
 
 For each selected Upload SP and signed PieceCID, require positive `witnessReady` evidence on the authenticated parking retention response before accepting a new admission. Curio reports readiness only when MSP can obtain an authorized piece witness from the protected staged source without backend membership, and any required cache is durable and verified against the expected CommP. Missing or negative readiness defers admission even when HEAD and retention succeed. Readiness is an acceptance precondition, not a retained per-entry flag; accepted replays do not recheck it.
 
+On acceptance, recheck the selected source's current readiness and retention under its source lock. A prior HEAD or attempted update is not enough if a newer source observation invalidates the guarantee.
+
+The authenticated staged-witness and cleanup-safe retention contracts remain deployment dependencies. Exercise authorized witness retrieval from protected staging at the supported piece size before accepting real data; a synthetic readiness response or a confirmed backend placement cannot demonstrate this first-proof path.
+
 ## Provider pulls
 
 One pull operation transfers one piece from one source to one destination SP. MSP authorizes it through the same JWT trust and verification contract as tus uploads. Issue a pull-scoped token for the destination, not a forwarded client upload grant. Bind the stable transfer ID and exact parameters, including the expected PieceCID, source URL, and any byte limit, directly or through a request digest. Retain the exact source URL in the durable pull request before it may be issued; reissue expired credentials without changing the transfer ID or parameters. A new read or a newly planned pull can resolve a route from current configuration. The pull stages bytes without an FWSS signature or frozen batch; subsequent AddPieces commitments are batched separately.
 
 Curio must recover pull status by stable transfer ID scoped to the MSP issuer and destination service. Repeating the same parameters returns the existing operation; different parameters conflict. Success returns the matching PieceCID, exact staging reference, and retention deadline. Use a new transfer identity for materially changed work. The pinned Curio pull handler keys work by service, signed `extraData` hash, dataset ID, and record keeper, and simulates AddPieces before creating new work. MSP transfer identity and authorization independent of AddPieces remain Curio integration dependencies.
 
-Destination SPs must be able to fetch and verify the piece from the configured HTTPS source within their network and URL policies. The JWT authorizes the pull request at the destination, not the source GET. Initially use the existing public retrieval GET. Curio supports forwarding a Keysmith FOC-Grant for a restricted source; MSP still needs a separate scoped read contract to use it.
+Destination SPs must be able to fetch and verify the piece from the configured HTTPS source within their network and URL policies. The pull JWT authorizes the operation, not the source GET; apply the [source access rules](storage-model.md#source-access) independently. Initially use the existing public retrieval GET. Curio supports forwarding a Keysmith FOC-Grant for a restricted source; MSP still needs a separate scoped read contract to use it.
 
 ## Source and SDK evidence
 

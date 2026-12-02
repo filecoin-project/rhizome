@@ -58,14 +58,14 @@ Transaction management, Chain access, provider HTTP adapters, and the signing in
 
 ### Two important ownership boundaries
 
-- **Client requirements and backend work:** Client service determines what MSP should fulfill. Storage management decides how shared placements satisfy those requirements and reconciles backend copies asynchronously.
-- **Domain decisions and external execution:** Domain modules create durable operations and interpret the results. Transaction management and adapters execute those operations. Modules own their records and expose interfaces to other modules.
+- **Client requirements and backend work:** Client service owns demand on accepted entries. Storage management reads that demand and reconciles shared placements and in-flight work for the same piece and placement profile.
+- **Domain decisions and external execution:** Domain modules create durable operations and interpret the results. Transaction management owns revisable outcomes and applicability for MSP-submitted calls. Adapters execute and reconcile provider effects. Modules own their records and expose interfaces to other modules.
 
 PostgreSQL preserves accepted obligations and necessary results across instances. Use [keyed reconciliation](design/execution-and-integrations.md#durable-work-coordination): apply local changes together when possible, make remaining work due, and execute external mutations from durable intent. Retain recovery facts under the [recovery principle](engineering/principles.md#failure-must-not-create-an-unrecoverable-state).
 
 ### Working scope boundary
 
-The initial service design covers client admission, pooled PDP placement and repair, asynchronous backend removal, sampled monitoring, client-facing proving, incoming settlement and funding, direct retrieval routing, and recoverable execution across instances. Removal workflows and incoming rail settlement are designs, not implemented services.
+The initial service design covers client admission and deletion, pooled PDP placement and repair, asynchronous backend removal, sampled monitoring, client-facing proving, incoming settlement and funding, direct retrieval routing, and recoverable execution across instances. Client deletion is required for release; its records are not part of the initial admission sketch. Removal workflows and incoming rail settlement are designs, not implemented services.
 
 Public catalogue publication, packing, repair-in-place, and PoRep integration are later capabilities.
 
@@ -90,7 +90,7 @@ FWSS `352b614` supports signed dataset creation with selected terms. The inspect
 
 MSP aims to maintain three PDP copies at distinct eligible SPs. An **admission** is one accepted signed AddPieces request, which can also authorize dataset creation. At acceptance, the trusted Upload SP may hold the only copy, still awaiting commitment.
 
-MSP selects the Upload SP at tus preflight. For a new admission, validate caller authority, run exact contract preflight, and establish [parked-source evidence](design/execution-and-integrations.md#parked-source-evidence) for the signed PieceCID. MSP does not verify which upload supplied the piece. The [funding policy](design/funding-and-lifecycle.md#agreed-admission-policies) also rejects known shortfalls in backend funding or three eligible destinations. Use evidence already available for these shortfall checks; unknown backend readiness by itself permits admission. After validating authority and correlating the request, an accepted replay recovers the original operation before new-admission checks.
+MSP selects the Upload SP at tus preflight. For a new admission, validate caller authority, run exact contract preflight, and establish [parked-source evidence](design/execution-and-integrations.md#parked-source-evidence) for the signed PieceCID. MSP does not verify which upload supplied the piece. Apply the [known-shortfall policy](design/funding-and-lifecycle.md#agreed-admission-policies) only to new admissions, after recovering an accepted replay.
 
 After acceptance, start additional transfers eagerly and proceed with client-facing and Upload-SP AddPieces independently. Either commitment can finish first, while replication continues. Batch the backend AddPieces work. See [ADR 0004](adr/0004-independent-client-confirmation.md) for the trade-off.
 
@@ -100,7 +100,7 @@ Curio must provide [retention protection](design/execution-and-integrations.md#p
 
 Confirm parking with a HEAD to the selected Upload SP's piece URL. Require HTTP 200 and a Content-Length equal to the expected raw size. The check transfers no body, verifies neither content nor future availability, and creates no reference or lease.
 
-Client-facing and backend AddPieces complete independently. The SDK waits on the returned transaction hash for successful client-facing inclusion. Storage management establishes each backend placement from [correlated terminal Curio success](design/execution-and-integrations.md#curio-backend-commitments), without an additional confirmation-depth wait for AddPieces.
+Client-facing and backend AddPieces complete independently. The SDK waits on the returned transaction hash for client-facing inclusion. Storage management trusts [correlated terminal Curio success](design/execution-and-integrations.md#curio-backend-commitments) as evidence of storage and witness availability. Independent [monitoring](#monitoring) verifies those claims; routine fulfillment does not verify every commitment again.
 
 Admission can commit before a transaction hash is available. Wait for the hash outside the acceptance transaction. A disconnect ends that wait; the [hash response and replay contract](design/execution-and-integrations.md#transaction-hash-response-contract) preserves the accepted operation and its status identity.
 
@@ -108,15 +108,15 @@ Each signed entry retains its own membership and interest, including repeated Pi
 
 ## Storage-fulfillment state model
 
-Storage management tracks client interests, observed source availability, placements, and external operations separately. A placement links one piece to one SP and, once committed, its backend dataset and piece ID. It is the unit of repair. An admission entry's interest starts at acceptance; ordinary client-facing confirmation changes its membership, not its protection requirement.
+Client service derives protection demand from accepted ordered entries. Storage management tracks source evidence, placements, and external operations. A placement links one piece to one SP and, once committed, its backend dataset and piece ID. It is the unit of repair. Ordinary client confirmation changes membership, not protection demand.
 
 Derive protection progress from usable sources, established placements, outstanding additions and removals, and desired protection. Staged data can supply bytes; established placements count toward the protection target. In-flight additions account for planned protection.
 
 ### Reconciliation contract
 
-Plan each piece against its current interests, placements, and outstanding work. Count established protection, account for suitable additions in flight, and publish bounded work for the remaining deficit. Exclude outgoing removals from continuing protection; their bytes may remain available as a source.
+Plan each `(PieceCID, required profile)` against current Client demand, matching placements, and outstanding work. Count distinct SPs and publish bounded work for the deficit. Exclude outgoing removals from continuing protection; their bytes may still be a source.
 
-Use the [storage model's protocol](design/storage-model.md#planning-consistency-protocol) for planning, removal authorization, batch freezing, outcome application, and interest application. Planning uses the stable per-piece row and a short `READ COMMITTED` transaction, not a lease. Release database locks before provider calls, signing, or RPC.
+Use the [storage model's protocol](design/storage-model.md#planning-consistency-protocol) for demand changes, planning, batch freezing, outcome application, and removal authorization. Planning locks the key in a short `READ COMMITTED` transaction, not a lease. Release database locks before provider calls, signing, or RPC.
 
 ### Interleavings that constrain the implementation
 
@@ -126,13 +126,13 @@ Use the [storage model's protocol](design/storage-model.md#planning-consistency-
 
 ## Dataset topology and AddPieces batching
 
-One Rhizome service can serve client datasets on multiple chains through [deployment-scoped client routes](design/execution-and-integrations.md#deployment-scoped-client-api). All processes sharing its database make backend commitments on one configured chain and FWSS deployment. Client-facing chain selection does not partition [shared backend protection](design/storage-model.md#reuse-compatibility). See [ADR 0002](adr/0002-shared-backend-protection.md) for the trade-off.
+One Rhizome service can serve client datasets on multiple chains through [deployment-scoped client routes](design/execution-and-integrations.md#deployment-scoped-client-api), with one FWSS binding per chain. Each database uses one pinned backend chain. Client chains share [compatible backend protection](design/storage-model.md#reuse-compatibility); see [ADR 0002](adr/0002-shared-backend-protection.md).
 
 Pool pieces from many client datasets into fewer backend SP datasets. A client's pieces can span several backend datasets. Batch AddPieces by destination dataset and retain placement-level membership and outcomes.
 
 ### Batch concentration and destination rotation
 
-Concentrate compatible additions in one open backend dataset per SP. Provision backend datasets separately and require the configured canonical creation depth before using them for AddPieces. Rotate destinations according to eligibility and urgency, and keep issued transfers with their assigned destination.
+Operators register pre-provisioned backend datasets. Use one pool for normal and repair work, without hot or spare designations. At each batch boundary, rotate among eligible compatible datasets at the selected SP. Making a dataset ineligible stops new work without invalidating existing memberships or retargeting issued batches. See the [destination and batch records](design/storage-model.md#initial-protection-records).
 
 ### Urgency-sensitive batching
 
@@ -156,11 +156,13 @@ Replacement completes when the [backend status contract](design/execution-and-in
 
 ### Placement sharing
 
-Reuse compatible established and in-flight placements across client interests and add the missing protection. Keep separate placements where needed.
+Reuse established and in-flight placements across interests for the same piece and [placement profile](design/storage-model.md#reuse-compatibility). A placement counts for only that profile. Unrelated metadata, client terms, and client chains do not partition coverage.
 
 ## Client piece removal and asynchronous backend removal
 
 Scheduling a client-facing removal leaves the piece provable. The [deleting interest](design/storage-model.md#client-piece-deletion) retains backend copies until on-chain deletion meets the configured confidence threshold. Authorize backend removal separately; keep copies that other interests need. If the piece is added again after removal has been issued, reconcile both operations against their own placements.
+
+The [removal design](design/storage-model.md#client-piece-deletion) is required for release but remains separate from the admission and initial protection records.
 
 ## Client termination and the funding buffer
 
@@ -168,7 +170,7 @@ Termination requires operator approval initially and leaves approximately 30 day
 
 ## Monitoring
 
-Sample possession routinely and escalate to targeted checks at placement, dataset, or provider scope. Monitoring supplies placement evidence independently of backend commitment confirmation.
+Separate monitoring samples possession and escalates to targeted checks at placement, dataset, or provider scope. It supplies independent evidence for repair; it is not a gate on backend commitment confirmation.
 
 ## Proof witnesses and client-facing proving
 
@@ -180,7 +182,7 @@ Use PieceCID and committed-tree leaf positions so requests do not require a back
 
 ### Recoverable proof rounds
 
-The [proving design](design/proving-and-assessment.md) owns the chain schedule, PostgreSQL leases and actions, witness orchestration, and transaction handoff. A shared worker pool claims due datasets, with at most one owner per dataset. Proving collects as soon as the challenge is available, revalidates before submitting, and owns the proof → scheduled deletion processing → next period sequence. Persist submission intent; add round and witness checkpoints only if measured takeover cannot meet the deadline by recollecting. Backend copy release follows its separate confidence gate.
+The [proving design](design/proving-and-assessment.md) owns the chain schedule, dataset work leases, witness collection, and exact proof actions. Client service owns the dataset registry. Proving owns the proof → scheduled deletion processing → next period sequence. Persist submission intent; add round and witness checkpoints only if measured takeover cannot meet the deadline by recollecting. Backend copy release follows its separate confidence gate.
 
 
 ## Chain inputs: receipt-first reconciliation
@@ -199,7 +201,7 @@ Receipts resolve submissions, lifecycle reads recover managed resources, and fun
 
 ### Read failures, freshness, and reorgs
 
-A failed RPC leaves the observation unknown. On a fork, apply the [client-facing reorg contract](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs) to direct submissions. Reassess known backend commitments under their [status contract](design/execution-and-integrations.md#curio-backend-commitments). Refresh noncanonical views and retain physical transfers and accepted intent.
+A failed RPC leaves the observation unknown. Transaction management reconciles [client-facing reorgs](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs) for MSP-submitted transactions; callers consume its applicable outcomes. Storage reassesses known backend commitments under the [Curio status contract](design/execution-and-integrations.md#curio-backend-commitments). Preserve accepted intent and physical transfers across forks.
 
 ### Recovery ordering
 
@@ -218,12 +220,12 @@ Persist stable intent before an external effect and retain the evidence the oper
 
 Storage execution records cover placement work, eager transfers, batches with ordered signed payload and client nonce, and exact removal operations. A placement belongs to at most one frozen batch. Preserve the frozen payload once its authorization may have escaped; an alternative authorization requires a new placement, though it may reuse parked bytes. Apply outcomes to the exact memberships they name.
 
-Transaction management coordinates sending-account nonces and retains exact signed bytes and hashes for direct submissions. It also owns [FWSS nonce claims](design/storage-model.md#acceptance-records) for authorization identity by chain, FWSS, payer, and client nonce. A Curio commitment keeps its frozen payload and authorization even if a replacement is planned; Curio's sending-account nonce is independent of MSP's.
+Transaction management coordinates sending-account nonces and retains exact signed bytes and hashes for direct submissions. It also owns [FWSS nonce claims](design/storage-model.md#acceptance-records) by chain, payer, and client nonce; the chain pins the FWSS contract. Curio retains the frozen backend authorization and separately controls its sending-account nonce.
 
 
 ## Transaction submission and completion
 
-Transaction management accepts durable logical-operation requests from domain modules. It coordinates sender nonces and signing, persists signed bytes and hashes before broadcast, manages rebroadcast and fee replacement, and publishes revisable outcomes. The requesting domain interprets those outcomes and decides any business response to a revert.
+Transaction management accepts durable logical-operation requests, coordinates sender nonces and signing, and handles broadcast, rebroadcast, and replacement. It publishes the applicable outcome and revises it when evidence changes. Callers apply business consequences without maintaining a second chain-branch stamp.
 
 ### Local atomic enqueue and durable completion
 
@@ -246,7 +248,7 @@ Each module owns its records and exposes interfaces; other modules do not mutate
 | --- | --- |
 | Client service | Client authorization, add/remove requests and their results, client deals, termination/run-off, and service policy when funding changes. |
 | Payments | Incoming rails and their settlement, client funding/allowance health, and readiness of MSP accounts funding backend commitments. |
-| Storage management | Shared interests, backend representations/placements, reconciliation, transfers, AddPieces batches, and asynchronous removals. |
+| Storage management | Staged sources, backend placements and datasets, reconciliation, transfers, AddPieces batches, and asynchronous removals. |
 | Provider assessment | Approved/Endorsed sets, capabilities, observations, and health/eligibility assessments. |
 | Proving | Client-facing proof rounds, witness collection, assembly, and durable submission intent. |
 | Transaction management | Durable transaction requests, sender nonce and signing coordination, broadcast/replacement, and revisable outcomes with caller wakes. |
@@ -265,14 +267,14 @@ When available without significant overhead, anchor a grace condition to the con
 ### Addition walkthrough
 
 1. Client service validates/correlates the signed request and its distinct ordered entries, recovers accepted replays, and runs new-admission preflight/source confirmation with Payments context.
-2. One short transaction records admission, applies initial protection demand through Storage management's API, marks those pieces due, and enqueues the client-facing transaction.
-3. Storage management plans only the remaining protection deficit. Transfers and backend commitment proceed alongside client-facing work.
-4. Client service applies the transaction outcome and any change to Storage demand in one database transaction. Confirmation normally changes only the membership; definitive failure releases that entry's demand. Storage reconciles shared interests and unresolved operations separately.
+2. One short transaction records admission and ordered entries, publishes current source facts, makes the planning keys due under their locks, and enqueues the client-facing transaction. There is no separate interest copy.
+3. Storage management reads live demand from Client service and plans only the remaining protection deficit for that key. Transfers and backend commitments proceed alongside the client transaction.
+4. Client service applies the Transaction management outcome and wakes affected planning keys when demand changes. Confirmation normally changes only the membership.
 5. Payments continues funding and settlement independently. When an operator-approved termination takes effect, run-off begins while issued storage work is reconciled.
 
 ### Interest application and concurrency
 
-Client service applies initial and later interest changes through Storage's API under the same [piece locks](design/storage-model.md#interest-application-and-reconciliation). The [admission outcome worker](design/storage-workflows.md#durable-discovery) consumes its durable wake in the application transaction without a lease. Placement planning remains separate.
+Client service changes demand and wakes Storage under the same [planning-key locks](design/storage-model.md#interest-application-and-reconciliation). The [admission outcome worker](design/storage-workflows.md#durable-discovery) applies the current outcome and consumes its due marker in a short database transaction without a lease.
 
 
 ## Retrieval and placement publication

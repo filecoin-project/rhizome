@@ -6,12 +6,12 @@ MSP proves its client-facing datasets. Backend SPs prove their own datasets inde
 
 | Owner | Contract |
 | --- | --- |
-| Proving | Uses a shared worker pool and leases only due datasets, with at most one owner per dataset. Owns schedule reconciliation, witness collection, and durable period actions. SP requests and proof slots have no separate worker queue. |
+| Proving | Uses a shared worker pool and leases only due Client datasets, with at most one owner per dataset. Owns schedule reconciliation, witness collection, and durable period actions, not dataset identity. SP requests and proof slots have no separate worker queue. |
 | Chain access | Provides a coherent chain view and its branch token, canonicality, and historical reads. A read of related verifier/listener state must not mix independently resolved `latest` calls. |
-| Client service | Makes managed datasets and lifecycle changes discoverable to Proving. Resolves exact challenged memberships to their admission entries and storage scope, authorizes scheduling client removals, and applies processed deletions using the [deleting-interest contract](storage-model.md#client-piece-deletion). Missing or stale bindings are retryable; never infer access from PieceCID alone. |
+| Client service | Owns datasets and ordered admission entries. Makes managed datasets and lifecycle changes discoverable to Proving. Resolves exact challenged memberships against the currently applicable inclusion to the authorized entry and storage scope, authorizes scheduling client removals, and applies processed deletions using the [deleting-interest contract](storage-model.md#client-piece-deletion). Missing or stale bindings are retryable; never infer access from PieceCID alone. |
 | Storage management | Serves current authorized witness sources, including staged sources, for the resolved entry and scope. Owns retention, protection, and alternate placements. |
-| Transaction management | Owns nonce allocation, exact signed transactions, broadcast, replacement, and revisable outcomes. Uses the [local transaction APIs](storage-workflows.md#local-transactions-and-module-apis). Treat proof submission and period transitions as deadline-sensitive on the initial one MSP sender per chain. Prioritize before nonce allocation and bound the outstanding ordinary nonce prefix. |
-| Provider assessment (planned) | Consumes attributed witness failures idempotently by attempt ID. Proving can fall back without waiting for assessment. |
+| Transaction management | Owns request identity, nonce allocation, exact signed transactions, broadcast, replacement, and revisable outcomes and their applicability. Uses the [outcome publication contract](execution-and-integrations.md#transaction-outcome-publication). Treat proof submission and period transitions as deadline-sensitive on the initial one MSP sender per client chain. Prioritize before nonce allocation and bound the outstanding ordinary nonce prefix. |
+| Provider assessment | Independent monitoring verifies provider storage and witness claims and feeds repair. A durable, deduplicated handoff of attributed proving failures is planned; Proving can fall back without waiting for assessment. |
 
 ## Chain schedule and round identity
 
@@ -31,9 +31,9 @@ Bind a round plan to its sender, listener, period, effective window, challenge i
 
 ## PostgreSQL records
 
-The [installed core schema](../../internal/platform/postgres/schema.sql) defines the durable records. Proving owns the managed dataset binding, dataset wake and lease, action identity, and applied outcome. Transaction management owns the exact submitted calls, sender reservations, signed attempts, and revisable outcomes. Use owner APIs across this boundary.
+The [target data model](greenfield-domain-and-data-model.md#relational-sketch) keeps Client's dataset as the only dataset binding. Proving owns a thin scheduling row keyed by the Client dataset ID with due time, lease and generation, and separate action records with exact preconditions and applied outcome revision. Transaction management owns request identity, the exact submitted calls, sender reservations, signed attempts, outcome revisions and applicability. Proving does not maintain a second branch stamp.
 
-- Use one work key per managed deployment and dataset; a wake must not invent a managed dataset. A dataset's live lease fences local writes, not provider requests or chain observations.
+- A wake updates the existing scheduling row; it must not invent a managed dataset. A dataset's live lease fences local writes, not provider requests or chain observations.
 - An action's identity and saved preconditions bind its proof context or period transition to the exact call. Revalidate the action's own saved context, not a replacement plan. Allow at most one newly pending action per dataset; reopening an older outcome can block incompatible issue without reopening its local slot.
 - Initially collect witnesses and assemble the proof in memory under the dataset lease. A crash before enqueue recollects against current chain inputs within the original time budget. A crash after enqueue recovers the exact durable action and call; it does not recollect to rewrite it.
 - Persist an active round and verified partial witnesses only if measured recollection on takeover cannot meet the deadline. This checkpoint is not implemented. If needed, bind checkpoints to the exact plan and scope, and fence against round replacement and ownership changes. Reuse only validated slots in a still-applicable round; never search historical plans for a replacement round. Do not retain credentials or log witness bytes.
@@ -42,11 +42,11 @@ The [installed core schema](../../internal/platform/postgres/schema.sql) defines
 
 Proving claims the dataset work key using the [shared wake and lease protocol](execution-and-integrations.md#claims-and-concurrent-wakes). A future challenge schedules a wake without occupying a worker slot or keeping the lease.
 
-Wake datasets on applied membership or lifecycle changes, revised transaction outcomes, or branch changes. Transaction management publishes outcomes and wakes the dataset in the same transaction without taking the dataset lock. Proving reads applicable outcomes for its actions, including previously resolved actions with revisions it has not applied. Keep each action's evidence; one wake may cover several actions.
+Wake datasets on applied membership or lifecycle changes, revised transaction outcomes, restored outcome applicability, or branch changes affecting the schedule. Transaction management publishes outcomes and wakes the scheduling row in the same transaction without taking the dataset lock. Discover pending application without locking the request. Reconcile applicable results even for actions no longer in the open slot. Keep each action's evidence; one wake may cover several actions.
 
-On a known fork, make affected datasets and revisable actions due through bounded reconciliation. Do not mark an unreconciled schedule current merely because it was woken. Normal head advances need not enumerate every dataset, and a stale wake cannot reactivate a terminated dataset.
+On a known fork, make affected datasets due through bounded schedule reconciliation. Transaction management makes its stale outcomes due for revalidation, including resolved actions. Do not mark an unreconciled schedule current merely because it was woken. Normal head advances need not enumerate every dataset, and a stale wake cannot reactivate a terminated dataset.
 
-For chain-dependent writes, take the shared [reconciliation-basis](storage-model.md#execution-and-inclusion-records) lock first, compare the captured branch, then take dataset, action, and Transaction management request locks as needed. Fence on the work row last and roll back if the lease or generation is no longer current. Reject witness results for an obsolete plan, and require applicable chain evidence at enqueue. Renew the lease independently of blocked I/O. Lost ownership is not provider failure; the successor can recollect under the original cutoff.
+Claims and renewals lock only the work row. For chain-dependent writes, take the shared [reconciliation-basis](storage-model.md#execution-and-inclusion-records) lock first and compare the captured branch, then take the Client dataset, action and Transaction management request locks as needed. Consume the current request outcome and its application due marker with the guarded writes. Fence on the work row last and roll back if the lease or generation is no longer current. Reject witness results for an obsolete plan, and require applicable chain evidence at enqueue. Renew the lease independently of blocked I/O. Lost ownership is not provider failure; the successor can recollect under the original cutoff.
 
 ## Reconciliation and period advancement
 
@@ -87,7 +87,9 @@ If a fork orphans a proof, resume collection or submission only if the current c
 
 ## Witness collection and assessment
 
-For missing needs, resolve authorized sources from Storage management and order candidates using readiness, retention, and provider evidence. Include the Upload SP's protected staged source when it is the only usable copy. A staged witness can satisfy a challenge, not the [committed-copy requirement during deletion](storage-model.md#client-piece-deletion). Do not treat an existing unopened or outgoing placement as evidence of continuing coverage.
+For missing needs, resolve authorized sources from Storage management and order candidates using current source and provider evidence, including readiness and retention for staging. Include the Upload SP's protected staged source when it is the only usable copy. A staged witness can satisfy a challenge, not the [committed-copy requirement during deletion](storage-model.md#client-piece-deletion). Do not treat unconfirmed or outgoing placements as evidence of continuing coverage.
+
+For committed placements, correlated Curio confirmations supply storage and witness evidence under the [backend commitment contract](execution-and-integrations.md#curio-backend-commitments); routine fulfillment needs no additional witness readiness gate. Independent monitoring checks the claims and feeds repair. Proving verifies every witness it uses, whether from protected staging or a committed placement.
 
 Batch within the round by SP, authorization scope, and PieceCID, with distinct leaf indices. Use the [Curio witness HTTP contract](../proposals/curio-inclusion-proof-proposal.md) for credentials, limits, verification and errors. Do not persist bearer credentials or share results across authorization scopes. Validate the full response and every branch before accepting the batch for the exact request. Assemble by challenge index, not SP response order. Retry needed reads against usable routes; no SP-side work ID or callback is required.
 
