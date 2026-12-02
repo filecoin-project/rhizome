@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -102,6 +103,8 @@ func (a *Adapter) pieceReads(reads []readRequest, dataset *big.Int, targets []ta
 	return reads, cids[:len(byPiece)], byPiece
 }
 
+const proofPreflightReserve = 500 * time.Millisecond
+
 func (a *Adapter) planProof(ctx context.Context, s datasetState, e expected, source Source) (*Action, error) {
 	if source == nil {
 		return nil, errors.New("no authorized witness source resolver")
@@ -114,7 +117,16 @@ func (a *Adapter) planProof(ctx context.Context, s datasetState, e expected, sou
 	if err != nil {
 		return nil, err
 	}
-	proofs, err := collect(ctx, source, targets, pieces)
+	witnessCtx := ctx
+	var cancel context.CancelFunc
+	// All piece reads share a deadline that leaves time for pinned preflight.
+	if deadline, ok := ctx.Deadline(); ok {
+		witnessCtx, cancel = context.WithDeadline(ctx, deadline.Add(-proofPreflightReserve))
+	}
+	proofs, err := collect(witnessCtx, source, targets, pieces)
+	if cancel != nil {
+		cancel()
+	}
 	if err != nil {
 		return nil, err
 	}

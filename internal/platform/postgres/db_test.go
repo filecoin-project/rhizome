@@ -118,7 +118,8 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: 1})
+	const fwss = "0x0000000000000000000000000000000000000001"
+	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: 1, FWSS: common.HexToAddress(fwss)})
 	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
 		t.Fatal(err)
 	}
@@ -128,9 +129,9 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	var requestID pgtype.UUID
 	err := pool.QueryRow(ctx, `INSERT INTO tx_requests (
 		id, caller_module, caller_operation_id, wake_key,
-		expected_entry_count, chain_id, sender, target, value, gas_limit, calldata
-	) VALUES (gen_random_uuid(), 'client', gen_random_uuid(), gen_random_uuid(), 1, 1, 'sender', 'target', 0, 1, '\x01')
-	RETURNING id`).Scan(&requestID)
+		expected_entry_count, chain_id, fwss, sender, target, value, gas_limit, calldata
+	) VALUES (gen_random_uuid(), 'client', gen_random_uuid(), gen_random_uuid(), 1, 1, $1, 'sender', $1, 0, 1, '\x01')
+	RETURNING id`, fwss).Scan(&requestID)
 	if err != nil {
 		t.Fatal(err)
 	}

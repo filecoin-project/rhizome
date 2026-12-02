@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/provider"
+	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -26,14 +28,15 @@ const (
 	thirdCopyWindow  = 20 * time.Second
 	refreshMargin    = 10 * time.Minute
 	refreshFor       = 2 * time.Hour
+	prebatchBudget   = 10 * time.Minute
 )
 
 // Operations executes exact provider effects and observes their attributed
 // outcomes. Pull and Refresh may replay the same stable identity and exact
 // request. Prepare signs but does not issue the backend operation. Submit
-// sends the persisted request unchanged; for an addition, its separate anchor
-// is current finalized creation evidence for the same dataset. Observe must
-// correlate canonical receipt and nonce evidence; a nil inclusion alone never
+// sends the persisted request unchanged at most once; for an addition, its
+// separate anchor is current finalized creation for the same dataset. Observe
+// only uses the persisted provider status handle, and an absent result never
 // proves a reorg.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
@@ -93,29 +96,29 @@ type Inclusion struct {
 	TxHash, BlockHash                       string
 	BlockNumber, DataSetID, ClientDataSetID uint64
 	PieceIDs                                []uint64
-	Success, Finalized, ProviderTracked     bool
+	Success, Finalized                      bool
 }
 
 type Observation struct {
 	Inclusion *Inclusion
-	// Retryable is positive provider evidence that the frozen request may be retried.
-	Retryable bool
 	// Orphaned is positive evidence that the previous inclusion is noncanonical.
 	Orphaned bool
-	// DefinitiveFailure means the authorization cannot succeed in the future.
-	// An EVM revert without successful nonce consumption is not enough.
-	DefinitiveFailure bool
+	// Failed is a positively unsuccessful provider attempt, not proof that the
+	// authorization never escaped. It does not permit another POST of that intent.
+	Failed bool
 }
 
 var errLostClaim = errors.New("storage I/O lease lost")
 
 type Worker struct {
-	store       *Store
-	binding     Binding
-	providers   map[string]Provider
-	providerIDs []string
-	assessment  *provider.Policy
-	logger      *slog.Logger
+	store          *Store
+	binding        Binding
+	providers      map[string]Provider
+	providerIDs    []string
+	routeProviders []string
+	routeBases     []string
+	assessment     *provider.Policy
+	logger         *slog.Logger
 }
 
 func NewWorker(s *Store, cfg Config) (*Worker, error) {
@@ -137,8 +140,13 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 		if p.ID == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
 			return nil, fmt.Errorf("invalid or duplicate storage provider %q", p.ID)
 		}
-		if p.RetrievalURL != "" && !validURL(p.RetrievalURL) {
-			return nil, fmt.Errorf("invalid retrieval route for storage provider %q", p.ID)
+		if p.RetrievalURL != "" {
+			if !validURL(p.RetrievalURL) {
+				return nil, fmt.Errorf("invalid retrieval route for storage provider %q", p.ID)
+			}
+			p.RetrievalURL = strings.TrimRight(p.RetrievalURL, "/")
+			w.routeProviders = append(w.routeProviders, p.ID)
+			w.routeBases = append(w.routeBases, p.RetrievalURL)
 		}
 		w.providers[p.ID] = p
 		w.providerIDs = append(w.providerIDs, p.ID)
@@ -264,30 +272,23 @@ type ioClaim struct {
 }
 
 func (s *Store) claimIO(ctx context.Context) (ioClaim, error) {
-	var c ioClaim
-	err := s.pool.QueryRow(ctx, `WITH next AS (
-		SELECT id FROM storage_io WHERE format = 1 AND claim_at <= statement_timestamp()
-		ORDER BY claim_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
-	)
-	UPDATE storage_io AS w SET generation = generation + 1,
-		lease_until = clock_timestamp() + $1::bigint * interval '1 millisecond',
-		due_at = CASE WHEN due_at > statement_timestamp() THEN due_at END
-	FROM next WHERE w.id = next.id RETURNING w.id::text, w.kind, w.generation`, workLease.Milliseconds()).Scan(&c.id, &c.kind, &c.generation)
-	return c, err
+	row, err := s.q.ClaimIO(ctx, workLease.Milliseconds())
+	return ioClaim{id: row.ID, kind: row.Kind, generation: row.Generation}, err
 }
 
 func queueIO(ctx context.Context, tx pgx.Tx, id, kind string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO storage_io (id, kind) VALUES ($1::text::uuid, $2)`, id, kind)
-	return err
+	return storagesql.New(tx).QueueIO(ctx, storagesql.QueueIOParams{ID: id, Kind: kind})
 }
 
 func fenceIO(ctx context.Context, tx pgx.Tx, c ioClaim) error {
-	var generation int64
-	if err := tx.QueryRow(ctx, `SELECT generation FROM storage_io WHERE id = $1::text::uuid FOR UPDATE`, c.id).Scan(&generation); err != nil {
+	q := storagesql.New(tx)
+	generation, err := q.LockIOGeneration(ctx, c.id)
+	if err != nil {
 		return err
 	}
-	var live bool
-	if err := tx.QueryRow(ctx, `SELECT coalesce(lease_until > clock_timestamp(), false) FROM storage_io WHERE id = $1::text::uuid`, c.id).Scan(&live); err != nil {
+	// Read the clock only after any wait for the row lock.
+	live, err := q.IOLive(ctx, c.id)
+	if err != nil {
 		return err
 	}
 	if generation != c.generation || !live {
@@ -306,14 +307,9 @@ func finishIO(ctx context.Context, tx pgx.Tx, c ioClaim, delay time.Duration) er
 	if delay >= 0 {
 		delayMS = delay.Milliseconds()
 	}
-	_, err := tx.Exec(ctx, `UPDATE storage_io SET lease_until = NULL,
-		due_at = LEAST(due_at, CASE WHEN $2::bigint >= 0 THEN clock_timestamp() + $2 * interval '1 millisecond' END)
-		WHERE id = $1::text::uuid`, c.id, delayMS)
-	return err
+	return storagesql.New(tx).FinishIO(ctx, storagesql.FinishIOParams{ID: c.id, DelayMs: delayMS})
 }
 
 func newID(ctx context.Context, tx pgx.Tx) (string, error) {
-	var id string
-	err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&id)
-	return id, err
+	return storagesql.New(tx).NewID(ctx)
 }

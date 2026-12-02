@@ -14,21 +14,26 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Interest identifies one ordered admission entry, even when it shares a CID
 // with another entry. Only Protect can change after the interest is created.
 type Interest struct {
-	AdmissionID   string
-	EntryIndex    int
-	PieceCID      string
-	ProviderID    string
-	RetrievalURL  string
-	ObservedAt    time.Time
-	RetainedUntil time.Time
-	Protect       bool
+	AdmissionID string
+	EntryIndex  int
+	PieceCID    string
+	Protect     bool
+}
+
+// StagedSource is an admission-time observation of a parked copy identified
+// by provider and PieceCID. Retention does not establish witness validity.
+type StagedSource struct {
+	PieceCID, ProviderID, RetrievalURL string
+	ObservedAt, RetainedUntil          time.Time
 }
 
 // Binding identifies the single deployment against which this store protects pieces.
@@ -40,9 +45,14 @@ type Binding struct {
 
 type Store struct {
 	pool *pgxpool.Pool
+	q    *storagesql.Queries
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, q: storagesql.New(pool)} }
+
+func timestamp(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: true}
+}
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
@@ -83,7 +93,7 @@ func (s *Store) InstallBinding(ctx context.Context, tx pgx.Tx, b Binding) error 
 		b.ChainID, b.FWSS, b.Verifier, b.FilecoinPay, b.Payer); err != nil {
 		return err
 	}
-	return verifyBinding(ctx, tx, b)
+	return verifyBinding(ctx, storagesql.New(tx), b)
 }
 
 // VerifyBinding fails closed when the database has no matching backend pin.
@@ -92,15 +102,12 @@ func (s *Store) VerifyBinding(ctx context.Context, b Binding) error {
 	if err != nil {
 		return err
 	}
-	return verifyBinding(ctx, s.pool, b)
+	return verifyBinding(ctx, s.q, b)
 }
 
-func verifyBinding(ctx context.Context, db interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, b Binding) error {
-	var saved Binding
-	err := db.QueryRow(ctx, `SELECT chain_id, fwss, verifier, filecoin_pay, payer
-		FROM storage_backend_binding WHERE singleton`).Scan(&saved.ChainID, &saved.FWSS, &saved.Verifier, &saved.FilecoinPay, &saved.Payer)
+func verifyBinding(ctx context.Context, q *storagesql.Queries, b Binding) error {
+	row, err := q.VerifyBinding(ctx)
+	saved := Binding{ChainID: row.ChainID, FWSS: row.Fwss, Verifier: row.Verifier, FilecoinPay: row.FilecoinPay, Payer: row.Payer}
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && saved != b {
 		return errors.New("configured backend does not match the database pin")
 	}
@@ -108,7 +115,8 @@ func verifyBinding(ctx context.Context, db interface {
 }
 
 // LockPieces takes the coordination locks in canonical byte order. Call it
-// before ApplyInterests and before acquiring FWSS nonce or operation locks.
+// before recording staged sources, applying interests, or acquiring FWSS
+// nonce or operation locks.
 func (s *Store) LockPieces(ctx context.Context, tx pgx.Tx, cids []string) error {
 	keys := make([][]byte, 0, len(cids))
 	for _, cid := range cids {
@@ -121,8 +129,7 @@ func (s *Store) LockPieces(ctx context.Context, tx pgx.Tx, cids []string) error 
 	if len(keys) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO storage_pieces (piece_cid)
-		SELECT DISTINCT cid FROM unnest($1::bytea[]) AS t(cid) ORDER BY cid ON CONFLICT DO NOTHING`, keys); err != nil {
+	if err := storagesql.New(tx).EnsurePieces(ctx, keys); err != nil {
 		return err
 	}
 	return lockPieces(ctx, tx, keys)
@@ -133,18 +140,39 @@ func lockPieces(ctx context.Context, tx pgx.Tx, keys [][]byte) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT piece_cid FROM storage_pieces WHERE piece_cid = ANY($1::bytea[])
-		ORDER BY piece_cid FOR UPDATE`, keys)
-	return err
+	return storagesql.New(tx).LockPieces(ctx, keys)
 }
 
 func duePiece(ctx context.Context, tx pgx.Tx, key []byte) error {
-	_, err := tx.Exec(ctx, `UPDATE storage_pieces SET plan_after = LEAST(plan_after, statement_timestamp()) WHERE piece_cid = $1`, key)
-	return err
+	return storagesql.New(tx).WakePiece(ctx, key)
+}
+
+// RecordStagedSources records attributed parking observations under the piece
+// locks and wakes reconciliation atomically when an observation changes a source.
+func (s *Store) RecordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource) error {
+	for _, source := range sources {
+		piece, err := piececid.ParseText(source.PieceCID)
+		if err != nil {
+			return err
+		}
+		if source.ProviderID == "" || !validURL(source.RetrievalURL) || source.ObservedAt.IsZero() || !source.RetainedUntil.After(source.ObservedAt) {
+			return errors.New("staged source requires provider, retrieval URL, and retention evidence")
+		}
+		changed, err := saveSource(ctx, tx, piece.Bytes, source.ProviderID, "", source.RetrievalURL, source.ObservedAt, source.RetainedUntil)
+		if err != nil {
+			return err
+		}
+		if changed {
+			if err := duePiece(ctx, tx, piece.Bytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ApplyInterests applies already-validated entry decisions under their piece
-// locks. Omit all source fields in a release/restoration if they are unchanged.
+// locks. Parking observations are independent of entry demand.
 func (s *Store) ApplyInterests(ctx context.Context, tx pgx.Tx, changes []Interest) error {
 	for _, change := range changes {
 		piece, err := piececid.ParseText(change.PieceCID)
@@ -159,38 +187,27 @@ func (s *Store) ApplyInterests(ctx context.Context, tx pgx.Tx, changes []Interes
 }
 
 func applyInterest(ctx context.Context, tx pgx.Tx, key []byte, change Interest) error {
-	var existingKey []byte
-	var saved Interest
-	err := tx.QueryRow(ctx, `SELECT piece_cid, provider_id, retrieval_url, observed_at, retained_until, protect
-		FROM storage_interests WHERE admission_id = $1::text::uuid AND entry_index = $2`,
-		change.AdmissionID, change.EntryIndex).Scan(&existingKey, &saved.ProviderID, &saved.RetrievalURL, &saved.ObservedAt, &saved.RetainedUntil, &saved.Protect)
+	q := storagesql.New(tx)
+	entryIndex := int64(change.EntryIndex)
+	existing, err := q.ReadInterest(ctx, storagesql.ReadInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		if !change.Protect || change.ProviderID == "" || !validURL(change.RetrievalURL) || change.ObservedAt.IsZero() || !change.RetainedUntil.After(change.ObservedAt) {
-			return errors.New("new interest requires demand and attributed parked-source evidence")
+		if !change.Protect {
+			return errors.New("new interest requires demand")
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO storage_interests
-			(admission_id, entry_index, piece_cid, provider_id, retrieval_url, observed_at, retained_until, protect)
-			VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, true)`, change.AdmissionID, change.EntryIndex,
-			key, change.ProviderID, change.RetrievalURL, change.ObservedAt, change.RetainedUntil); err != nil {
-			return err
-		}
-		if _, err := saveSource(ctx, tx, key, change.ProviderID, "", change.RetrievalURL, change.ObservedAt, change.RetainedUntil); err != nil {
+		if err := q.AddInterest(ctx, storagesql.AddInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex, PieceCid: key}); err != nil {
 			return err
 		}
 	case err != nil:
 		return err
 	default:
-		omitted := change.ProviderID == "" && change.RetrievalURL == "" && change.ObservedAt.IsZero() && change.RetainedUntil.IsZero()
-		if !bytes.Equal(existingKey, key) || !omitted && (change.ProviderID != saved.ProviderID || change.RetrievalURL != saved.RetrievalURL ||
-			!change.ObservedAt.Truncate(time.Microsecond).Equal(saved.ObservedAt) || !change.RetainedUntil.Truncate(time.Microsecond).Equal(saved.RetainedUntil)) {
-			return errors.New("interest source and piece identity are immutable")
+		if !bytes.Equal(existing.PieceCid, key) {
+			return errors.New("interest piece identity is immutable")
 		}
-		if saved.Protect == change.Protect {
+		if existing.Protect == change.Protect {
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_interests SET protect = $3 WHERE admission_id = $1::text::uuid AND entry_index = $2`,
-			change.AdmissionID, change.EntryIndex, change.Protect); err != nil {
+		if err := q.UpdateInterest(ctx, storagesql.UpdateInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex, Protect: change.Protect}); err != nil {
 			return err
 		}
 	}
@@ -203,23 +220,31 @@ func validURL(text string) bool {
 		u.RawQuery == "" && !u.ForceQuery && !strings.Contains(text, "#")
 }
 
-func saveSource(ctx context.Context, tx pgx.Tx, cid []byte, provider, ref, retrieval string, observed, retained time.Time) (string, error) {
-	// Later successful observations may reuse the source; an older observation
-	// cannot overwrite newer guarantees or resurrect an explicitly lost copy.
-	var id string
-	err := tx.QueryRow(ctx, `INSERT INTO storage_staged_sources AS s
-		(piece_cid, provider_id, reference, retrieval_url, observed_at, retained_until)
-		VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (piece_cid, provider_id, reference) DO UPDATE
-		SET retrieval_url = EXCLUDED.retrieval_url, observed_at = EXCLUDED.observed_at,
-		    retained_until = CASE WHEN s.unavailable_at IS NULL THEN GREATEST(s.retained_until, EXCLUDED.retained_until) ELSE EXCLUDED.retained_until END,
-		    unavailable_at = NULL
-		WHERE s.observed_at <= EXCLUDED.observed_at AND (s.unavailable_at IS NULL OR s.unavailable_at < EXCLUDED.observed_at)
-		RETURNING id::text`, cid, provider, ref, retrieval, observed, retained).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = tx.QueryRow(ctx, `SELECT id::text FROM storage_staged_sources WHERE piece_cid = $1 AND provider_id = $2 AND reference = $3`,
-			cid, provider, ref).Scan(&id)
+func saveSource(ctx context.Context, tx pgx.Tx, cid []byte, provider, ref, retrieval string, observed, retained time.Time) (bool, error) {
+	// Older evidence cannot replace a newer route or revive a lost copy.
+	// Equal evidence may extend a live guarantee without changing its route.
+	// A fresh observation after loss starts a new retention guarantee.
+	n, err := storagesql.New(tx).SaveSource(ctx, storagesql.SaveSourceParams{
+		PieceCid: cid, ProviderID: provider, Reference: ref, RetrievalUrl: retrieval,
+		ObservedAt: timestamp(observed), RetainedUntil: timestamp(retained),
+	})
+	return n != 0, err
+}
+
+const witnessSourceLimit = 8
+
+// WitnessSources returns candidate routes, not proof of witness readiness. The
+// caller must authorize the PieceCID against the applicable client membership
+// and verify witnesses from any route it uses.
+func (w *Worker) WitnessSources(ctx context.Context, pieceCID string) ([]string, error) {
+	piece, err := piececid.ParseText(pieceCID)
+	if err != nil {
+		return nil, err
 	}
-	return id, err
+	return w.store.q.WitnessRoutes(ctx, storagesql.WitnessRoutesParams{
+		PieceCid: piece.Bytes, PieceText: piece.String(),
+		RouteProviders: w.routeProviders, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
+	})
 }
 
 // Progress reports current exact placement work by distinct provider. Physical
@@ -229,31 +254,26 @@ type Progress struct {
 	PlannedProviders     []string `json:"plannedProviders"`
 }
 
-func (s *Store) Progress(ctx context.Context, cid string) (Progress, error) {
+func (w *Worker) Progress(ctx context.Context, cid string) (Progress, error) {
 	piece, err := piececid.ParseText(cid)
 	if err != nil {
 		return Progress{}, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT provider_id, bool_or(state = 'committed') FROM storage_placements
-		WHERE piece_cid = $1 AND state IN ('waiting', 'ready', 'frozen', 'committed') GROUP BY provider_id`, piece.Bytes)
+	rows, err := w.store.q.ProviderCoverage(ctx, storagesql.ProviderCoverageParams{
+		PieceCid: piece.Bytes, EligibleProviders: w.eligibleIDs(),
+	})
 	if err != nil {
 		return Progress{}, err
 	}
-	defer rows.Close()
 	p := Progress{EstablishedProviders: []string{}, PlannedProviders: []string{}}
-	for rows.Next() {
-		var id string
-		var established bool
-		if err := rows.Scan(&id, &established); err != nil {
-			return Progress{}, err
-		}
-		if established {
-			p.EstablishedProviders = append(p.EstablishedProviders, id)
+	for _, row := range rows {
+		if row.Established {
+			p.EstablishedProviders = append(p.EstablishedProviders, row.ProviderID)
 		} else {
-			p.PlannedProviders = append(p.PlannedProviders, id)
+			p.PlannedProviders = append(p.PlannedProviders, row.ProviderID)
 		}
 	}
 	slices.Sort(p.EstablishedProviders)
 	slices.Sort(p.PlannedProviders)
-	return p, rows.Err()
+	return p, nil
 }

@@ -31,8 +31,8 @@ func TestPieceSourceRequiresDirectCurrentFullLength(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/provider/public/"+cid {
-					t.Errorf("HEAD used an unexpected route: %s", r.URL.Path)
+				if r.URL.EscapedPath() != "/provider%2Fpublic/"+cid {
+					t.Errorf("HEAD used an unexpected route: %s", r.URL.EscapedPath())
 					w.Header().Set("Content-Length", "127")
 					w.WriteHeader(http.StatusOK)
 					return
@@ -47,12 +47,20 @@ func TestPieceSourceRequiresDirectCurrentFullLength(t *testing.T) {
 				w.WriteHeader(tc.code)
 			}))
 			defer s.Close()
-			p, err := NewPieceSource(s.URL+"/provider/public/", time.Second)
+			p, err := NewPieceSource(s.URL+"/provider%2Fpublic/", time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := p.Head(t.Context(), cid, 127); !errors.Is(err, tc.want) {
+			gotURL, err := p.Head(t.Context(), cid, 127)
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("Head error = %v; want %v", err, tc.want)
+			}
+			wantURL := ""
+			if tc.want == nil {
+				wantURL = s.URL + "/provider%2Fpublic/" + cid
+			}
+			if gotURL != wantURL {
+				t.Fatalf("Head URL = %q; want %q", gotURL, wantURL)
 			}
 		})
 	}
@@ -69,7 +77,7 @@ func TestPieceSourceCannotEscapeConfiguredRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cid := range []string{"../private", "%2fprivate", "bafk?query=x", ""} {
-		if err := p.Head(t.Context(), cid, 127); !errors.Is(err, ErrPieceUnavailable) {
+		if _, err := p.Head(t.Context(), cid, 127); !errors.Is(err, ErrPieceUnavailable) {
 			t.Errorf("Head(%q) error = %v", cid, err)
 		}
 	}

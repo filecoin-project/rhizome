@@ -46,20 +46,31 @@ func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
 
 // Enqueue persists or recovers an exact call in the caller's acceptance transaction.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, operation, wake pgtype.UUID, call Call,
-	entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
-	return s.enqueue(ctx, tx, id, caller, "", operation, wake, call, entryCount, datasetID)
+	fwss string, entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
+	return s.enqueue(ctx, tx, id, caller, "", operation, wake, call, fwss, entryCount, datasetID)
 }
 
 // EnqueueProof retains the original Proving call in its action transaction.
 // The action and the request share a stable ID; wake identifies the dataset.
-func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, scope string) error {
-	_, err := s.enqueue(ctx, tx, id, callerProving, scope, id, wake, call, 0, nil)
+func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, fwss, scope string) error {
+	_, err := s.enqueue(ctx, tx, id, callerProving, scope, id, wake, call, fwss, 0, nil)
 	return err
 }
 
 func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, scope string, operation, wake pgtype.UUID,
-	call Call, entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
+	call Call, fwss string, entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
 	q := s.q.WithTx(tx)
+	if caller == CallerClient {
+		bound, err := q.ClientAdmissionBound(ctx, transactions.ClientAdmissionBoundParams{
+			AdmissionID: operation, RequestID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake,
+		})
+		if err != nil {
+			return pgtype.UUID{}, err
+		}
+		if !bound {
+			return pgtype.UUID{}, fmt.Errorf("%w: client transaction requires a matching admission and outcome wake", ErrInvalid)
+		}
+	}
 	if err := chainevidence.EnsureBasis(ctx, tx, call.ChainID); err != nil {
 		return pgtype.UUID{}, err
 	}
@@ -67,7 +78,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 		return pgtype.UUID{}, err
 	}
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerScope: scope, CallerOperationID: operation, WakeKey: wake,
-		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
+		ChainID: call.ChainID, Fwss: fwss, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	retained, err := q.Enqueue(ctx, args)
 	if errors.Is(err, pgx.ErrNoRows) {

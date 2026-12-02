@@ -45,54 +45,56 @@ func NewPieceSource(routePrefix string, timeout time.Duration) (*PieceSource, er
 	return &PieceSource{prefix: prefix, http: client}, nil
 }
 
-func (p *PieceSource) Head(ctx context.Context, pieceCID string, expectedRawSize uint64) error {
+// Head confirms access to a piece and returns the exact configured retrieval URL.
+func (p *PieceSource) Head(ctx context.Context, pieceCID string, expectedRawSize uint64) (string, error) {
 	// CID semantics are owned by the caller; here it must be a single safe
 	// path segment (the canonical PieceCIDv2 string is multibase base32).
 	if pieceCID == "" {
-		return fmt.Errorf("%w: missing PieceCID", ErrPieceUnavailable)
+		return "", fmt.Errorf("%w: missing PieceCID", ErrPieceUnavailable)
 	}
 	for i := range len(pieceCID) {
 		c := pieceCID[i]
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
-			return fmt.Errorf("%w: invalid PieceCID path segment", ErrPieceUnavailable)
+			return "", fmt.Errorf("%w: invalid PieceCID path segment", ErrPieceUnavailable)
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, p.prefix+pieceCID, nil)
+	retrievalURL := p.prefix + pieceCID
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, retrievalURL, nil)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrPieceUnavailable, err)
+		return "", fmt.Errorf("%w: %w", ErrPieceUnavailable, err)
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Cache-Control", "no-cache, no-store")
 	resp, err := p.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrPieceUnavailable, err)
+		return "", fmt.Errorf("%w: %w", ErrPieceUnavailable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: HTTP %d", ErrPieceUnavailable, resp.StatusCode)
+		return "", fmt.Errorf("%w: HTTP %d", ErrPieceUnavailable, resp.StatusCode)
 	}
 	if encoding := resp.Header.Values("Content-Encoding"); len(encoding) != 0 &&
 		(len(encoding) != 1 || !strings.EqualFold(encoding[0], "identity")) {
-		return fmt.Errorf("%w: incompatible Content-Encoding", ErrPieceUnavailable)
+		return "", fmt.Errorf("%w: incompatible Content-Encoding", ErrPieceUnavailable)
 	}
 	if len(resp.Header.Values("Content-Range")) != 0 {
-		return fmt.Errorf("%w: unexpected Content-Range", ErrPieceUnavailable)
+		return "", fmt.Errorf("%w: unexpected Content-Range", ErrPieceUnavailable)
 	}
 	for _, age := range resp.Header.Values("Age") {
 		if age != "0" {
-			return fmt.Errorf("%w: cached HEAD response", ErrPieceUnavailable)
+			return "", fmt.Errorf("%w: cached HEAD response", ErrPieceUnavailable)
 		}
 	}
 	length := resp.Header.Values("Content-Length")
 	if len(length) != 1 {
-		return fmt.Errorf("%w: missing or ambiguous Content-Length", ErrPieceUnavailable)
+		return "", fmt.Errorf("%w: missing or ambiguous Content-Length", ErrPieceUnavailable)
 	}
 	size, err := strconv.ParseUint(length[0], 10, 64)
 	if err != nil {
-		return fmt.Errorf("%w: invalid Content-Length", ErrPieceUnavailable)
+		return "", fmt.Errorf("%w: invalid Content-Length", ErrPieceUnavailable)
 	}
 	if size != expectedRawSize {
-		return fmt.Errorf("%w: got %d bytes, expected %d", ErrPieceSizeMismatch, size, expectedRawSize)
+		return "", fmt.Errorf("%w: got %d bytes, expected %d", ErrPieceSizeMismatch, size, expectedRawSize)
 	}
-	return nil
+	return retrievalURL, nil
 }

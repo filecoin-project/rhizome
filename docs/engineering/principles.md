@@ -11,9 +11,9 @@ Design for ongoing partial failure. Dependencies can be unavailable, requests ca
 Design recovery alongside execution:
 
 - Persist the intent, identity, and progress needed to resume or reconcile unfinished work after instance loss.
-- Treat an unknown external outcome as unresolved. Establish how to recover it or safely replay the same operation before relying on the integration.
+- Recover the accepted obligation; define how each integration resolves or safely replays unknown outcomes. Where explicitly allowed, replace unconfirmed work after a bounded wait without inferring the earlier effect did not happen. The [Curio backend contract](../design/execution-and-integrations.md#curio-backend-commitments) does this for protection, not for submission of client authorizations or destructive removals.
 - Define a recovery path for interruption before and after each durable write and external effect. Preserve domain invariants and distinguish a definitive domain failure from interrupted execution.
-- Checkpoint when restarting would lose necessary facts, change an escaped effect's identity, or risk material cost or deadlines. Cheap HEAD and RPC reads, admission simulation, polling, and response assembly can restart. Retain attributed results needed by policy or replay, and proof witnesses when recollection risks the round deadline.
+- Persist facts with a named recovery or decision consumer, integrity constraint, or crash boundary. Cheap HEAD and RPC reads, admission simulation, polling, and response assembly can restart. Add proof round and verified-witness checkpoints only if measured recollection cannot meet the takeover budget.
 
 Recoverability avoids software-created dead ends and retains the information needed to recover. Physical loss of every copy can still destroy the data.
 
@@ -35,7 +35,7 @@ Remove obsolete schema and compatibility paths once no supported running version
 
 A disconnected API client, cancelled context, or expired request deadline may stop an execution attempt. Durably accepted work continues until a separate domain action withdraws it.
 
-On shutdown, stop accepting requests and claiming work, then allow a bounded drain. Preserve unfinished work for recovery even if shutdown is interrupted. An issued external operation may still take effect after cancellation; retain its identity for outcome reconciliation.
+On shutdown, stop accepting requests and claiming work, then allow a bounded drain. Preserve unfinished obligations for recovery even if shutdown is interrupted. An issued external operation may still take effect after cancellation; retain its identity and the evidence required by its recovery contract.
 
 ## Make correctness contracts executable
 

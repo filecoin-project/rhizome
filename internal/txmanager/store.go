@@ -73,7 +73,8 @@ type Claim struct {
 	Signed      *SignedTx
 	Receipt     *receiptBlock
 	operationID pgtype.UUID
-	caller      string
+	fwss        string
+	callerScope string
 	issued      bool
 	replacement *SignedTx
 	requestID   pgtype.UUID
@@ -122,7 +123,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 			return err
 		}
 		c.ID = call.CallerOperationID.String()
-		c.operationID, c.caller, c.issued = call.CallerOperationID, call.CallerModule, call.Issued
+		c.operationID, c.fwss, c.callerScope, c.issued = call.CallerOperationID, call.Fwss, call.CallerScope, call.Issued
 		c.Call = readCall(call)
 		c.State = call.State
 		c.branch = call.Branch

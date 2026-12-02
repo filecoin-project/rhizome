@@ -14,9 +14,7 @@ type ClientUpload struct {
 	ChainID          int64
 	Fwss             string
 	ProviderID       string
-	ServiceUrl       string
-	RetrievalUrl     string
-	CreationUrl      string
+	ProviderScope    string
 	CreationDeadline pgtype.Timestamptz
 	MaxSize          uint64
 	PieceCid         pgtype.Text

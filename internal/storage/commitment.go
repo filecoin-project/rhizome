@@ -4,77 +4,72 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/provider"
+	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
-	resubmitGap       = time.Minute
-	maxSilentAttempts = 3
+	backendPlanBudget = 2 * time.Minute
+	backendCooldown   = time.Minute
+	backendLateBudget = 15 * time.Minute
+	maxPendingBatches = 4
 )
 
 type backendWork struct {
-	intent                        Intent
-	kind, dataset                 string
-	keys                          [][]byte
-	prepared                      []byte
-	latest                        Observation
-	current                       bool
-	targetRebound                 bool
-	revision, attempt, unanswered int64
-	latestHash                    string
-	lastIssue                     *time.Time
-	checkedAt                     time.Time
+	intent               Intent
+	dataset, statusHash  string
+	keys                 [][]byte
+	prepared             []byte
+	current              *Inclusion
+	issued, abandoned    bool
+	targetChanged        bool
+	targetApplies        bool
+	checkedAt, planUntil time.Time
+	trackUntil           time.Time
 }
 
 func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, error) {
 	var work backendWork
-	var intent, outcome []byte
-	var provider string
-	var nonce uint64
-	err := s.pool.QueryRow(ctx, `SELECT op.kind, op.provider_id, op.nonce::numeric, op.intent, op.prepared,
-		coalesce(b.dataset_id, op.id)::text, op.outcome_revision, op.current_inclusion_revision IS NOT NULL, o.observation,
-		coalesce(latest.attempt, 0), latest.issued_at, coalesce(known.tx_hash, ''),
-		coalesce(latest.attempt, 0) - coalesce(known.attempt, 0), clock_timestamp(),
-		coalesce(d.state = 'failed' OR d.state = 'accepting' AND d.dataset_id <> (op.intent #>> '{Creation,DataSetID}')::numeric, false)
-		FROM storage_backend_operations op LEFT JOIN storage_batches b ON b.id = op.id
-		LEFT JOIN storage_datasets d ON d.id = b.dataset_id
-		LEFT JOIN storage_backend_outcomes o ON o.operation_id = op.id AND o.revision = op.outcome_revision
-		LEFT JOIN LATERAL (SELECT attempt, issued_at FROM storage_submissions WHERE operation_id = op.id ORDER BY attempt DESC LIMIT 1) latest ON true
-		LEFT JOIN LATERAL (SELECT attempt, tx_hash FROM storage_submissions WHERE operation_id = op.id AND tx_hash IS NOT NULL
-			ORDER BY attempt DESC LIMIT 1) known ON true
-		WHERE op.id = $1::text::uuid`, id).Scan(&work.kind, &provider, &nonce, &intent, &work.prepared, &work.dataset,
-		&work.revision, &work.current, &outcome, &work.attempt, &work.lastIssue, &work.latestHash, &work.unanswered, &work.checkedAt,
-		&work.targetRebound)
+	row, err := s.q.ReadBackendWork(ctx, id)
 	if err != nil {
 		return work, err
 	}
-	if err := json.Unmarshal(intent, &work.intent); err != nil {
+	work.dataset, work.statusHash, work.prepared = row.Dataset, row.StatusHash, row.Prepared
+	work.issued, work.abandoned = row.Issued, row.Abandoned
+	work.targetChanged, work.targetApplies = row.TargetChanged, row.TargetApplies
+	work.checkedAt, work.planUntil, work.trackUntil = row.CheckedAt.Time, row.PlanUntil.Time, row.TrackUntil.Time
+	if err := json.Unmarshal(row.Intent, &work.intent); err != nil {
 		return work, err
 	}
-	if work.intent.ID != id || work.intent.ProviderID != provider || work.intent.Nonce != nonce || (work.kind == "create") != (work.intent.Creation == nil) {
+	if work.intent.ID != id || work.intent.ProviderID != row.ProviderID || work.intent.Nonce != row.Nonce ||
+		row.IsCreation != (work.intent.Creation == nil) || !row.IsCreation && work.intent.Creation.DataSetID != row.DatasetID {
 		return work, errors.New("backend operation disagrees with its frozen intent")
 	}
-	if len(outcome) != 0 {
-		if err := json.Unmarshal(outcome, &work.latest); err != nil {
+	if !row.IsCreation {
+		work.keys, err = s.q.BatchPieceCIDs(ctx, id)
+		if err != nil {
 			return work, err
 		}
 	}
-	if work.kind == "add" {
-		rows, err := s.pool.Query(ctx, `SELECT piece_cid FROM storage_batch_entries WHERE batch_id = $1::text::uuid ORDER BY entry_index`, id)
-		if err != nil {
-			return work, err
+	if row.EffectTxHash != "" {
+		effect := Inclusion{TxHash: row.EffectTxHash, BlockHash: row.EffectBlockHash, BlockNumber: row.EffectBlockNumber,
+			DataSetID: row.DatasetID, ClientDataSetID: row.Nonce, Success: true, Finalized: row.ReadyForAdditions}
+		if !row.IsCreation {
+			effect.ClientDataSetID = work.intent.Creation.ClientDataSetID
+			count := int(row.AssignmentCount)
+			if count != len(work.keys) || count != len(work.intent.PieceCIDs) || count == 0 {
+				return work, errors.New("backend assignment disagrees with its frozen batch")
+			}
+			effect.PieceIDs = make([]uint64, count)
+			for j := range effect.PieceIDs {
+				effect.PieceIDs[j] = row.AssignmentFirst + uint64(j)
+			}
 		}
-		work.keys, err = pgx.CollectRows(rows, pgx.RowTo[[]byte])
-		if err != nil {
-			return work, err
-		}
+		work.current = &effect
 	}
 	return work, nil
 }
@@ -87,6 +82,32 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	if work.intent.Binding != w.binding {
 		return errors.New("frozen backend operation belongs to a different deployment")
 	}
+	previous := work.current
+	if !work.targetApplies && (previous != nil || !work.abandoned || !work.trackUntil.IsZero()) {
+		return w.publishBackend(ctx, c, work, Observation{Orphaned: true})
+	}
+	// A creation has no accepting slot until it reaches depth. Its known
+	// prefinal inclusion remains useful while we watch it, but cannot reserve
+	// the slot past the same deadline as an otherwise unresolved creation.
+	if previous == nil || work.intent.Creation == nil && !previous.Finalized {
+		if work.abandoned {
+			if work.trackUntil.IsZero() || !work.checkedAt.Before(work.trackUntil) {
+				return w.finishBackend(ctx, c, -1)
+			}
+		} else if !work.checkedAt.Before(work.planUntil) || work.targetChanged {
+			return w.store.begin(ctx, func(tx pgx.Tx) error {
+				if _, err := lockBackend(ctx, tx, work); err != nil {
+					return err
+				}
+				return abandonBackend(ctx, tx, c, work, work.issued || !work.targetChanged, true)
+			})
+		}
+	}
+	if work.issued && work.statusHash == "" {
+		// The authorization may have escaped, but there is no status resource
+		// we can attribute to it. Do not retry the POST or discover a hash.
+		return w.finishBackend(ctx, c, work.planUntil.Sub(work.checkedAt))
+	}
 	provider, err := w.provider(work.intent.ProviderID)
 	if err != nil {
 		return err
@@ -98,24 +119,14 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	if len(work.prepared) == 0 {
 		return w.prepareBackend(ctx, c, work, ops)
 	}
-	if work.attempt == 0 {
+	if !work.issued {
 		return w.submitBackend(ctx, c, work, ops)
 	}
-	if work.targetRebound && !work.current {
-		if err := w.supersedeBatch(ctx, c, work); err != nil {
-			return err
-		}
-	}
-	var previous *Inclusion
-	if work.current {
-		previous = work.latest.Inclusion
-	}
-	observed, observeErr := ops.Observe(ctx, work.prepared, work.latestHash, previous)
+
+	observed, observeErr := ops.Observe(ctx, work.prepared, work.statusHash, previous)
 	if observed.Orphaned && previous != nil {
-		// Commit retirement before trying to install a possibly conflicting
-		// replacement. Positive orphan evidence remains useful even when
-		// discovery of the replacement hit an error.
-		return w.publishBackend(ctx, c, work, Observation{Orphaned: true})
+		// Commit positive retirement before trying to install a replacement.
+		return w.publishBackend(ctx, c, work, Observation{Orphaned: true, Failed: observed.Failed})
 	}
 	if observeErr != nil {
 		return observeErr
@@ -123,118 +134,105 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	if err := validateObservation(work.intent, observed); err != nil {
 		return err
 	}
-	if previous != nil && observed.Inclusion != nil && !sameEffect(previous, observed.Inclusion) {
-		return errors.New("backend effect changed without positive orphan evidence")
-	}
-	if observed.Orphaned || previous != nil && observed.DefinitiveFailure {
+	if previous != nil && observed.Failed {
 		return errors.New("backend observation contradicted its validated prior context")
 	}
-	if observed.DefinitiveFailure || observed.Inclusion != nil && !sameEvidence(work.latest.Inclusion, observed.Inclusion) {
+	if current := observed.Inclusion; current != nil && current.Success {
+		if previous == nil {
+			return w.publishBackend(ctx, c, work, observed)
+		}
+		if !sameEffect(previous, current) {
+			return errors.New("backend effect changed without positive orphan evidence")
+		}
+		if previous.BlockHash != "" && current.BlockHash == "" {
+			current.BlockHash, current.BlockNumber = previous.BlockHash, previous.BlockNumber
+		}
+		creation := work.intent.Creation == nil
+		current.Finalized = creation && (current.Finalized || previous.Finalized)
+		if previous.BlockHash != current.BlockHash || previous.Finalized != current.Finalized {
+			return w.publishBackend(ctx, c, work, observed)
+		}
+	}
+	if observed.Failed {
 		return w.publishBackend(ctx, c, work, observed)
 	}
-	if previous == nil && work.lastIssue != nil && !work.checkedAt.Before(work.lastIssue.Add(resubmitGap)) &&
-		(work.unanswered > 0 && work.unanswered < maxSilentAttempts || work.unanswered == 0 && observed.Retryable) {
-		return w.submitBackend(ctx, c, work, ops)
+	if previous != nil && (work.intent.Creation != nil || previous.Finalized) {
+		return w.finishBackend(ctx, c, checkInclusion)
 	}
-	delay := retryDelay
-	if previous != nil {
-		delay = checkInclusion
+	until := work.planUntil
+	if !work.trackUntil.IsZero() {
+		until = work.trackUntil
 	}
+	return w.finishBackend(ctx, c, min(retryDelay, until.Sub(work.checkedAt)))
+}
+
+func (w *Worker) finishBackend(ctx context.Context, c ioClaim, delay time.Duration) error {
 	return w.store.begin(ctx, func(tx pgx.Tx) error { return finishIO(ctx, tx, c, delay) })
 }
 
-// Rebinding creation to another on-chain dataset does not retarget an escaped
-// batch. Keep reconciling its exact authorization, but stop counting it toward
-// the current placement deficit. The replacement uses another placement ID.
-func (w *Worker) supersedeBatch(ctx context.Context, c ioClaim, work backendWork) error {
-	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		slot, anchor, err := lockBackend(ctx, tx, work)
-		if err != nil {
-			return err
-		}
-		if datasetChanged(work, slot, anchor) {
-			if err := setBatchPlacements(ctx, tx, c.id, "superseded"); err != nil {
-				return err
-			}
-		}
-		return fenceIO(ctx, tx, c)
-	})
-}
-
-func datasetChanged(work backendWork, slot string, anchor *Inclusion) bool {
-	return slot != work.dataset || anchor != nil &&
-		(anchor.DataSetID != work.intent.Creation.DataSetID || anchor.ClientDataSetID != work.intent.Creation.ClientDataSetID)
-}
-
-// Backend operations share the destination lock with batch freezing. Piece
-// locks, when needed, precede the slot/dataset and the operation row.
-func lockBackend(ctx context.Context, tx pgx.Tx, work backendWork) (string, *Inclusion, error) {
+// Keep the same piece -> provider lock order as batch freezing. The provider
+// lock also serializes creation, its slot, and all its additions.
+func lockBackend(ctx context.Context, tx pgx.Tx, work backendWork) (string, error) {
 	if err := lockPieces(ctx, tx, work.keys); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	current, err := lockSlot(ctx, tx, work.intent.ProviderID)
-	if err != nil {
-		return "", nil, err
-	}
-	anchor, scope, err := lockDataset(ctx, tx, work.dataset)
-	if err != nil {
-		return "", nil, err
-	}
-	if scope != work.intent.ProviderScope {
-		return "", nil, errors.New("backend operation and dataset have different provider scopes")
-	}
-	var revision int64
-	if err := tx.QueryRow(ctx, `SELECT outcome_revision FROM storage_backend_operations WHERE id = $1::text::uuid FOR UPDATE`, work.intent.ID).Scan(&revision); err != nil {
-		return "", nil, err
-	}
-	if revision != work.revision {
-		return "", nil, errLostClaim
-	}
-	return current, anchor, nil
+	slot, _, err := lockSlot(ctx, tx, work.intent.ProviderID)
+	return slot, err
 }
 
-func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, eligible bool) (bool, *Inclusion, error) {
-	slot, anchor, err := lockBackend(ctx, tx, work)
+func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, eligible []string) (bool, *Inclusion, error) {
+	slot, err := lockBackend(ctx, tx, work)
 	if err != nil {
 		return false, nil, err
 	}
-	if work.kind == "create" {
+	q := storagesql.New(tx)
+	state, err := q.BackendIssueState(ctx, c.id)
+	if err != nil {
+		return false, nil, err
+	}
+	if state.Closed {
+		return false, nil, errLostClaim
+	}
+	if state.Expired {
+		return false, nil, abandonBackend(ctx, tx, c, work, true, false)
+	}
+	if !slices.Contains(eligible, work.intent.ProviderID) {
+		return false, nil, abandonBackend(ctx, tx, c, work, work.intent.Creation == nil, false)
+	}
+	if work.intent.Creation == nil {
 		return true, nil, fenceIO(ctx, tx, c)
 	}
-	if datasetChanged(work, slot, anchor) {
-		if work.attempt == 0 {
-			return false, nil, cancelUnissuedBatch(ctx, tx, c)
-		}
-		return false, nil, finishIO(ctx, tx, c, retryDelay)
+	if slot != work.dataset {
+		return false, nil, abandonBackend(ctx, tx, c, work, false, false)
 	}
-	if work.attempt == 0 {
-		var allReady bool
-		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
-			SELECT 1 FROM storage_batch_entries e JOIN storage_placements p ON p.id = e.placement_id
-			JOIN storage_staged_sources s ON s.id = p.source_id WHERE e.batch_id = $1::text::uuid AND
-			(s.unavailable_at IS NOT NULL OR s.retained_until <= clock_timestamp() OR NOT EXISTS (
-			 SELECT 1 FROM storage_interests i WHERE i.piece_cid = e.piece_cid AND i.protect)))`, c.id).Scan(&allReady); err != nil {
-			return false, nil, err
-		}
-		if !allReady || !eligible {
-			return false, nil, cancelUnissuedBatch(ctx, tx, c)
-		}
+	anchor, scope, _, err := lockDataset(ctx, tx, work.dataset)
+	if err != nil {
+		return false, nil, err
 	}
 	if anchor == nil {
 		return false, nil, finishIO(ctx, tx, c, retryDelay)
 	}
+	applies, err := q.BatchTargetApplies(ctx, c.id)
+	if err != nil {
+		return false, nil, err
+	}
+	if !applies || scope != work.intent.ProviderScope || anchor.ClientDataSetID != work.intent.Creation.ClientDataSetID {
+		return false, nil, abandonBackend(ctx, tx, c, work, false, false)
+	}
+	allReady, err := q.BatchSourcesStillReady(ctx, storagesql.BatchSourcesStillReadyParams{
+		BatchID: c.id, EligibleProviders: eligible, ProtectionTarget: protectionTarget,
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	if !allReady {
+		return false, nil, abandonBackend(ctx, tx, c, work, false, false)
+	}
 	return true, anchor, fenceIO(ctx, tx, c)
 }
 
-func cancelUnissuedBatch(ctx context.Context, tx pgx.Tx, c ioClaim) error {
-	if err := setBatchPlacements(ctx, tx, c.id, "canceled"); err != nil {
-		return err
-	}
-	return finishIO(ctx, tx, c, -1)
-}
-
 func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
-	eligible := w.assessment.EligibleReplica(provider.ID(work.intent.ProviderID))
+	eligible := w.eligibleIDs()
 	var canPrepare bool
 	var anchor *Inclusion
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
@@ -254,10 +252,10 @@ func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork
 		return errors.New("provider preparation returned no exact request")
 	}
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		if _, _, err := lockBackend(ctx, tx, work); err != nil {
+		if _, err := lockBackend(ctx, tx, work); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_backend_operations SET prepared = $2 WHERE id = $1::text::uuid AND prepared IS NULL`, c.id, request); err != nil {
+		if err := storagesql.New(tx).SetBackendPrepared(ctx, storagesql.SetBackendPreparedParams{ID: c.id, Prepared: request}); err != nil {
 			return err
 		}
 		return finishIO(ctx, tx, c, 0)
@@ -265,17 +263,16 @@ func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork
 }
 
 func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
-	eligible := w.assessment.EligibleReplica(provider.ID(work.intent.ProviderID))
+	eligible := w.eligibleIDs()
 	var canSubmit bool
 	var anchor *Inclusion
-	attempt := work.attempt + 1
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
 		canSubmit, anchor, err = w.issueContext(ctx, tx, c, work, eligible)
 		if err != nil || !canSubmit {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO storage_submissions (operation_id, attempt) VALUES ($1::text::uuid, $2)`, c.id, attempt); err != nil {
+		if err := storagesql.New(tx).MarkBackendIssued(ctx, c.id); err != nil {
 			return err
 		}
 		return fenceIO(ctx, tx, c)
@@ -287,13 +284,13 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 		return err
 	}
 	if !validHash(hash) {
-		return errors.New("backend submission returned no valid transaction hash")
+		return errors.New("backend submission returned no valid status hash")
 	}
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		if _, _, err := lockBackend(ctx, tx, work); err != nil {
+		if _, err := lockBackend(ctx, tx, work); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_submissions SET tx_hash = $3 WHERE operation_id = $1::text::uuid AND attempt = $2`, c.id, attempt, hash); err != nil {
+		if err := storagesql.New(tx).SaveBackendStatus(ctx, storagesql.SaveBackendStatusParams{ID: c.id, StatusHash: hash}); err != nil {
 			return err
 		}
 		return finishIO(ctx, tx, c, retryDelay)
@@ -305,14 +302,15 @@ func validateObservation(intent Intent, observation Observation) error {
 	if i == nil {
 		return nil
 	}
-	if !validHash(i.TxHash) || !validHash(i.BlockHash) || i.Success && observation.DefinitiveFailure || !i.Success && len(i.PieceIDs) != 0 {
+	if !validHash(i.TxHash) || i.BlockHash != "" && !validHash(i.BlockHash) || i.BlockHash == "" && (i.BlockNumber != 0 || i.Finalized) ||
+		i.Success && (observation.Failed || observation.Orphaned) || !i.Success && len(i.PieceIDs) != 0 {
 		return errors.New("invalid backend inclusion evidence")
 	}
 	if !i.Success {
 		return nil
 	}
 	if intent.Creation == nil {
-		if i.DataSetID == 0 || i.ClientDataSetID != intent.Nonce || len(i.PieceIDs) != 0 {
+		if i.BlockHash == "" || i.DataSetID == 0 || i.ClientDataSetID != intent.Nonce || len(i.PieceIDs) != 0 {
 			return errors.New("creation inclusion differs from its frozen intent")
 		}
 		return nil
@@ -320,8 +318,11 @@ func validateObservation(intent Intent, observation Observation) error {
 	if i.DataSetID != intent.Creation.DataSetID || i.ClientDataSetID != intent.Creation.ClientDataSetID || len(i.PieceIDs) != len(intent.PieceCIDs) || len(i.PieceIDs) == 0 {
 		return errors.New("AddPieces inclusion differs from the frozen batch")
 	}
-	for j := 1; j < len(i.PieceIDs); j++ {
-		if i.PieceIDs[j-1] == math.MaxUint64 || i.PieceIDs[j] != i.PieceIDs[j-1]+1 {
+	if uint64(len(i.PieceIDs)-1) > math.MaxUint64-i.PieceIDs[0] {
+		return errors.New("AddPieces assignment overflows uint64")
+	}
+	for j, id := range i.PieceIDs {
+		if id != i.PieceIDs[0]+uint64(j) {
 			return errors.New("AddPieces outcome does not preserve ordered assignments")
 		}
 	}
@@ -329,126 +330,125 @@ func validateObservation(intent Intent, observation Observation) error {
 }
 
 func sameEffect(a, b *Inclusion) bool {
-	return a != nil && b != nil && a.TxHash == b.TxHash && a.BlockHash == b.BlockHash && a.BlockNumber == b.BlockNumber &&
-		a.DataSetID == b.DataSetID && a.ClientDataSetID == b.ClientDataSetID && a.Success == b.Success && slices.Equal(a.PieceIDs, b.PieceIDs)
-}
-
-func sameEvidence(a, b *Inclusion) bool {
-	return sameEffect(a, b) && a.Finalized == b.Finalized && a.ProviderTracked == b.ProviderTracked
+	return a.TxHash == b.TxHash && (a.BlockHash == "" || b.BlockHash == "" || a.BlockHash == b.BlockHash && a.BlockNumber == b.BlockNumber) &&
+		a.DataSetID == b.DataSetID && a.ClientDataSetID == b.ClientDataSetID && slices.Equal(a.PieceIDs, b.PieceIDs)
 }
 
 func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork, observation Observation) error {
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		slot, anchor, err := lockBackend(ctx, tx, work)
-		if err != nil {
+		if _, err := lockBackend(ctx, tx, work); err != nil {
 			return err
 		}
-		success := observation.Inclusion != nil && observation.Inclusion.Success
-		if success && work.kind == "add" && datasetChanged(work, slot, anchor) {
-			return errors.New("backend append observation conflicts with the current finalized dataset")
-		}
-		next := work.revision + 1
-		encoded, err := json.Marshal(observation)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO storage_backend_outcomes (operation_id, revision, observation)
-			VALUES ($1::text::uuid, $2, $3::jsonb)`, c.id, next, encoded); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_backend_operations SET outcome_revision = $2, current_inclusion_revision = CASE
-			WHEN $3::boolean THEN NULL WHEN $4::boolean THEN coalesce(current_inclusion_revision, $2) ELSE current_inclusion_revision END
-			WHERE id = $1::text::uuid`, c.id, next, observation.Orphaned, success); err != nil {
-			return err
-		}
-		var delay time.Duration
-		switch {
-		case observation.Orphaned:
-			if err := retireBackend(ctx, tx, work); err != nil {
+		q := storagesql.New(tx)
+		creation := work.intent.Creation == nil
+		parentApplies := true
+		if !creation {
+			var err error
+			parentApplies, err = q.BatchTargetApplies(ctx, c.id)
+			if err != nil {
 				return err
 			}
-		case observation.DefinitiveFailure:
-			if err := failBackend(ctx, tx, work); err != nil {
+			observation.Orphaned = observation.Orphaned || !parentApplies
+		}
+		if observation.Orphaned {
+			if err := q.ClearBackendEffect(ctx, c.id); err != nil {
 				return err
 			}
-			delay = -1
-		case success:
-			if work.kind == "create" {
-				if err := applyCreation(ctx, tx, c.id, observation.Inclusion); err != nil {
+			if !creation {
+				if err := q.ClearBatchAssignment(ctx, c.id); err != nil {
 					return err
 				}
-			} else if !work.current {
-				if err := w.applyAppend(ctx, tx, work, next, observation.Inclusion); err != nil {
-					return err
-				}
+				// The provider status may retain an earlier assignment after
+				// re-inclusion. Stop polling that status; replan a fresh Add.
+				return abandonBackend(ctx, tx, c, work, parentApplies, false)
 			}
-			delay = checkInclusion
-		default:
-			delay = retryDelay
+			if err := q.ClearCreationAssignment(ctx, c.id); err != nil {
+				return err
+			}
+			if observation.Failed || work.current.Finalized || work.abandoned || !work.checkedAt.Before(work.planUntil) {
+				return abandonBackend(ctx, tx, c, work, true, !observation.Failed)
+			}
+			return finishIO(ctx, tx, c, 0)
 		}
-		return finishIO(ctx, tx, c, delay)
+		if observation.Failed {
+			return abandonBackend(ctx, tx, c, work, true, false)
+		}
+		i := observation.Inclusion
+		if !creation && work.current == nil {
+			first, last := i.PieceIDs[0], i.PieceIDs[len(i.PieceIDs)-1]
+			// A deep reorg can reuse a numeric dataset ID under another
+			// provider's slot. Serialize publication by that exact chain key.
+			if err := q.LockAssignmentDataset(ctx, i.DataSetID); err != nil {
+				return err
+			}
+			overlaps, err := q.OverlappingAssignment(ctx, storagesql.OverlappingAssignmentParams{
+				DatasetID: i.DataSetID, ID: c.id, FirstID: first, LastID: last,
+			})
+			if err != nil {
+				return err
+			}
+			if overlaps {
+				// Neither observation proves the other batch is orphaned.
+				// Keep polling the saved status without claiming membership.
+				return finishIO(ctx, tx, c, retryDelay)
+			}
+		}
+		var blockNumber *uint64
+		if i.BlockHash != "" {
+			blockNumber = &i.BlockNumber
+		}
+		if err := q.SetBackendEffect(ctx, storagesql.SetBackendEffectParams{
+			ID: c.id, TxHash: i.TxHash, BlockHash: i.BlockHash, BlockNumber: blockNumber,
+		}); err != nil {
+			return err
+		}
+		if creation {
+			if err := q.SetCreationAssignment(ctx, storagesql.SetCreationAssignmentParams{
+				ID: c.id, DatasetID: i.DataSetID, ReadyForAdditions: i.Finalized,
+			}); err != nil {
+				return err
+			}
+		} else if work.current == nil {
+			if len(i.PieceIDs) != len(work.keys) {
+				return errors.New("backend outcome did not map every frozen entry")
+			}
+			if err := q.SetBatchAssignment(ctx, storagesql.SetBatchAssignmentParams{
+				ID: c.id, AssignmentFirst: i.PieceIDs[0], AssignmentCount: int32(len(i.PieceIDs)),
+			}); err != nil {
+				return err
+			}
+			if err := wakeBatch(ctx, tx, c.id); err != nil {
+				return err
+			}
+		}
+		return finishIO(ctx, tx, c, checkInclusion)
 	})
 }
 
-func applyCreation(ctx context.Context, tx pgx.Tx, id string, inclusion *Inclusion) error {
-	state := "pending"
-	var dataset *uint64
-	if inclusion.Finalized && inclusion.ProviderTracked {
-		state, dataset = "accepting", &inclusion.DataSetID
-	}
-	_, err := tx.Exec(ctx, `UPDATE storage_datasets SET state = $2, dataset_id = $3::numeric WHERE id = $1::text::uuid`, id, state, dataset)
-	return err
-}
-
-func (w *Worker) applyAppend(ctx context.Context, tx pgx.Tx, work backendWork, revision int64, inclusion *Inclusion) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO storage_placement_memberships (dataset_id, piece_id, placement_id, batch_id, inclusion_revision)
-		SELECT $2::numeric, ids.piece_id, e.placement_id, e.batch_id, $4 FROM storage_batch_entries e
-		JOIN unnest($3::numeric[]) WITH ORDINALITY AS ids(piece_id, entry_index) ON ids.entry_index = e.entry_index + 1
-		WHERE e.batch_id = $1::text::uuid`, work.intent.ID, inclusion.DataSetID, inclusion.PieceIDs, revision)
-	if err != nil {
+// Release only the planning reservation. An escaped operation is immutable;
+// a known status resource can still prove a late result on those exact entries.
+func abandonBackend(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, cooldown, track bool) error {
+	track = track && work.statusHash != ""
+	retryMS, lateMS := backendCooldown.Milliseconds(), backendLateBudget.Milliseconds()
+	q := storagesql.New(tx)
+	if err := q.AbandonBackend(ctx, storagesql.AbandonBackendParams{
+		ID: c.id, Cooldown: cooldown, Track: track, RetryMs: retryMS, LateMs: lateMS,
+	}); err != nil {
 		return err
 	}
-	if int64(len(inclusion.PieceIDs)) != tag.RowsAffected() {
-		return fmt.Errorf("backend outcome did not map every frozen entry")
-	}
-	if base := w.providers[work.intent.ProviderID].RetrievalURL; base != "" {
-		if _, err := tx.Exec(ctx, `UPDATE storage_placements p SET retrieval_url = $2 || '/' || x.cid
-			FROM storage_batch_entries e JOIN unnest($3::text[]) WITH ORDINALITY AS x(cid, entry_index)
-			ON x.entry_index = e.entry_index + 1 WHERE e.batch_id = $1::text::uuid AND p.id = e.placement_id`,
-			work.intent.ID, strings.TrimRight(base, "/"), work.intent.PieceCIDs); err != nil {
-			return err
+	if work.intent.Creation == nil {
+		if err := q.CloseDatasetSlot(ctx, storagesql.CloseDatasetSlotParams{ID: c.id, Cooldown: cooldown, RetryMs: retryMS}); err != nil {
 		}
-	}
-	return setBatchPlacements(ctx, tx, work.intent.ID, "committed")
-}
-
-func retireBackend(ctx context.Context, tx pgx.Tx, work backendWork) error {
-	if work.kind == "create" {
-		_, err := tx.Exec(ctx, `UPDATE storage_datasets SET state = 'closed', dataset_id = NULL WHERE id = $1::text::uuid`, work.intent.ID)
+	} else if err := wakeBatch(ctx, tx, c.id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM storage_placement_memberships WHERE batch_id = $1::text::uuid`, work.intent.ID); err != nil {
-		return err
+	delay := time.Duration(-1)
+	if track {
+		delay = 0
 	}
-	return setBatchPlacements(ctx, tx, work.intent.ID, "frozen")
+	return finishIO(ctx, tx, c, delay)
 }
 
-func failBackend(ctx context.Context, tx pgx.Tx, work backendWork) error {
-	if work.kind != "create" {
-		return setBatchPlacements(ctx, tx, work.intent.ID, "failed")
-	}
-	if _, err := tx.Exec(ctx, `UPDATE storage_datasets SET state = 'failed', dataset_id = NULL WHERE id = $1::text::uuid`, work.intent.ID); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `UPDATE storage_dataset_slots SET current_id = NULL WHERE current_id = $1::text::uuid`, work.intent.ID)
-	return err
-}
-
-func setBatchPlacements(ctx context.Context, tx pgx.Tx, id, state string) error {
-	_, err := tx.Exec(ctx, `WITH changed AS (
-		UPDATE storage_placements p SET state = $2 FROM storage_batch_entries e
-		WHERE e.batch_id = $1::text::uuid AND e.placement_id = p.id AND p.state <> $2 RETURNING p.piece_cid
-	)
-	UPDATE storage_pieces SET plan_after = LEAST(plan_after, statement_timestamp()) WHERE piece_cid IN (SELECT piece_cid FROM changed)`, id, state)
-	return err
+func wakeBatch(ctx context.Context, tx pgx.Tx, id string) error {
+	return storagesql.New(tx).WakeBatchPieces(ctx, id)
 }

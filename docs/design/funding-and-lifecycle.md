@@ -68,6 +68,8 @@ Exact client preflight, suitable Upload-SP selection, and the [parked-source che
 
 ## Incoming-rail settlement
 
+The settlement workflow below is a design, not an implemented worker.
+
 Reconcile each incoming Filecoin Pay v1 rail at `(chain_id, rail_id)`. Payments chooses the target epoch and owns settlement intent and actual progress; Transaction management owns the call's execution and revisable outcome.
 
 1. Read applicable outcomes for the rail's outstanding or revised intents and refresh rail/proving evidence if needed. Apply matched receipt evidence idempotently under the rail lock. Retain actual progress and amounts by intent and receipt, not by the requested target.

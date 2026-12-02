@@ -7,26 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
 )
 
 const dataSetsPath = "/pdp/data-sets"
 
 func (op Operation) valid() bool {
-	if op.Nonce == 0 || len(op.Body) == 0 || len(op.Calldata) < 4 || op.Value == nil || op.Value.Sign() < 0 {
+	if op.Nonce == 0 || len(op.Body) == 0 {
 		return false
 	}
 	switch op.Kind {
 	case Create:
-		return op.DataSetID == 0 && op.Nonce == op.ClientDataSetID && len(op.PieceCIDs) == 0
+		return op.DataSetID == 0 && op.Nonce == op.ClientDataSetID && op.PieceCount == 0
 	case Add:
-		return op.DataSetID != 0 && op.ClientDataSetID != 0 && op.Nonce != op.ClientDataSetID && len(op.PieceCIDs) != 0 && op.CreationBlockHash != (common.Hash{})
+		return op.DataSetID != 0 && op.ClientDataSetID != 0 && op.Nonce != op.ClientDataSetID &&
+			op.PieceCount > 0 && op.PieceCount <= maxCalldata/128
 	default:
 		return false
 	}
@@ -46,24 +46,18 @@ func (op Operation) statusPath(hash common.Hash) string {
 	return op.submitPath() + "/added/" + hash.Hex()
 }
 
-// Submit posts the already-persisted JSON unchanged. The caller may retry it
-// on a bounded schedule after an ambiguous result and re-observation with no
-// known success or pending hash. FWSS caps this at one successful effect, not
-// one Curio transaction: an overlapping attempt can still revert and cost gas.
-// A consumed nonce must be observed, not retried to try to repair Curio status.
-func (c *Client) Submit(ctx context.Context, op Operation) (common.Hash, error) {
+// Submit issues one POST of the persisted body and returns the status key
+// from its 201 Location. Only the caller decides when to issue the request.
+func (c *Client) Submit(ctx context.Context, op Operation, creation *Inclusion) (common.Hash, error) {
 	if !op.valid() {
 		return common.Hash{}, errors.New("invalid frozen backend operation")
 	}
-	view, err := c.unusedNonce(ctx, op.Nonce)
-	if err != nil {
-		return common.Hash{}, err
-	}
 	if op.Kind == Add {
-		if err := c.checkCreation(ctx, view, op.CreationBlockNumber, op.CreationBlockHash); err != nil {
-			return common.Hash{}, err
+		if !creation.isCreation() || !creation.Finalized ||
+			creation.DataSetID != op.DataSetID || creation.ClientDataSetID != op.ClientDataSetID {
+			return common.Hash{}, ErrDatasetNotReady
 		}
-		if err := c.checkDataset(ctx, view, op.DataSetID, op.ClientDataSetID); err != nil {
+		if err := c.checkCreation(ctx, creation); err != nil {
 			return common.Hash{}, err
 		}
 	}
@@ -104,88 +98,167 @@ func parseHash(text string) (common.Hash, error) {
 	return hash, nil
 }
 
-type status struct {
-	confirmedHash  common.Hash
-	final, applied bool
-	retryable      bool
-	datasetID      uint64
-	pieceIDs       []uint64
-}
-
-func (s status) tracks(inclusion *Inclusion) bool {
-	return s.final && s.confirmedHash == inclusion.TxHash && s.applied == inclusion.Success &&
-		(!s.applied || s.datasetID == inclusion.DataSetID && slices.Equal(s.pieceIDs, inclusion.PieceIDs))
-}
-
-// ProviderRetryable is positive only when Curio reports that its correlated
-// original attempt failed or was orphaned. A 404 (including a lost tracking
-// row), pending status, or stale confirmation is not a drop signal. Call
-// Observe first to check chain effects; Submit checks the nonce again.
-func (c *Client) ProviderRetryable(ctx context.Context, op Operation, original common.Hash) (bool, error) {
-	if !op.valid() || original == (common.Hash{}) {
-		return false, errors.New("invalid backend status identity")
+// Observe consults only the saved status key. Curio supplies the result;
+// chain evidence locates the reported confirmation's block and checks
+// known canonicality or creation confidence.
+func (c *Client) Observe(ctx context.Context, op Operation, original common.Hash, previous *Inclusion) (Observation, error) {
+	if original == (common.Hash{}) {
+		return Observation{}, nil
 	}
-	provider, err := c.readStatus(ctx, op, original)
-	return provider.retryable, err
+	if !op.valid() {
+		return Observation{}, errors.New("invalid frozen backend operation")
+	}
+	// Recheck a known anchor before GET: an unavailable status endpoint
+	// (including a request timeout) must not hide a proven reorg.
+	anchorKnown := true
+	var anchorErr error
+	if previous != nil && previous.BlockHash != (common.Hash{}) {
+		block, err := c.priorInclusionBlock(ctx, previous.BlockNumber)
+		if block != nil && block.Hash != previous.BlockHash {
+			// A re-included AddPieces transaction can have different piece
+			// IDs. Do not observe it again through the old provider status.
+			return Observation{Orphaned: true, Failed: op.Kind == Add}, nil
+		}
+		anchorKnown, anchorErr = block != nil, err
+	}
+	state, err := c.readStatus(ctx, op, original, previous)
+	if err != nil {
+		return Observation{}, err
+	}
+	if state.Failed || state.Orphaned {
+		return state, nil
+	}
+	if !anchorKnown || state.Inclusion == nil {
+		return Observation{}, anchorErr
+	}
+	inclusion := state.Inclusion
+	if op.Kind == Add {
+		if previous != nil && previous.BlockHash != (common.Hash{}) && inclusion.TxHash == previous.TxHash {
+			inclusion.BlockHash, inclusion.BlockNumber = previous.BlockHash, previous.BlockNumber
+			return state, nil
+		}
+		block, err := c.confirmedBlock(ctx, inclusion.TxHash)
+		if err != nil || block == nil {
+			return Observation{}, err
+		}
+		inclusion.BlockHash, inclusion.BlockNumber = block.Hash, uint64(*block.Number)
+		return state, nil
+	}
+	if previous != nil && previous.Finalized && inclusion.TxHash == previous.TxHash && inclusion.DataSetID == previous.DataSetID {
+		return Observation{Inclusion: previous}, nil
+	}
+	state.Inclusion, err = c.creationOutcome(ctx, inclusion)
+	return state, err
 }
 
-func (c *Client) readStatus(ctx context.Context, op Operation, hash common.Hash) (status, error) {
+func (c *Client) readStatus(ctx context.Context, op Operation, hash common.Hash, previous *Inclusion) (Observation, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+op.statusPath(hash), nil)
 	if err != nil {
-		return status{}, err
+		return Observation{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return status{}, fmt.Errorf("read Curio %s status: %w", op.Kind, err)
+		return Observation{}, fmt.Errorf("read Curio %s status: %w", op.Kind, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return status{}, nil
+		return Observation{}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return status{}, fmt.Errorf("read Curio %s status: HTTP %d", op.Kind, resp.StatusCode)
+		return Observation{}, fmt.Errorf("read Curio %s status: HTTP %d", op.Kind, resp.StatusCode)
 	}
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
-	var original, confirmed, txStatus string
-	var ok *bool
-	var applied bool
-	var dataset *uint64
-	var ids []uint64
-	if op.Kind == Create {
-		var wire pdphttp.CreateStatus
-		if err := decoder.Decode(&wire); err != nil {
-			return status{}, fmt.Errorf("decode Curio create status: %w", err)
-		}
-		original, confirmed, txStatus, ok, applied, dataset = wire.CreateMessageHash, wire.ConfirmedTxHash, wire.TxStatus, wire.OK, wire.DataSetCreated, wire.DataSetID
-	} else {
-		var wire struct {
-			pdphttp.AddStatus
-			DataSetID *uint64 `json:"dataSetId"`
-		}
-		if err := decoder.Decode(&wire); err != nil {
-			return status{}, fmt.Errorf("decode Curio add status: %w", err)
-		}
-		original, confirmed, txStatus, ok, applied, dataset, ids = wire.TxHash, wire.ConfirmedTxHash, wire.TxStatus, wire.AddMessageOK, wire.PiecesAdded, wire.DataSetID, wire.ConfirmedPieceIDs
-		if dataset == nil || *dataset != op.DataSetID {
-			return status{}, errors.New("Curio status refers to a different dataset")
+	var wire struct {
+		CreateMessageHash string    `json:"createMessageHash"`
+		TxHash            string    `json:"txHash"`
+		ConfirmedTxHash   string    `json:"confirmedTxHash"`
+		TxStatus          string    `json:"txStatus"`
+		DataSetID         uint64    `json:"dataSetId"`
+		OK                *bool     `json:"ok"`
+		DataSetCreated    bool      `json:"dataSetCreated"`
+		AddMessageOK      *bool     `json:"addMessageOk"`
+		PiecesAdded       bool      `json:"piecesAdded"`
+		PieceCount        int       `json:"pieceCount"`
+		ConfirmedPieceIDs []*uint64 `json:"confirmedPieceIds"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 64<<10))
+	if err := decoder.Decode(&wire); err != nil {
+		return Observation{}, fmt.Errorf("decode Curio %s status: %w", op.Kind, err)
+	}
+	if decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return Observation{}, errors.New("invalid trailing data in Curio status response")
+	}
+	original, ok, applied := wire.CreateMessageHash, wire.OK, wire.DataSetCreated
+	if op.Kind == Add {
+		original, ok, applied = wire.TxHash, wire.AddMessageOK, wire.PiecesAdded
+		if wire.DataSetID != op.DataSetID || wire.PieceCount != op.PieceCount {
+			return Observation{}, errors.New("Curio status does not match the backend dataset and piece count")
 		}
 	}
 	if got, err := parseHash(original); err != nil || got != hash {
-		return status{}, errors.New("Curio status refers to a different original transaction")
+		return Observation{}, errors.New("Curio status refers to a different original transaction")
 	}
-	out := status{confirmedHash: hash, retryable: txStatus == "failed" || txStatus == "reorged"}
-	if confirmed != "" {
-		out.confirmedHash, err = parseHash(confirmed)
+	var confirmed common.Hash
+	if wire.ConfirmedTxHash != "" {
+		confirmed, err = parseHash(wire.ConfirmedTxHash)
 		if err != nil {
-			return status{}, err
+			return Observation{}, err
 		}
 	}
-	if txStatus == "confirmed" && ok != nil && *ok == applied && (!applied || dataset != nil) {
-		out.final, out.applied, out.pieceIDs = true, applied, ids
-		if dataset != nil {
-			out.datasetID = *dataset
+	terminal := func(failed bool) Observation {
+		if previous == nil {
+			return Observation{Failed: true}
+		}
+		// The original hash is the wait row's key, not the hash that
+		// this status invalidates. Do not retire a previous inclusion
+		// based on an unbound status or one tied to another replacement.
+		if confirmed == (common.Hash{}) || confirmed != previous.TxHash {
+			return Observation{}
+		}
+		return Observation{Failed: failed, Orphaned: true}
+	}
+	switch wire.TxStatus {
+	case "pending":
+		return Observation{}, nil
+	case "reorged":
+		// The wait row can change independently of the applied flags.
+		return terminal(false), nil
+	case "failed":
+		return terminal(true), nil
+	case "confirmed":
+		if ok != nil && !*ok {
+			if applied || len(wire.ConfirmedPieceIDs) != 0 || op.Kind == Create && wire.DataSetID != 0 {
+				return Observation{}, errors.New("Curio reverted status contradicts its reported result")
+			}
+			return terminal(true), nil
+		}
+		if ok == nil || !applied {
+			return Observation{}, nil // Curio has not finished applying the outcome.
+		}
+	default:
+		return Observation{}, fmt.Errorf("unrecognized Curio transaction status %q", wire.TxStatus)
+	}
+	if wire.DataSetID == 0 || len(wire.ConfirmedPieceIDs) != op.PieceCount {
+		return Observation{}, errors.New("Curio confirmed status lacks the expected dataset or piece assignments")
+	}
+	// Skiff can publish inferred assignments as confirmed without having
+	// observed an actual transaction. Only its explicit hash can anchor Add.
+	if confirmed == (common.Hash{}) {
+		if op.Kind == Add {
+			return Observation{}, nil
+		}
+		confirmed = hash
+	}
+	var ids []uint64
+	if op.Kind == Add {
+		ids = make([]uint64, op.PieceCount)
+		for i, id := range wire.ConfirmedPieceIDs {
+			if id == nil || i > 0 && (ids[i-1] == math.MaxUint64 || *id != ids[i-1]+1) {
+				return Observation{}, errors.New("Curio confirmed status lacks ordered piece assignments")
+			}
+			ids[i] = *id
 		}
 	}
-	return out, nil
+	return Observation{Inclusion: &Inclusion{TxHash: confirmed, DataSetID: wire.DataSetID,
+		ClientDataSetID: op.ClientDataSetID, PieceIDs: ids, Success: true}}, nil
 }

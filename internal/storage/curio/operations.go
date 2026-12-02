@@ -43,17 +43,7 @@ func (p Operations) Submit(ctx context.Context, request []byte, creation *storag
 	if err := json.Unmarshal(request, &op); err != nil {
 		return "", err
 	}
-	if op.Kind == commitment.Add {
-		if creation == nil || !creation.Success || !creation.Finalized || !creation.ProviderTracked ||
-			creation.DataSetID != op.DataSetID || creation.ClientDataSetID != op.ClientDataSetID {
-			return "", commitment.ErrDatasetNotReady
-		}
-		// Refresh chain evidence without changing the saved authorization,
-		// request body, or destination identity.
-		op.CreationBlockHash = common.HexToHash(creation.BlockHash)
-		op.CreationBlockNumber = creation.BlockNumber
-	}
-	hash, err := p.commit.Submit(ctx, op)
+	hash, err := p.commit.Submit(ctx, op, backendInclusion(creation))
 	if err != nil {
 		return "", err
 	}
@@ -61,55 +51,43 @@ func (p Operations) Submit(ctx context.Context, request []byte, creation *storag
 }
 
 func (p Operations) Observe(ctx context.Context, request []byte, originalHash string, previous *storage.Inclusion) (storage.Observation, error) {
+	if originalHash == "" {
+		return storage.Observation{}, nil
+	}
+	var hash common.Hash
+	if err := hash.UnmarshalText([]byte(originalHash)); err != nil {
+		return storage.Observation{}, err
+	}
+	if hash == (common.Hash{}) {
+		return storage.Observation{}, errors.New("invalid Curio status transaction hash")
+	}
 	var op commitment.Operation
 	if err := json.Unmarshal(request, &op); err != nil {
 		return storage.Observation{}, err
 	}
-	var observed storage.Observation
-	if previous != nil {
-		canonical, err := p.commit.Canonical(ctx, backendInclusion(previous))
-		if err != nil {
-			return observed, err
-		}
-		if !canonical {
-			observed.Orphaned = true
-			return observed, nil
-		}
-	}
-	var hash common.Hash
-	if originalHash != "" {
-		if err := hash.UnmarshalText([]byte(originalHash)); err != nil {
-			return observed, err
-		}
-	}
-	inclusion, err := p.commit.Observe(ctx, op, hash)
-	if err != nil {
-		return observed, err
-	}
-	if inclusion != nil {
+	result, err := p.commit.Observe(ctx, op, hash, backendInclusion(previous))
+	observed := storage.Observation{Failed: result.Failed, Orphaned: result.Orphaned}
+	if inclusion := result.Inclusion; inclusion != nil {
 		observed.Inclusion = &storage.Inclusion{
-			TxHash: inclusion.TxHash.Hex(), BlockHash: inclusion.BlockHash.Hex(), BlockNumber: inclusion.BlockNumber,
-			DataSetID: inclusion.DataSetID, ClientDataSetID: inclusion.ClientDataSetID, PieceIDs: inclusion.PieceIDs,
-			Success: inclusion.Success, Finalized: inclusion.Finalized, ProviderTracked: inclusion.ProviderTracked,
+			TxHash: inclusion.TxHash.Hex(), BlockNumber: inclusion.BlockNumber,
+			DataSetID: inclusion.DataSetID, ClientDataSetID: inclusion.ClientDataSetID,
+			PieceIDs: inclusion.PieceIDs, Success: inclusion.Success, Finalized: inclusion.Finalized,
 		}
-		if !inclusion.Success && originalHash != "" {
-			// A reverted send did not consume the FWSS authorization; reissue
-			// only when Curio also reports that the saved attempt is retryable.
-			observed.Retryable, _ = p.commit.ProviderRetryable(ctx, op, hash)
+		if inclusion.BlockHash != (common.Hash{}) {
+			observed.Inclusion.BlockHash = inclusion.BlockHash.Hex()
 		}
-		return observed, nil
-	}
-	if originalHash != "" {
-		observed.Retryable, err = p.commit.ProviderRetryable(ctx, op, hash)
 	}
 	return observed, err
 }
 
 func backendInclusion(i *storage.Inclusion) *commitment.Inclusion {
+	if i == nil {
+		return nil
+	}
 	return &commitment.Inclusion{
 		TxHash: common.HexToHash(i.TxHash), BlockHash: common.HexToHash(i.BlockHash), BlockNumber: i.BlockNumber,
 		DataSetID: i.DataSetID, ClientDataSetID: i.ClientDataSetID, PieceIDs: i.PieceIDs,
-		Success: i.Success, Finalized: i.Finalized, ProviderTracked: i.ProviderTracked,
+		Success: i.Success, Finalized: i.Finalized,
 	}
 }
 

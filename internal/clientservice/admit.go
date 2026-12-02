@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -61,6 +62,9 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	}
 
 	evidence, err := a.checkBackendEvidence()
+	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", key.FWSS,
+		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
+		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
 	if err != nil {
 		return a.recoverAcceptedOrFail(ctx, req, key, err)
 	}
@@ -75,8 +79,6 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 
 	accept := Acceptance{
 		Client: a.client, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID, AddNonce: key, Binding: intent.Binding, Entries: entries,
-		PreflightBlockHash: intent.View.BlockHash.Hex(), PreflightBlockNumber: intent.View.BlockNumber,
-		BackendFunding: string(evidence.Funding), BackendCapacity: string(evidence.Capacity),
 		Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
 	}
 	if intent.CreateNonce != nil {

@@ -24,6 +24,7 @@ CREATE TRIGGER immutable_chain_deployments BEFORE UPDATE OR DELETE ON chain_depl
 
 ALTER TABLE client_uploads ADD FOREIGN KEY (chain_id, fwss) REFERENCES chain_deployments (chain_id, fwss);
 ALTER TABLE client_admissions ADD FOREIGN KEY (chain_id, fwss) REFERENCES chain_deployments (chain_id, fwss);
+ALTER TABLE tx_requests ADD FOREIGN KEY (chain_id, fwss) REFERENCES chain_deployments (chain_id, fwss);
 ALTER TABLE tx_fwss_nonce_claims ADD FOREIGN KEY (chain_id, fwss) REFERENCES chain_deployments (chain_id, fwss);
 ALTER TABLE chain_reconciliation_basis ADD FOREIGN KEY (chain_id) REFERENCES chain_networks (chain_id);
 ALTER TABLE senders ADD FOREIGN KEY (chain_id) REFERENCES chain_networks (chain_id);

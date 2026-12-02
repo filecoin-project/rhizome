@@ -13,16 +13,13 @@ import (
 )
 
 const admissionEntries = `-- name: AdmissionEntries :many
-SELECT upload_id::text, piece_cid, observed_at, retained_until, witness_ready
+SELECT upload_id::text, piece_cid
 FROM client_entries WHERE admission_id = $1 ORDER BY entry_index
 `
 
 type AdmissionEntriesRow struct {
-	UploadID      string
-	PieceCid      string
-	ObservedAt    pgtype.Timestamptz
-	RetainedUntil pgtype.Timestamptz
-	WitnessReady  bool
+	UploadID string
+	PieceCid string
 }
 
 func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID) ([]AdmissionEntriesRow, error) {
@@ -34,13 +31,7 @@ func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID)
 	var items []AdmissionEntriesRow
 	for rows.Next() {
 		var i AdmissionEntriesRow
-		if err := rows.Scan(
-			&i.UploadID,
-			&i.PieceCid,
-			&i.ObservedAt,
-			&i.RetainedUntil,
-			&i.WitnessReady,
-		); err != nil {
+		if err := rows.Scan(&i.UploadID, &i.PieceCid); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -60,50 +51,6 @@ func (q *Queries) AdmissionRequestID(ctx context.Context, id pgtype.UUID) (pgtyp
 	var transaction_request_id pgtype.UUID
 	err := row.Scan(&transaction_request_id)
 	return transaction_request_id, err
-}
-
-const admissionSources = `-- name: AdmissionSources :many
-SELECT e.entry_index, e.piece_cid, e.observed_at, e.retained_until, e.service_requested, u.provider_id, u.retrieval_url
-FROM client_entries e JOIN client_uploads u ON u.id = e.upload_id
-WHERE e.admission_id = $1 ORDER BY e.entry_index
-`
-
-type AdmissionSourcesRow struct {
-	EntryIndex       int32
-	PieceCid         string
-	ObservedAt       pgtype.Timestamptz
-	RetainedUntil    pgtype.Timestamptz
-	ServiceRequested bool
-	ProviderID       string
-	RetrievalUrl     string
-}
-
-func (q *Queries) AdmissionSources(ctx context.Context, admissionID pgtype.UUID) ([]AdmissionSourcesRow, error) {
-	rows, err := q.db.Query(ctx, admissionSources, admissionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []AdmissionSourcesRow
-	for rows.Next() {
-		var i AdmissionSourcesRow
-		if err := rows.Scan(
-			&i.EntryIndex,
-			&i.PieceCid,
-			&i.ObservedAt,
-			&i.RetainedUntil,
-			&i.ServiceRequested,
-			&i.ProviderID,
-			&i.RetrievalUrl,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const allocateAdmissionIDs = `-- name: AllocateAdmissionIDs :one
@@ -145,27 +92,6 @@ func (q *Queries) ApplyOutcome(ctx context.Context, arg ApplyOutcomeParams) erro
 	return err
 }
 
-const checkOutcomeWake = `-- name: CheckOutcomeWake :one
-SELECT (due_at IS NOT NULL AND due_at <= clock_timestamp())::boolean
-FROM client_admission_work WHERE admission_id = $1 FOR UPDATE
-`
-
-func (q *Queries) CheckOutcomeWake(ctx context.Context, admissionID pgtype.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, checkOutcomeWake, admissionID)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const clearInclusion = `-- name: ClearInclusion :exec
-UPDATE client_admissions SET current_inclusion_revision = NULL WHERE id = $1
-`
-
-func (q *Queries) ClearInclusion(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, clearInclusion, id)
-	return err
-}
-
 const consumeOutcomeWake = `-- name: ConsumeOutcomeWake :execrows
 UPDATE client_admission_work SET due_at = NULL
 WHERE admission_id = $1 AND due_at <= clock_timestamp()
@@ -182,13 +108,12 @@ func (q *Queries) ConsumeOutcomeWake(ctx context.Context, admissionID pgtype.UUI
 const createAdmission = `-- name: CreateAdmission :exec
 INSERT INTO client_admissions
     (id, transaction_request_id, client, chain_id, fwss, payer, add_nonce, create_nonce, client_dataset_id, dataset_id,
-     binding, entry_count, preflight_block_hash, preflight_block_number, backend_funding, backend_capacity, payee)
+     binding, entry_count, payee)
 VALUES ($1, $2, $3,
         $4::bigint, $5, $6,
         $7::"numeric", $8::"numeric",
         $9::"numeric", $10::numeric,
-        $11, $12, $13,
-        $14::numeric, $15, $16, $17)
+        $11, $12, $13)
 `
 
 type CreateAdmissionParams struct {
@@ -204,10 +129,6 @@ type CreateAdmissionParams struct {
 	DatasetID            *uint64
 	Binding              []byte
 	EntryCount           int32
-	PreflightBlockHash   string
-	PreflightBlockNumber uint64
-	BackendFunding       string
-	BackendCapacity      string
 	Payee                string
 }
 
@@ -225,32 +146,29 @@ func (q *Queries) CreateAdmission(ctx context.Context, arg CreateAdmissionParams
 		arg.DatasetID,
 		arg.Binding,
 		arg.EntryCount,
-		arg.PreflightBlockHash,
-		arg.PreflightBlockNumber,
-		arg.BackendFunding,
-		arg.BackendCapacity,
 		arg.Payee,
 	)
 	return err
 }
 
 const createEntries = `-- name: CreateEntries :execrows
-INSERT INTO client_entries (admission_id, client, chain_id, fwss, entry_index, upload_id, piece_cid, observed_at, retained_until, witness_ready)
-SELECT a.id, a.client, a.chain_id, a.fwss, e.n - 1, e.upload_id, e.piece_cid, e.observed_at, e.retained_until, true
+INSERT INTO client_entries (admission_id, client, chain_id, fwss, entry_index, upload_id, piece_cid)
+SELECT a.id, a.client, a.chain_id, a.fwss, e.n - 1, e.upload_id, e.piece_cid
 FROM client_admissions a
 CROSS JOIN ROWS FROM (unnest($1::uuid[]), unnest($2::text[]),
-                      unnest($3::timestamptz[]), unnest($4::timestamptz[]))
-    WITH ORDINALITY AS e(upload_id, piece_cid, observed_at, retained_until, n)
+                     unnest($3::text[]), unnest($4::text[]))
+    WITH ORDINALITY AS e(upload_id, piece_cid, provider_id, provider_scope, n)
 JOIN client_uploads u ON u.id = e.upload_id
 WHERE a.id = $5 AND u.client = a.client
   AND u.chain_id = a.chain_id AND u.fwss = a.fwss
+  AND u.provider_id = e.provider_id AND u.provider_scope = e.provider_scope
 `
 
 type CreateEntriesParams struct {
 	UploadIds      []pgtype.UUID
 	PieceCids      []string
-	ObservedTimes  []pgtype.Timestamptz
-	RetentionTimes []pgtype.Timestamptz
+	ProviderIds    []string
+	ProviderScopes []string
 	AdmissionID    pgtype.UUID
 }
 
@@ -258,8 +176,8 @@ func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) (i
 	result, err := q.db.Exec(ctx, createEntries,
 		arg.UploadIds,
 		arg.PieceCids,
-		arg.ObservedTimes,
-		arg.RetentionTimes,
+		arg.ProviderIds,
+		arg.ProviderScopes,
 		arg.AdmissionID,
 	)
 	if err != nil {
@@ -269,13 +187,12 @@ func (q *Queries) CreateEntries(ctx context.Context, arg CreateEntriesParams) (i
 }
 
 const createUpload = `-- name: CreateUpload :one
-INSERT INTO client_uploads (client, chain_id, fwss, provider_id, service_url, retrieval_url,
-                            creation_url, creation_deadline, max_size, piece_cid, piece_size)
-VALUES ($1, $2::bigint, $3::text,
-        $4, $5, $6,
-        $7, $8, $9::numeric,
-        nullif($10::text, ''), $11)
-RETURNING id, client, chain_id, fwss, provider_id, service_url, retrieval_url, creation_url, creation_deadline, max_size, piece_cid, piece_size
+INSERT INTO client_uploads
+    (client, chain_id, fwss, provider_id, provider_scope, creation_deadline, max_size, piece_cid, piece_size)
+VALUES ($1, $2::bigint, $3::text, $4,
+        $5, $6, $7::numeric,
+        nullif($8::text, ''), $9)
+RETURNING id, client, chain_id, fwss, provider_id, provider_scope, creation_deadline, max_size, piece_cid, piece_size
 `
 
 type CreateUploadParams struct {
@@ -283,9 +200,7 @@ type CreateUploadParams struct {
 	ChainID          int64
 	Fwss             string
 	ProviderID       string
-	ServiceUrl       string
-	RetrievalUrl     string
-	CreationUrl      string
+	ProviderScope    string
 	CreationDeadline pgtype.Timestamptz
 	MaxSize          uint64
 	PieceCid         string
@@ -298,9 +213,7 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Cli
 		arg.ChainID,
 		arg.Fwss,
 		arg.ProviderID,
-		arg.ServiceUrl,
-		arg.RetrievalUrl,
-		arg.CreationUrl,
+		arg.ProviderScope,
 		arg.CreationDeadline,
 		arg.MaxSize,
 		arg.PieceCid,
@@ -313,9 +226,7 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Cli
 		&i.ChainID,
 		&i.Fwss,
 		&i.ProviderID,
-		&i.ServiceUrl,
-		&i.RetrievalUrl,
-		&i.CreationUrl,
+		&i.ProviderScope,
 		&i.CreationDeadline,
 		&i.MaxSize,
 		&i.PieceCid,
@@ -363,45 +274,59 @@ func (q *Queries) DueOutcomes(ctx context.Context, arg DueOutcomesParams) ([]Due
 	return items, nil
 }
 
-const insertInclusion = `-- name: InsertInclusion :exec
-INSERT INTO client_inclusions (admission_id, inclusion_revision, dataset_id, block_hash)
-VALUES ($1, $2, $3::numeric, $4)
+const entryPieces = `-- name: EntryPieces :many
+SELECT piece_cid FROM client_entries WHERE admission_id = $1 ORDER BY entry_index
+`
+
+func (q *Queries) EntryPieces(ctx context.Context, admissionID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, entryPieces, admissionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var piece_cid string
+		if err := rows.Scan(&piece_cid); err != nil {
+			return nil, err
+		}
+		items = append(items, piece_cid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const insertInclusion = `-- name: InsertInclusion :execrows
+INSERT INTO client_inclusions (admission_id, inclusion_revision, chain_id, dataset_id, block_hash, first_piece_id, entry_count)
+SELECT id, $1::bigint, chain_id, $2::numeric, $3::text,
+       $4::numeric, entry_count
+FROM client_admissions WHERE id = $5 AND entry_count = $6::integer
 `
 
 type InsertInclusionParams struct {
-	AdmissionID       pgtype.UUID
 	InclusionRevision int64
 	DatasetID         uint64
 	BlockHash         string
+	FirstPieceID      uint64
+	AdmissionID       pgtype.UUID
+	EntryCount        int32
 }
 
-func (q *Queries) InsertInclusion(ctx context.Context, arg InsertInclusionParams) error {
-	_, err := q.db.Exec(ctx, insertInclusion,
-		arg.AdmissionID,
+func (q *Queries) InsertInclusion(ctx context.Context, arg InsertInclusionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertInclusion,
 		arg.InclusionRevision,
 		arg.DatasetID,
 		arg.BlockHash,
+		arg.FirstPieceID,
+		arg.AdmissionID,
+		arg.EntryCount,
 	)
-	return err
-}
-
-const installMemberships = `-- name: InstallMemberships :exec
-INSERT INTO client_memberships (chain_id, dataset_id, piece_id, admission_id, entry_index, inclusion_revision)
-SELECT a.chain_id, i.dataset_id, p.piece_id, a.id, p.n - 1, i.inclusion_revision
-FROM client_admissions a JOIN client_inclusions i ON i.admission_id = a.id
-CROSS JOIN unnest($1::numeric[]) WITH ORDINALITY AS p(piece_id, n)
-WHERE a.id = $2 AND i.inclusion_revision = $3
-`
-
-type InstallMembershipsParams struct {
-	PieceIds          []uint64
-	AdmissionID       pgtype.UUID
-	InclusionRevision int64
-}
-
-func (q *Queries) InstallMemberships(ctx context.Context, arg InstallMembershipsParams) error {
-	_, err := q.db.Exec(ctx, installMemberships, arg.PieceIds, arg.AdmissionID, arg.InclusionRevision)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const lockAdmission = `-- name: LockAdmission :one
@@ -433,48 +358,69 @@ func (q *Queries) LockAdmission(ctx context.Context, id pgtype.UUID) (LockAdmiss
 	return i, err
 }
 
-const membership = `-- name: Membership :one
-SELECT e.piece_cid, u.provider_id, u.service_url, u.retrieval_url, u.creation_url
-FROM client_memberships m
-JOIN client_entries e ON e.admission_id = m.admission_id AND e.entry_index = m.entry_index
-JOIN client_uploads u ON u.id = e.upload_id
-WHERE m.chain_id = $1::bigint
-    AND m.dataset_id = $2::numeric AND m.piece_id = $3::numeric
+const membership = `-- name: Membership :many
+SELECT e.piece_cid, i.admission_id, e.entry_index, i.inclusion_revision, a.fwss
+FROM client_inclusions i
+JOIN client_admissions a ON a.id = i.admission_id AND a.current_inclusion_revision = i.inclusion_revision
+JOIN tx_requests t ON t.id = a.transaction_request_id AND t.inclusion_revision = i.inclusion_revision
+JOIN chain_reconciliation_basis b ON b.chain_id = i.chain_id AND b.branch = t.validated_branch
+JOIN client_entries e ON e.admission_id = i.admission_id
+    AND e.entry_index = CASE WHEN i.piece_range @> $1::numeric
+                            THEN ($1::numeric - i.first_piece_id)::integer END
+WHERE numrange(i.chain_id::numeric, i.chain_id::numeric, '[]') @> $2::bigint::numeric
+    AND numrange(i.dataset_id, i.dataset_id, '[]') @> $3::numeric
+    AND i.piece_range @> $1::numeric
+LIMIT 2
 `
 
 type MembershipParams struct {
+	Piece   uint64
 	ChainID int64
 	Dataset uint64
-	Piece   uint64
 }
 
 type MembershipRow struct {
-	PieceCid     string
-	ProviderID   string
-	ServiceUrl   string
-	RetrievalUrl string
-	CreationUrl  string
+	PieceCid          string
+	AdmissionID       pgtype.UUID
+	EntryIndex        int32
+	InclusionRevision int64
+	Fwss              string
 }
 
-func (q *Queries) Membership(ctx context.Context, arg MembershipParams) (MembershipRow, error) {
-	row := q.db.QueryRow(ctx, membership, arg.ChainID, arg.Dataset, arg.Piece)
-	var i MembershipRow
-	err := row.Scan(
-		&i.PieceCid,
-		&i.ProviderID,
-		&i.ServiceUrl,
-		&i.RetrievalUrl,
-		&i.CreationUrl,
-	)
-	return i, err
+func (q *Queries) Membership(ctx context.Context, arg MembershipParams) ([]MembershipRow, error) {
+	rows, err := q.db.Query(ctx, membership, arg.Piece, arg.ChainID, arg.Dataset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MembershipRow
+	for rows.Next() {
+		var i MembershipRow
+		if err := rows.Scan(
+			&i.PieceCid,
+			&i.AdmissionID,
+			&i.EntryIndex,
+			&i.InclusionRevision,
+			&i.Fwss,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const nextProvingDataset = `-- name: NextProvingDataset :one
-SELECT m.dataset_id FROM client_memberships m
-JOIN client_admissions a ON a.id = m.admission_id
-WHERE m.chain_id = $1::bigint AND a.fwss = $2::text
-  AND m.dataset_id > $3::numeric
-ORDER BY m.dataset_id LIMIT 1
+SELECT i.dataset_id FROM client_inclusions i
+JOIN client_admissions a ON a.id = i.admission_id AND a.current_inclusion_revision = i.inclusion_revision
+JOIN tx_requests t ON t.id = a.transaction_request_id AND t.inclusion_revision = i.inclusion_revision
+JOIN chain_reconciliation_basis b ON b.chain_id = i.chain_id AND b.branch = t.validated_branch
+WHERE i.chain_id = $1::bigint AND a.fwss = $2::text
+  AND i.dataset_id > $3::numeric
+ORDER BY i.dataset_id LIMIT 1
 `
 
 type NextProvingDatasetParams struct {
@@ -492,8 +438,7 @@ func (q *Queries) NextProvingDataset(ctx context.Context, arg NextProvingDataset
 
 const readAdmission = `-- name: ReadAdmission :one
 SELECT id, transaction_request_id, client, chain_id, fwss, payer, add_nonce,
-       create_nonce, client_dataset_id, dataset_id, binding, preflight_block_hash, preflight_block_number,
-       backend_funding, backend_capacity, payee
+       create_nonce, client_dataset_id, dataset_id, binding, payee
 FROM client_admissions WHERE id = $1
 `
 
@@ -509,10 +454,6 @@ type ReadAdmissionRow struct {
 	ClientDatasetID      uint256.Int
 	DatasetID            *uint64
 	Binding              []byte
-	PreflightBlockHash   string
-	PreflightBlockNumber uint64
-	BackendFunding       string
-	BackendCapacity      string
 	Payee                string
 }
 
@@ -531,10 +472,6 @@ func (q *Queries) ReadAdmission(ctx context.Context, id pgtype.UUID) (ReadAdmiss
 		&i.ClientDatasetID,
 		&i.DatasetID,
 		&i.Binding,
-		&i.PreflightBlockHash,
-		&i.PreflightBlockNumber,
-		&i.BackendFunding,
-		&i.BackendCapacity,
 		&i.Payee,
 	)
 	return i, err
@@ -549,13 +486,41 @@ func (q *Queries) RegisterOutcomeWake(ctx context.Context, admissionID pgtype.UU
 	return err
 }
 
-const removeMemberships = `-- name: RemoveMemberships :exec
-DELETE FROM client_memberships WHERE admission_id = $1
+const requiredDeployments = `-- name: RequiredDeployments :many
+SELECT chain_id, fwss, client, payee FROM client_admissions
+UNION SELECT chain_id, fwss, client, ''::text FROM client_uploads
 `
 
-func (q *Queries) RemoveMemberships(ctx context.Context, admissionID pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, removeMemberships, admissionID)
-	return err
+type RequiredDeploymentsRow struct {
+	ChainID int64
+	Fwss    string
+	Client  string
+	Payee   string
+}
+
+func (q *Queries) RequiredDeployments(ctx context.Context) ([]RequiredDeploymentsRow, error) {
+	rows, err := q.db.Query(ctx, requiredDeployments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RequiredDeploymentsRow
+	for rows.Next() {
+		var i RequiredDeploymentsRow
+		if err := rows.Scan(
+			&i.ChainID,
+			&i.Fwss,
+			&i.Client,
+			&i.Payee,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const statusAdmission = `-- name: StatusAdmission :one
@@ -590,7 +555,8 @@ func (q *Queries) StatusAdmission(ctx context.Context, arg StatusAdmissionParams
 }
 
 const uploadByID = `-- name: UploadByID :one
-SELECT id, client, chain_id, fwss, provider_id, service_url, retrieval_url, creation_url, creation_deadline, max_size, piece_cid, piece_size FROM client_uploads WHERE client = $1 AND id = $2
+SELECT id, client, chain_id, fwss, provider_id, provider_scope, creation_deadline, max_size, piece_cid, piece_size FROM client_uploads
+WHERE client = $1 AND id = $2
     AND chain_id = $3::bigint AND fwss = $4::text
 `
 
@@ -615,9 +581,7 @@ func (q *Queries) UploadByID(ctx context.Context, arg UploadByIDParams) (ClientU
 		&i.ChainID,
 		&i.Fwss,
 		&i.ProviderID,
-		&i.ServiceUrl,
-		&i.RetrievalUrl,
-		&i.CreationUrl,
+		&i.ProviderScope,
 		&i.CreationDeadline,
 		&i.MaxSize,
 		&i.PieceCid,

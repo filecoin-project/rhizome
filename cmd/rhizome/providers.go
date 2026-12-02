@@ -32,11 +32,7 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 		return back, client, closeAll, err
 	}
 	client.GrantSigner = grant
-	type uploadTarget struct {
-		refresh func(context.Context, staging.RefreshRequest) (staging.RefreshResult, error)
-		upload  clientservice.UploadProvider
-	}
-	targets := make(map[clientservice.ProviderID]uploadTarget, len(cfg.providers))
+	targets := make(map[provider.ID]clientservice.UploadProvider, len(cfg.providers))
 	var policy provider.Policy
 	back.Assessment = &policy
 	client.Assessment = &policy
@@ -56,14 +52,13 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			return back, client, closeAll, diagnostic("could not open backend adapter", err)
 		}
 		closers = append(closers, adapter.Close)
-		id := clientservice.ProviderID(p.ID)
-		target := uploadTarget{upload: clientservice.UploadProvider{
-			ID: id, CreationURL: p.CreationURL, Audience: p.Audience, MaxSize: p.MaxSize,
-			Route:        clientservice.ProviderRoute{ServiceURL: p.PDPURL, RetrievalURL: p.RetrievalURL},
-			NativeDevnet: p.NativeDevnet,
-		}}
-		entry := storage.Provider{ID: p.ID, Scope: p.scope(), RetrievalURL: p.RetrievalURL}
-		if target.upload.NativeDevnet {
+		scopeID := p.scope(cfg.grantIssuer)
+		target := clientservice.UploadProvider{
+			ID: clientservice.ProviderID(p.ID), Scope: scopeID, Audience: p.Audience, MaxSize: p.MaxSize,
+			ServiceURL: p.PDPURL, RetrievalURL: p.RetrievalURL, CreationURL: p.CreationURL, NativeDevnet: p.NativeDevnet,
+		}
+		entry := storage.Provider{ID: p.ID, Scope: scopeID, RetrievalURL: p.RetrievalURL}
+		if target.NativeDevnet {
 			if binding.ChainID != signerrpc.DevnetChainID {
 				return back, client, closeAll, errors.New("native Curio requires the disposable backend chain")
 			}
@@ -73,16 +68,16 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 				return back, client, closeAll, err
 			}
 			closers = append(closers, native.Close)
-			entry.Operations, target.refresh = native, native.Staged
+			entry.Operations, target.Refresh = native, native.Staged
 		} else {
 			wire, err := staging.NewClient(staging.Config{Audience: p.Audience, RefreshURL: p.RefreshURL,
 				PullURL: p.PullURL, PullStatusURL: p.PullStatusURL, Timeout: 5 * time.Second, GrantTTL: time.Minute}, grant)
 			if err != nil {
 				return back, client, closeAll, err
 			}
-			entry.Operations, target.refresh = curio.NewOperations(adapter, wire, p.RetrievalURL), wire.Refresh
+			entry.Operations, target.Refresh = curio.NewOperations(adapter, wire, p.RetrievalURL), wire.Refresh
 		}
-		targets[id] = target
+		targets[provider.ID(p.ID)] = target
 		policy.AddConfigured(provider.Configured{
 			ID: provider.ID(p.ID), Approved: p.Approved, Endorsed: p.Endorsed,
 			AllowApprovedUpload: p.AllowApprovedUpload, HasCreationEndpoint: p.CreationURL != "",
@@ -90,15 +85,8 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 		back.Providers = append(back.Providers, entry)
 	}
 	client.LookupUpload = func(id provider.ID) (clientservice.UploadProvider, bool) {
-		target, ok := targets[clientservice.ProviderID(id)]
-		return target.upload, ok
-	}
-	client.Refresh = func(ctx context.Context, provider clientservice.ProviderID, route clientservice.ProviderRoute, request staging.RefreshRequest) (staging.RefreshResult, error) {
-		target, ok := targets[provider]
-		if !ok || target.upload.Route.ServiceURL != route.ServiceURL || target.upload.Route.RetrievalURL != route.RetrievalURL {
-			return staging.RefreshResult{}, errors.New("retained upload does not match the configured parking provider")
-		}
-		return target.refresh(ctx, request)
+		target, ok := targets[id]
+		return target, ok
 	}
 	return back, client, closeAll, nil
 }

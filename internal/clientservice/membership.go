@@ -3,7 +3,6 @@ package clientservice
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
 	"github.com/jackc/pgx/v5"
@@ -12,34 +11,31 @@ import (
 // ProviderID identifies an upload provider independently of its endpoints.
 type ProviderID string
 
-// ProviderRoute retains the configured PDP and direct retrieval endpoints
-// that were selected at upload preflight.
-type ProviderRoute struct {
-	ServiceURL   string
-	RetrievalURL string
-	CreationURL  string
-}
-
-func (r ProviderRoute) PieceURL(cid string) string {
-	return strings.TrimRight(r.RetrievalURL, "/") + "/" + cid
-}
-
 // Membership is the currently applied client-facing inclusion, not a backend
 // placement. The verifier remains authoritative for the challenged PieceCID.
 type Membership struct {
-	PieceCID   string
-	ProviderID ProviderID
-	Route      ProviderRoute
+	PieceCID          string
+	AdmissionID       string
+	EntryIndex        int
+	InclusionRevision int64
+	FWSS              string
 }
 
 func (s *Store) Membership(ctx context.Context, chainID int64, dataset, piece uint64) (Membership, error) {
-	row, err := s.q.Membership(ctx, admission.MembershipParams{
+	rows, err := s.q.Membership(ctx, admission.MembershipParams{
 		ChainID: chainID, Dataset: dataset, Piece: piece,
 	})
-	return Membership{
-		PieceCID: row.PieceCid, ProviderID: ProviderID(row.ProviderID),
-		Route: ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl, CreationURL: row.CreationUrl},
-	}, notFound(err)
+	if err != nil {
+		return Membership{}, err
+	}
+	// No locally applicable mapping and overlapping mappings both need a
+	// later chain view. Never pick an arbitrary candidate.
+	if len(rows) != 1 {
+		return Membership{}, ErrNotFound
+	}
+	row := rows[0]
+	return Membership{PieceCID: row.PieceCid, AdmissionID: row.AdmissionID.String(), EntryIndex: int(row.EntryIndex),
+		InclusionRevision: row.InclusionRevision, FWSS: row.Fwss}, nil
 }
 
 // NextProvingDataset discovers current datasets in bounded, cyclic key order.

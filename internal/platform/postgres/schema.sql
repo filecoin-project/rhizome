@@ -25,9 +25,7 @@ CREATE TABLE client_uploads (
     chain_id bigint NOT NULL,
     fwss text NOT NULL CHECK (fwss <> ''),
     provider_id text NOT NULL CHECK (provider_id <> ''),
-    service_url text NOT NULL CHECK (service_url <> ''),
-    retrieval_url text NOT NULL CHECK (retrieval_url <> ''),
-    creation_url text NOT NULL CHECK (creation_url <> ''),
+    provider_scope text NOT NULL CHECK (provider_scope <> ''),
     creation_deadline timestamptz NOT NULL,
     max_size uint64 NOT NULL CHECK (max_size > 0),
     piece_cid text CHECK (piece_cid <> ''),
@@ -49,10 +47,6 @@ CREATE TABLE client_admissions (
     client_dataset_id uint256 NOT NULL,
     dataset_id uint64,
     binding bytea NOT NULL CHECK (octet_length(binding) > 0),
-    preflight_block_hash text NOT NULL,
-    preflight_block_number uint64 NOT NULL,
-    backend_funding text NOT NULL CHECK (backend_funding IN ('unknown', 'sufficient')),
-    backend_capacity text NOT NULL CHECK (backend_capacity IN ('unknown', 'sufficient')),
     entry_count integer NOT NULL CHECK (entry_count > 0),
     applied_outcome_revision bigint NOT NULL DEFAULT 0 CHECK (applied_outcome_revision >= 0),
     current_inclusion_revision bigint CHECK (current_inclusion_revision > 0),
@@ -72,10 +66,6 @@ CREATE TABLE client_entries (
     fwss text NOT NULL,
     upload_id uuid NOT NULL,
     piece_cid text NOT NULL CHECK (piece_cid <> ''),
-    observed_at timestamptz NOT NULL,
-    retained_until timestamptz NOT NULL CHECK (retained_until > observed_at),
-    witness_ready boolean NOT NULL CHECK (witness_ready),
-    service_requested boolean NOT NULL DEFAULT true,
     PRIMARY KEY (admission_id, entry_index),
     FOREIGN KEY (admission_id, client, chain_id, fwss) REFERENCES client_admissions (id, client, chain_id, fwss),
     CONSTRAINT entries_upload_fk FOREIGN KEY (client, upload_id, chain_id, fwss)
@@ -90,28 +80,29 @@ CREATE INDEX due_client_admission_work ON client_admission_work (due_at, admissi
     WHERE due_at IS NOT NULL;
 
 CREATE TABLE client_inclusions (
-    admission_id uuid NOT NULL REFERENCES client_admissions (id),
+    admission_id uuid NOT NULL,
+    chain_id bigint NOT NULL,
     inclusion_revision bigint NOT NULL CHECK (inclusion_revision > 0),
     dataset_id uint64 NOT NULL,
     block_hash text NOT NULL,
+    first_piece_id uint64 NOT NULL,
+    entry_count integer NOT NULL CHECK (entry_count > 0),
+    piece_range numrange GENERATED ALWAYS AS (numrange(first_piece_id, first_piece_id + entry_count, '[)')) STORED,
+    CHECK (first_piece_id + entry_count - 1 <= 18446744073709551615),
+    FOREIGN KEY (admission_id, chain_id) REFERENCES client_admissions (id, chain_id),
     PRIMARY KEY (admission_id, inclusion_revision)
 );
 
 ALTER TABLE client_admissions ADD FOREIGN KEY (id, current_inclusion_revision)
     REFERENCES client_inclusions (admission_id, inclusion_revision);
 
-CREATE TABLE client_memberships (
-    chain_id bigint NOT NULL,
-    dataset_id uint64 NOT NULL,
-    piece_id uint64 NOT NULL,
-    admission_id uuid NOT NULL,
-    entry_index integer NOT NULL,
-    inclusion_revision bigint NOT NULL,
-    PRIMARY KEY (chain_id, dataset_id, piece_id),
-    UNIQUE (admission_id, entry_index),
-    FOREIGN KEY (admission_id, chain_id) REFERENCES client_admissions (id, chain_id),
-    FOREIGN KEY (admission_id, entry_index) REFERENCES client_entries (admission_id, entry_index),
-    FOREIGN KEY (admission_id, inclusion_revision) REFERENCES client_inclusions (admission_id, inclusion_revision)
+CREATE INDEX client_inclusions_by_dataset ON client_inclusions (chain_id, dataset_id);
+-- Point ranges give GiST exact scope predicates with PostgreSQL's built-in
+-- range opclass, so the baseline does not need the btree_gist extension.
+CREATE INDEX client_inclusions_by_membership ON client_inclusions USING gist (
+    numrange(dataset_id, dataset_id, '[]'),
+    piece_range,
+    numrange(chain_id::numeric, chain_id::numeric, '[]')
 );
 
 CREATE TABLE chain_reconciliation_basis (
@@ -126,6 +117,7 @@ CREATE TABLE tx_requests (
     caller_operation_id uuid NOT NULL,
     wake_key uuid NOT NULL,
     chain_id bigint NOT NULL REFERENCES chain_reconciliation_basis (chain_id),
+    fwss text NOT NULL CHECK (fwss <> ''),
     sender text NOT NULL,
     target text NOT NULL,
     value uint256 NOT NULL,

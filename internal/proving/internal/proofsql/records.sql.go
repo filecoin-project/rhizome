@@ -225,13 +225,19 @@ func (q *Queries) LatestAppliedProofs(ctx context.Context, scope string) ([]Late
 }
 
 const lockDataset = `-- name: LockDataset :one
-SELECT id FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE
+SELECT fwss, scope FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE
 `
 
-func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+type LockDatasetRow struct {
+	Fwss  string
+	Scope string
+}
+
+func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (LockDatasetRow, error) {
 	row := q.db.QueryRow(ctx, lockDataset, id)
-	err := row.Scan(&id)
-	return id, err
+	var i LockDatasetRow
+	err := row.Scan(&i.Fwss, &i.Scope)
+	return i, err
 }
 
 const nextOutcomeHint = `-- name: NextOutcomeHint :one

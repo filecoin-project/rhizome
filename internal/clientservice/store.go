@@ -27,6 +27,7 @@ var (
 type Storage interface {
 	LockPieces(context.Context, pgx.Tx, []string) error
 	ApplyInterests(context.Context, pgx.Tx, []storage.Interest) error
+	RecordStagedSources(context.Context, pgx.Tx, []storage.StagedSource) error
 }
 
 type Store struct {
@@ -55,10 +56,10 @@ type UploadConstraints struct {
 }
 
 type Upload struct {
-	ID, Client  string
-	ProviderID  ProviderID
-	Route       ProviderRoute
-	Constraints UploadConstraints
+	ID, Client    string
+	ProviderID    ProviderID
+	ProviderScope string
+	Constraints   UploadConstraints
 }
 
 // Deployment identifies a client-facing FWSS authorization namespace.
@@ -87,37 +88,34 @@ type RequiredDeployment struct {
 // or use retained uploads after a restart. A creation deadline does not expire
 // an upload whose provider resource was already created.
 func (s *Store) RequiredDeployments(ctx context.Context) ([]RequiredDeployment, error) {
-	rows, err := s.pool.Query(ctx, `SELECT chain_id, fwss, client, payee FROM client_admissions
-		UNION SELECT chain_id, fwss, client, '' FROM client_uploads`)
-	if err != nil {
+	rows, err := s.q.RequiredDeployments(ctx)
+	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	defer rows.Close()
-	var deployments []RequiredDeployment
-	for rows.Next() {
-		var d RequiredDeployment
-		if err := rows.Scan(&d.ChainID, &d.FWSS, &d.Client, &d.Payee); err != nil {
-			return nil, err
+	deployments := make([]RequiredDeployment, len(rows))
+	for i, row := range rows {
+		deployments[i] = RequiredDeployment{
+			Deployment: Deployment{ChainID: row.ChainID, FWSS: row.Fwss},
+			Client:     row.Client, Payee: row.Payee,
 		}
-		deployments = append(deployments, d)
 	}
-	return deployments, rows.Err()
+	return deployments, nil
 }
 
 func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deployment, client string, providerID ProviderID,
-	route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+	providerScope string, constraints UploadConstraints) (Upload, error) {
 	deployment, err := deployment.normalize()
 	if err != nil {
 		return Upload{}, err
 	}
-	if route.CreationURL == "" || constraints.CreationDeadline.IsZero() || constraints.MaxSize == 0 {
-		return Upload{}, fmt.Errorf("%w: scoped upload needs creation URL, deadline and size limit", ErrInvalid)
+	if constraints.CreationDeadline.IsZero() || constraints.MaxSize == 0 {
+		return Upload{}, fmt.Errorf("%w: scoped upload needs a deadline and size limit", ErrInvalid)
 	}
 	if constraints.Size != nil && *constraints.Size > constraints.MaxSize {
 		return Upload{}, fmt.Errorf("%w: piece exceeds upload size limit", ErrInvalid)
 	}
-	if client == "" || providerID == "" || route.ServiceURL == "" || route.RetrievalURL == "" {
-		return Upload{}, fmt.Errorf("%w: client, provider and route are required", ErrInvalid)
+	if client == "" || providerID == "" || providerScope == "" {
+		return Upload{}, fmt.Errorf("%w: client, provider and provider scope are required", ErrInvalid)
 	}
 	var size pgtype.Int8
 	if constraints.Size != nil {
@@ -126,12 +124,16 @@ func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deploymen
 		}
 		size = pgtype.Int8{Int64: int64(*constraints.Size), Valid: true}
 	}
-	return readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
-		Client: client, ChainID: deployment.ChainID, Fwss: deployment.FWSS, ProviderID: string(providerID),
-		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL, CreationUrl: route.CreationURL,
+	row, err := s.q.CreateUpload(ctx, admission.CreateUploadParams{
+		Client: client, ChainID: deployment.ChainID, Fwss: deployment.FWSS,
+		ProviderID: string(providerID), ProviderScope: providerScope,
 		CreationDeadline: timestamp(constraints.CreationDeadline), MaxSize: constraints.MaxSize,
 		PieceCid: constraints.PieceCID, PieceSize: size,
-	}))
+	})
+	if err != nil {
+		return Upload{}, notFound(err)
+	}
+	return readUpload(row), nil
 }
 
 func (s *Store) GetDeploymentUpload(ctx context.Context, deployment Deployment, client, id string) (Upload, error) {
@@ -143,23 +145,23 @@ func (s *Store) GetDeploymentUpload(ctx context.Context, deployment Deployment, 
 	if err := uid.Scan(id); err != nil {
 		return Upload{}, ErrNotFound
 	}
-	return readUpload(s.q.UploadByID(ctx, admission.UploadByIDParams{Client: client, ID: uid, ChainID: deployment.ChainID, Fwss: deployment.FWSS}))
-}
-
-func readUpload(row admission.ClientUpload, err error) (Upload, error) {
+	row, err := s.q.UploadByID(ctx, admission.UploadByIDParams{Client: client, ID: uid, ChainID: deployment.ChainID, Fwss: deployment.FWSS})
 	if err != nil {
 		return Upload{}, notFound(err)
 	}
+	return readUpload(row), nil
+}
+
+func readUpload(row admission.ClientUpload) Upload {
 	upload := Upload{
-		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
-		Route:       ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl, CreationURL: row.CreationUrl},
+		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID), ProviderScope: row.ProviderScope,
 		Constraints: UploadConstraints{PieceCID: row.PieceCid.String, CreationDeadline: row.CreationDeadline.Time, MaxSize: row.MaxSize},
 	}
 	if row.PieceSize.Valid {
 		size := uint64(row.PieceSize.Int64)
 		upload.Constraints.Size = &size
 	}
-	return upload, nil
+	return upload
 }
 
 func timestamp(t time.Time) pgtype.Timestamptz {

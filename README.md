@@ -69,7 +69,7 @@ Keep the same client deployment configuration on every instance sharing the data
 
 Provider `base_url` must be an HTTPS origin. Rhizome derives PDP at the origin, retrieval at `/public/`, upload at `/tus`, refresh at `/pdp/staging/refresh`, pull at `/pdp/pulls`, and pull status at `/pdp/pulls/status`. These integration paths are a proposed contract, **not verified upstream Curio behavior**; the pinned Curio does not implement the required integration. The service does not use a HEAD-only acceptance fallback. Enable `approved` or `endorsed` for placement eligibility; every provider requires `max_size` between 127 and 65536 bytes, and approved upload requires explicit `allow_approved_upload`.
 
-Provider identity and endpoints are part of durable work scope. Keep the old provider scope configured and reachable while issued work is outstanding; changing or removing it can fence recovery. During a rolling deployment, keep provider configuration consistent across replicas until outstanding work has drained, rather than expecting another replica to recover work under a changed scope.
+Keep provider configuration consistent across instances. Changing a provider's binding makes outstanding upload IDs on that binding unusable for new admissions and can prevent recovery of already-issued provider work. Keep the original binding reachable until that work drains. Reads and newly planned pulls resolve committed locations from the current provider configuration; an issued pull retains its exact source URL.
 
 For the proof transport cutover, use a fresh disposable database with a fresh chain/sender scope, or resolve outstanding sends on the old baseline before retiring it. Do not copy pending proofs into the new database as new requests.
 

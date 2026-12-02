@@ -8,6 +8,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/provider"
 
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 )
@@ -38,17 +39,13 @@ func (a *service) pieceSource(retrievalURL string) (*pdphttp.PieceSource, error)
 }
 
 func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string) ([]Entry, error) {
-	if a.cfg.Refresh == nil || a.cfg.MinimumRetention <= 0 {
+	if a.cfg.LookupUpload == nil || a.cfg.MinimumRetention <= 0 {
 		return nil, errSourceUnconfirmed
 	}
-	type sourceKey struct {
-		provider ProviderID
-		url, cid string
-	}
-	type observation struct{ at, until time.Time }
 	entries := make([]Entry, len(pieces))
-	checked := make(map[sourceKey]observation, len(pieces))
 	uploads := make(map[string]Upload, len(pieces))
+	targets := make(map[ProviderID]UploadProvider)
+	// Resolve every retained binding before contacting any source in the batch.
 	for i, piece := range pieces {
 		size := uint64(piece.RawSize())
 		if size < 127 || size > devnetwitness.MaxRawSize {
@@ -69,21 +66,46 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 			}
 			uploads[ids[i]] = upload
 		}
+		target, ok := targets[upload.ProviderID]
+		if !ok {
+			target, ok = a.cfg.LookupUpload(provider.ID(upload.ProviderID))
+			if !ok || target.ID != upload.ProviderID || target.Refresh == nil {
+				return nil, errSourceUnconfirmed
+			}
+			targets[upload.ProviderID] = target
+		}
+		if target.Scope != upload.ProviderScope {
+			return nil, errSourceUnconfirmed
+		}
 		bound := upload.Constraints
 		cid := piece.String()
 		if size > bound.MaxSize || (bound.PieceCID != "" && bound.PieceCID != cid) || (bound.Size != nil && *bound.Size != size) {
 			return nil, errUploadConstraints
 		}
+		entries[i] = Entry{UploadID: upload.ID, PieceCID: cid, ProviderID: target.ID, ProviderScope: target.Scope}
+	}
 
-		key := sourceKey{upload.ProviderID, upload.Route.RetrievalURL, cid}
+	type sourceKey struct {
+		provider ProviderID
+		cid      string
+	}
+	type observation struct {
+		url       string
+		at, until time.Time
+	}
+	checked := make(map[sourceKey]observation, len(pieces))
+	for i := range entries {
+		entry := &entries[i]
+		key := sourceKey{entry.ProviderID, entry.PieceCID}
 		evidence, ok := checked[key]
 		if !ok {
-			source, err := a.pieceSource(key.url)
+			target := targets[entry.ProviderID]
+			source, err := a.pieceSource(target.RetrievalURL)
 			if err != nil {
 				return nil, errSourceUnconfirmed
 			}
 			observedAt := time.Now().UTC()
-			err = source.Head(ctx, cid, size)
+			retrievalURL, err := source.Head(ctx, entry.PieceCID, uint64(pieces[i].RawSize()))
 			if errors.Is(err, pdphttp.ErrPieceSizeMismatch) {
 				return nil, errSourceLength
 			}
@@ -91,19 +113,17 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 				return nil, errSourceUnconfirmed
 			}
 			request := staging.RefreshRequest{
-				PieceCID: cid, RetainUntil: time.Now().UTC().Add(a.cfg.MinimumRetention + commitWait + retentionClockMargin),
+				PieceCID: entry.PieceCID, RetainUntil: time.Now().UTC().Add(a.cfg.MinimumRetention + commitWait + retentionClockMargin),
 			}
-			result, err := a.cfg.Refresh(ctx, key.provider, upload.Route, request)
-			if err != nil || result.PieceCID != cid || !result.WitnessReady ||
+			result, err := target.Refresh(ctx, request)
+			if err != nil || result.PieceCID != entry.PieceCID || !result.WitnessReady ||
 				result.RetainedUntil.Before(a.minimumSourceDeadline()) {
 				return nil, errSourceUnconfirmed
 			}
-			evidence = observation{observedAt, result.RetainedUntil.UTC()}
+			evidence = observation{retrievalURL, observedAt, result.RetainedUntil.UTC()}
 			checked[key] = evidence
 		}
-		entries[i] = Entry{
-			UploadID: upload.ID, PieceCID: cid, ObservedAt: evidence.at, RetainedUntil: evidence.until, WitnessReady: true,
-		}
+		entry.RetrievalURL, entry.ObservedAt, entry.RetainedUntil = evidence.url, evidence.at, evidence.until
 	}
 	return entries, nil
 }

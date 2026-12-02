@@ -27,14 +27,14 @@ var errLostProviderResponse = errors.New("provider applied the request but its r
 const testPieceIDBase = 1 << 63
 
 type protectionSP struct {
-	id                                                     string
-	dataset                                                uint64
-	pulls                                                  map[string]PullRequest
-	lostPull, createSeen, createTracked, fork, replacement bool
-	adds                                                   []Intent
-	refresh                                                *RefreshRequest
-	refreshCalls                                           int
-	lostAdd                                                bool
+	id                                                   string
+	dataset                                              uint64
+	pulls                                                map[string]PullRequest
+	lostPull, createSeen, createFinal, fork              bool
+	adds                                                 []Intent
+	refresh                                              *RefreshRequest
+	refreshCalls                                         int
+	loseNextAdd                                          bool
 }
 
 func (p *protectionSP) Pull(_ context.Context, req PullRequest) (PullResult, error) {
@@ -68,8 +68,8 @@ func (p *protectionSP) Refresh(_ context.Context, req RefreshRequest) (RefreshRe
 }
 
 func (p *protectionSP) Prepare(_ context.Context, intent Intent) ([]byte, error) {
-	if intent.ProviderID != p.id || intent.Creation != nil && !p.createTracked {
-		return nil, errors.New("prepared AddPieces before tracked finalized creation")
+	if intent.ProviderID != p.id || intent.Creation != nil && !p.createFinal {
+		return nil, errors.New("prepared AddPieces before finalized creation")
 	}
 	return json.Marshal(intent)
 }
@@ -82,12 +82,12 @@ func (p *protectionSP) Submit(_ context.Context, request []byte, creation *Inclu
 	if intent.Creation == nil {
 		return hash(p.dataset), nil
 	}
-	if creation == nil || !creation.Finalized || !creation.ProviderTracked || creation.DataSetID != p.dataset {
+	if creation == nil || !creation.Finalized || creation.DataSetID != p.dataset {
 		return "", errors.New("submitted without the canonical finalized creation")
 	}
 	p.adds = append(p.adds, intent)
-	if p.id == "A" && !p.lostAdd {
-		p.lostAdd = true
+	if p.loseNextAdd {
+		p.loseNextAdd = false
 		return "", errLostProviderResponse
 	}
 	return hash(p.dataset*100 + uint64(len(p.adds))), nil
@@ -98,13 +98,16 @@ func (p *protectionSP) Observe(_ context.Context, request []byte, submitted stri
 	if err := json.Unmarshal(request, &intent); err != nil {
 		return Observation{}, err
 	}
+	if submitted == "" {
+		return Observation{}, errors.New("observed backend operation without a saved status handle")
+	}
 	if intent.Creation == nil {
-		p.createTracked, p.createSeen = p.createSeen, true
+		p.createFinal, p.createSeen = p.createSeen, true
 		return Observation{Inclusion: &Inclusion{TxHash: submitted, BlockHash: hash(500 + p.dataset), BlockNumber: 8,
-			DataSetID: p.dataset, ClientDataSetID: intent.Nonce, Success: true, Finalized: p.createTracked, ProviderTracked: p.createTracked}}, nil
+			DataSetID: p.dataset, ClientDataSetID: intent.Nonce, Success: true, Finalized: p.createFinal}}, nil
 	}
 	if p.fork && previous != nil {
-		p.fork, p.replacement = false, true
+		p.fork = false
 		return Observation{Orphaned: true}, errors.New("replacement receipt unavailable during reorg")
 	}
 	var batch int
@@ -122,17 +125,6 @@ func (p *protectionSP) Observe(_ context.Context, request []byte, submitted stri
 		ids[i] = testPieceIDBase + uint64(100*batch+i)
 	}
 	block := p.dataset*100 + uint64(batch)
-	if submitted == "" {
-		// The provider recovered the chain effect using the frozen identity,
-		// not the HTTP response hash that was lost.
-		submitted = hash(block)
-	}
-	if p.replacement {
-		block += 8000
-		for i := range ids {
-			ids[i] += 500
-		}
-	}
 	return Observation{Inclusion: &Inclusion{TxHash: submitted, BlockHash: hash(block), BlockNumber: 10,
 		DataSetID: p.dataset, ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: ids, Success: true}}, nil
 }
@@ -203,28 +195,37 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	p, q := testPiece(t, 7), testPiece(t, 8)
 	now := time.Now()
 	const admissionID = "00000000-0000-4000-8000-000000000001"
+	sources := make([]StagedSource, 0, 3)
 	interests := make([]Interest, 0, 3)
 	for i, key := range []string{p, p, q} {
 		retained := now.Add(time.Hour)
 		if key == p {
 			retained = now.Add(5 * time.Minute)
 		}
-		interests = append(interests, Interest{AdmissionID: admissionID, EntryIndex: i, PieceCID: key, ProviderID: "A",
-			RetrievalURL: "https://a.test/piece/" + key, ObservedAt: now, RetainedUntil: retained, Protect: true})
+		if i != 1 {
+			sources = append(sources, StagedSource{PieceCID: key, ProviderID: "A", RetrievalURL: "https://a.test/piece/" + key,
+				ObservedAt: now, RetainedUntil: retained})
+		}
+		interests = append(interests, Interest{AdmissionID: admissionID, EntryIndex: i, PieceCID: key, Protect: true})
 	}
-	apply := func(store *Store, keys []string, changes []Interest) {
+	apply := func(store *Store, keys []string, staged []StagedSource, changes []Interest) {
 		t.Helper()
 		if err := store.begin(ctx, func(tx pgx.Tx) error {
 			if err := store.LockPieces(ctx, tx, keys); err != nil {
 				return err
+			}
+			if len(staged) != 0 {
+				if err := store.RecordStagedSources(ctx, tx, staged); err != nil {
+					return err
+				}
 			}
 			return store.ApplyInterests(ctx, tx, changes)
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	apply(left, []string{p, p, q}, interests)
-	apply(right, []string{p}, []Interest{{AdmissionID: admissionID, EntryIndex: 0, PieceCID: p}})
+	apply(left, []string{p, p, q}, sources, interests)
+	apply(right, []string{p}, nil, []Interest{{AdmissionID: admissionID, EntryIndex: 0, PieceCID: p}})
 	raceWorkers := func(run func(*Worker) (bool, error)) {
 		t.Helper()
 		start := make(chan struct{})
@@ -244,15 +245,15 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		}
 	}
 	raceWorkers(func(worker *Worker) (bool, error) { return worker.planOne(ctx) })
-	assertProgress := func(key string, established, planned []string) {
+	assertProgress := func(worker *Worker, key string, established, planned []string) {
 		t.Helper()
-		progress, err := right.Progress(ctx, key)
+		progress, err := worker.Progress(ctx, key)
 		if err != nil || !slices.Equal(progress.EstablishedProviders, established) || !slices.Equal(progress.PlannedProviders, planned) {
 			t.Fatalf("protection for %s: %+v, %v; want established=%v planned=%v", key, progress, err, established, planned)
 		}
 	}
 	providers := []string{"A", "B", "C"}
-	assertProgress(p, nil, providers)
+	assertProgress(takeover, p, nil, providers)
 	for i := range 60 {
 		worker := w
 		if i%2 == 1 {
@@ -291,19 +292,19 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 			}
 		}
 		if errors.Is(err, errLostProviderResponse) {
-			// The other replica must recover the exact transfer, refresh, or
-			// AddPieces after owner expiry, without starting another operation.
+			// The other replica must recover the exact transfer or refresh
+			// after owner expiry, without starting another operation.
 			_, err = worker.store.pool.Exec(ctx, `UPDATE storage_io SET lease_until = clock_timestamp() - interval '1 second'
 				WHERE id = $1::text::uuid`, claim.id)
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		progress, err := right.Progress(ctx, q)
+		progress, err := takeover.Progress(ctx, q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		other, err := right.Progress(ctx, p)
+		other, err := takeover.Progress(ctx, p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,19 +312,18 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 			break
 		}
 	}
-	if status, _ := right.Progress(ctx, p); len(status.EstablishedProviders) != 3 {
+	if status, _ := takeover.Progress(ctx, p); len(status.EstablishedProviders) != 3 {
 		var details []byte
 		err := right.pool.QueryRow(ctx, `SELECT json_build_object(
 			'placements', (SELECT json_agg(ARRAY[provider_id, state]) FROM storage_placements),
-			'datasets', (SELECT json_agg(ARRAY[provider_id, state]) FROM storage_datasets),
-			'operations', (SELECT json_agg(ARRAY[provider_id, kind, outcome_revision::text]) FROM storage_backend_operations),
+			'operations', (SELECT json_agg(ARRAY[provider_id, kind, (effect_tx_hash IS NOT NULL)::text]) FROM storage_backend_operations),
 			'work', (SELECT json_agg(ARRAY[kind, generation::text, due_at::text, lease_until::text]) FROM storage_io))`).Scan(&details)
 		t.Logf("protection did not converge: %s (%v)", details, err)
 	}
-	assertProgress(p, providers, nil)
-	assertProgress(q, providers, nil)
+	assertProgress(takeover, p, providers, nil)
+	assertProgress(takeover, q, providers, nil)
 	if len(a.pulls) != 0 || !b.lostPull || len(b.pulls) != 2 || len(c.pulls) != 2 ||
-		!a.lostAdd || len(a.adds) != 1 || len(a.adds[0].PieceCIDs) != 2 || a.refreshCalls != 2 {
+		len(a.adds) != 1 || len(a.adds[0].PieceCIDs) != 2 || a.refreshCalls != 2 {
 		t.Fatalf("wrong local reuse, recovery, or batch: A pulls=%d adds=%d refreshes=%d B pulls=%d C pulls=%d",
 			len(a.pulls), len(a.adds), a.refreshCalls, len(b.pulls), len(c.pulls))
 	}
@@ -346,7 +346,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	assertMembership := func(id string, expected []uint64) {
 		t.Helper()
 		rows, err := right.pool.Query(ctx, `SELECT m.dataset_id::numeric, m.piece_id::numeric FROM storage_batch_entries e
-			JOIN storage_placement_memberships m ON m.placement_id = e.placement_id
+			JOIN storage_established_placements m ON m.id = e.placement_id
 			WHERE e.batch_id = $1::text::uuid ORDER BY e.entry_index`, id)
 		if err != nil {
 			t.Fatal(err)
@@ -387,10 +387,35 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	a.fork = true
 	reconcileBatch()
 	assertMembership(batch, nil)
-	assertProgress(p, []string{"B", "C"}, []string{"A"})
+	assertProgress(takeover, p, []string{"B", "C"}, nil)
 	reconcileBatch()
-	assertMembership(batch, []uint64{testPieceIDBase + 600, testPieceIDBase + 601})
-	assertProgress(p, providers, nil)
+	assertMembership(batch, nil) // A stale status cannot reestablish the orphan.
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_backend_operations SET retry_after = clock_timestamp() WHERE id = $1::text::uuid`, batch); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if planned, err := takeover.planOne(ctx); err != nil || !planned {
+			t.Fatalf("orphaned batch entry was not replanned: %t, %v", planned, err)
+		}
+	}
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = clock_timestamp() WHERE provider_id = 'A' AND state = 'ready'`); err != nil {
+		t.Fatal(err)
+	}
+	if frozen, err := takeover.freezeOne(ctx); err != nil || !frozen {
+		t.Fatalf("orphaned batch was not replaced: %t, %v", frozen, err)
+	}
+	var fresh string
+	if err := right.pool.QueryRow(ctx, `SELECT id::text FROM storage_backend_operations WHERE provider_id = 'A'
+		AND kind = 'add' AND id <> $1::text::uuid`, batch).Scan(&fresh); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := takeover.advanceBackend(ctx, claimOperation(fresh)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertMembership(fresh, []uint64{testPieceIDBase + 200, testPieceIDBase + 201})
+	assertProgress(takeover, p, providers, nil)
 
 	// With the staging guarantees exhausted and B no longer eligible for
 	// protection, D can still pull directly from a trusted committed copy.
@@ -421,7 +446,11 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatal(err)
 	}
 	request := d.pulls[pullID]
-	assertProgress(request.PieceCID, providers, []string{"D"})
+	witnesses, err := future.WitnessSources(ctx, request.PieceCID)
+	if err != nil || !slices.Contains(witnesses, request.SourceURL) {
+		t.Fatalf("committed witness route %q missing after staging expires: %v, %v", request.SourceURL, witnesses, err)
+	}
+	assertProgress(future, request.PieceCID, []string{"A", "C"}, []string{"D"})
 }
 
 func TestCommitDeadlineKeepsUrgencyInsideRetention(t *testing.T) {

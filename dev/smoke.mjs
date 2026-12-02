@@ -104,29 +104,26 @@ async function waitForBackend(uploads) {
     const bytes = Piece.from(pieceCid).toHex().slice(2)
     return `(${index}, decode('${bytes}', 'hex'))`
   }).join(', ')
-  return waitUntil('committed and tracked placements on all three Curio providers', async () => {
+  return waitUntil('established placements on all three Curio providers', async () => {
     const rows = await databaseJSON(`
       WITH wanted(idx, cid) AS (VALUES ${pieces})
       SELECT coalesce(json_agg(json_build_object(
         'index', wanted.idx,
         'providerId', p.provider_id,
         'placementId', p.id,
-        'dataSetId', m.dataset_id::text,
-        'pieceId', m.piece_id::text,
-        'txHash', tracked.observation #>> '{Inclusion,TxHash}'
+        'dataSetId', p.dataset_id::text,
+        'pieceId', p.piece_id::text,
+        'txHash', op.effect_tx_hash
       ) ORDER BY wanted.idx, p.id), '[]'::json)
       FROM wanted
-      JOIN storage_placements p ON p.piece_cid = wanted.cid AND p.state = 'committed'
-      JOIN storage_placement_memberships m ON m.placement_id = p.id
-      JOIN storage_backend_operations op ON op.id = m.batch_id
-        AND op.current_inclusion_revision = m.inclusion_revision
-      JOIN storage_backend_outcomes tracked ON tracked.operation_id = op.id AND tracked.revision = op.outcome_revision
-        AND tracked.observation #>> '{Inclusion,ProviderTracked}' = 'true'
+      JOIN storage_established_placements p ON p.piece_cid = wanted.cid
+      JOIN storage_batch_entries e ON e.placement_id = p.id
+      JOIN storage_backend_operations op ON op.id = e.batch_id
     `)
     const backend = providers.map(({ id }) => {
       const placements = uploads.map(({ pieceCid }, index) => {
         const matching = rows.filter((row) => row.providerId === id && row.index === index)
-        assert(matching.length <= 1, `Curio ${id} has duplicate committed placements for ${pieceCid}`)
+        assert(matching.length <= 1, `Curio ${id} has duplicate established placements for ${pieceCid}`)
         const [row] = matching
         return row && { cid: pieceCid, placementId: row.placementId, pieceId: row.pieceId, txHash: row.txHash, dataSetId: row.dataSetId }
       })
@@ -281,7 +278,7 @@ function storedReceipt(hash) {
       SELECT json_build_object(
         'id', a.id,
         'requestId', tx.id,
-        'state', CASE WHEN tx.state = 'confirmed' AND ci.block_hash IS DISTINCT FROM tx.receipt_block_hash
+        'state', CASE WHEN tx.state = 'confirmed' AND ci.admission_id IS NULL
                       THEN 'unapplied' ELSE tx.state END,
         'nonce', tx.sender_nonce::text,
         'blockHash', tx.receipt_block_hash,
@@ -291,14 +288,17 @@ function storedReceipt(hash) {
         'uploads', (SELECT json_agg(json_build_object('uploadId', e.upload_id, 'providerId', u.provider_id,
           'pieceCid', e.piece_cid) ORDER BY e.entry_index) FROM client_entries e
           JOIN client_uploads u ON u.id = e.upload_id WHERE e.admission_id = a.id),
-        'memberships', (SELECT coalesce(json_agg(json_build_object('dataSetId', dataset_id::text,
-          'pieceId', piece_id::text) ORDER BY entry_index), '[]'::json) FROM client_memberships
-          WHERE admission_id = a.id AND inclusion_revision = a.current_inclusion_revision)
+        'memberships', (SELECT coalesce(json_agg(json_build_object('dataSetId', ci.dataset_id::text,
+          'pieceId', (ci.first_piece_id + e.entry_index)::text) ORDER BY e.entry_index), '[]'::json)
+          FROM client_entries e WHERE e.admission_id = ci.admission_id)
       )
       FROM tx_attempts origin
       JOIN tx_requests tx ON tx.id = origin.request_id
       JOIN client_admissions a ON a.transaction_request_id = tx.id
+      JOIN chain_reconciliation_basis b ON b.chain_id = tx.chain_id
       LEFT JOIN client_inclusions ci ON ci.admission_id = a.id AND ci.inclusion_revision = a.current_inclusion_revision
+        AND ci.inclusion_revision = tx.inclusion_revision AND ci.block_hash = tx.receipt_block_hash
+        AND tx.validated_branch = b.branch
       WHERE origin.chain_id = ${config.chainId} AND origin.signed_hash = '${hash.toLowerCase()}'
     `)
 }

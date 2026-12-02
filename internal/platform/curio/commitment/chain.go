@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 )
@@ -22,14 +22,6 @@ func (c *Client) head(ctx context.Context) (*chainevidence.Block, error) {
 	return view, nil
 }
 
-func (c *Client) Head(ctx context.Context) (uint64, error) {
-	view, err := c.head(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return uint64(*view.Number), nil
-}
-
 func (c *Client) canonicalBlock(ctx context.Context, number uint64, hash common.Hash) (*chainevidence.Block, error) {
 	b, err := chainevidence.CanonicalBlock(ctx, c.chain, number, hash)
 	if err != nil {
@@ -38,67 +30,96 @@ func (c *Client) canonicalBlock(ctx context.Context, number uint64, hash common.
 	return b, nil
 }
 
-func (c *Client) Canonical(ctx context.Context, inclusion *Inclusion) (bool, error) {
-	if inclusion == nil || inclusion.BlockHash == (common.Hash{}) {
-		return false, nil
-	}
-	out, err := c.canonicalBlock(ctx, inclusion.BlockNumber, inclusion.BlockHash)
-	return out != nil, err
-}
-
-// CreationReady checks that a provider-tracked creation is still canonical
-// and deep enough at the current head, regardless of its recorded finality.
-func (c *Client) CreationReady(ctx context.Context, inclusion *Inclusion) (bool, error) {
-	if !inclusion.trackedCreation() || inclusion.BlockHash == (common.Hash{}) {
-		return false, nil
-	}
+// checkCreation verifies ongoing readiness and dataset identity at one head
+// before signing or sending AddPieces. It cannot discover an operation outcome.
+func (c *Client) checkCreation(ctx context.Context, inclusion *Inclusion) error {
 	view, err := c.head(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if err := c.checkCreation(ctx, view, inclusion.BlockNumber, inclusion.BlockHash); err != nil {
-		if errors.Is(err, ErrDatasetNotReady) {
-			return false, nil
-		}
-		return false, err
+	if !c.isFinal(uint64(*view.Number), inclusion.BlockNumber) {
+		return ErrDatasetNotReady
 	}
-	head, err := c.canonicalBlock(ctx, uint64(*view.Number), view.Hash)
-	return head != nil, err
+	block, err := c.canonicalBlock(ctx, inclusion.BlockNumber, inclusion.BlockHash)
+	if err != nil {
+		return err
+	}
+	if block == nil {
+		return ErrDatasetNotReady
+	}
+	return c.checkDataset(ctx, view, inclusion.DataSetID, inclusion.ClientDataSetID)
 }
 
 func (c *Client) isFinal(head, blockNumber uint64) bool {
 	return head >= blockNumber && head-blockNumber >= c.cfg.Depth
 }
 
-func (c *Client) checkCreation(ctx context.Context, view *chainevidence.Block, number uint64, hash common.Hash) error {
-	if hash == (common.Hash{}) || !c.isFinal(uint64(*view.Number), number) {
-		return ErrDatasetNotReady
+// confirmedBlock locates only the block named by the receipt of a transaction
+// Curio has already confirmed. Its receipt can veto a claimed success but
+// does not supply the dataset or the piece assignments.
+func (c *Client) confirmedBlock(ctx context.Context, hash common.Hash) (*chainevidence.Block, error) {
+	var receipt *struct {
+		TxHash      common.Hash     `json:"transactionHash"`
+		BlockHash   common.Hash     `json:"blockHash"`
+		BlockNumber *hexutil.Uint64 `json:"blockNumber"`
+		Index       *hexutil.Uint64 `json:"transactionIndex"`
+		Status      *hexutil.Uint64 `json:"status"`
 	}
-	out, err := c.canonicalBlock(ctx, number, hash)
-	if err == nil && out == nil {
-		return ErrDatasetNotReady
+	if err := c.chain.CallContext(ctx, &receipt, "eth_getTransactionReceipt", hash); err != nil {
+		return nil, fmt.Errorf("read backend confirmation block reference: %w", err)
 	}
-	return err
+	if receipt == nil {
+		return nil, nil
+	}
+	if receipt.TxHash != hash || receipt.BlockHash == (common.Hash{}) || receipt.BlockNumber == nil ||
+		receipt.Index == nil || receipt.Status == nil || *receipt.Status > 1 {
+		return nil, errors.New("invalid backend confirmation receipt")
+	}
+	if *receipt.Status != 1 {
+		return nil, nil
+	}
+	block, err := c.canonicalBlock(ctx, uint64(*receipt.BlockNumber), receipt.BlockHash)
+	if err != nil || block == nil {
+		return nil, err
+	}
+	if !block.HasTransaction(uint64(*receipt.Index), hash) {
+		return nil, errors.New("canonical backend block does not contain the confirmed transaction")
+	}
+	return block, nil
 }
 
-func (c *Client) nonce(ctx context.Context, view *chainevidence.Block, nonce uint64) (*big.Int, error) {
-	return chainevidence.ReadContract(ctx, c.chain, view.Hash,
-		chainevidence.ReadCall{To: c.cfg.FWSS, Data: contractevents.FWSS.PackClientNonces(c.cfg.Payer, uintBig(nonce))}, contractevents.FWSS.UnpackClientNonces)
-}
-
-func (c *Client) unusedNonce(ctx context.Context, nonce uint64) (*chainevidence.Block, error) {
-	view, err := c.head(ctx)
+func (c *Client) creationOutcome(ctx context.Context, inclusion *Inclusion) (*Inclusion, error) {
+	head, err := c.head(ctx)
 	if err != nil {
 		return nil, err
 	}
-	value, err := c.nonce(ctx, view, nonce)
-	if err != nil {
+	block, err := c.confirmedBlock(ctx, inclusion.TxHash)
+	if err != nil || block == nil || *block.Number > *head.Number {
 		return nil, err
 	}
-	if value.Sign() != 0 {
-		return nil, ErrNonceConsumed
+	if err := c.checkDataset(ctx, block, inclusion.DataSetID, inclusion.ClientDataSetID); err != nil {
+		return nil, err
 	}
-	return view, nil
+	current, err := c.canonicalBlock(ctx, uint64(*head.Number), head.Hash)
+	if err != nil || current == nil {
+		return nil, err
+	}
+	inclusion.BlockHash, inclusion.BlockNumber = block.Hash, uint64(*block.Number)
+	inclusion.Finalized = c.isFinal(uint64(*head.Number), inclusion.BlockNumber)
+	return inclusion, nil
+}
+
+// priorInclusionBlock checks the height of a previously accepted commitment.
+// An RPC which hasn't reached that height cannot prove an orphan.
+func (c *Client) priorInclusionBlock(ctx context.Context, number uint64) (*chainevidence.Block, error) {
+	block, err := chainevidence.ReadBlock(ctx, c.chain, hexutil.Uint64(number))
+	if err != nil {
+		return nil, fmt.Errorf("recheck backend confirmation block: %w", err)
+	}
+	if block != nil && uint64(*block.Number) != number {
+		return nil, errors.New("backend confirmation block has the wrong height")
+	}
+	return block, nil
 }
 
 func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, datasetID, clientID uint64) error {

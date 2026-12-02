@@ -17,15 +17,17 @@ import (
 
 const planPoll = 2 * time.Second
 
+var errProofMembershipUnavailable = errors.New("proof dataset membership is not currently applicable")
+
 func (w *Worker) discoverDataset(ctx context.Context) error {
-	dataset, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID, strings.ToLower(w.chainCfg.FWSS.Hex()), w.datasetCursor)
+	dataset, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID, w.fwss, w.datasetCursor)
 	if errors.Is(err, clientservice.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := w.saved.RegisterDataset(ctx, w.scope, w.chainCfg.ChainID, strings.ToLower(w.chainCfg.FWSS.Hex()), dataset); err != nil {
+	if err := w.saved.RegisterDataset(ctx, w.scope, w.chainCfg.ChainID, w.fwss, dataset); err != nil {
 		return err
 	}
 	w.datasetCursor = dataset
@@ -33,7 +35,7 @@ func (w *Worker) discoverDataset(ctx context.Context) error {
 }
 
 func (w *Worker) managesDataset(ctx context.Context, dataset uint64) (bool, error) {
-	current, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID, strings.ToLower(w.chainCfg.FWSS.Hex()), dataset-1)
+	current, err := w.admission.NextProvingDataset(ctx, w.chainCfg.ChainID, w.fwss, dataset-1)
 	if errors.Is(err, clientservice.ErrNotFound) {
 		return false, nil
 	}
@@ -98,11 +100,20 @@ func (w *Worker) CheckProof(ctx context.Context, id pgtype.UUID, call txmanager.
 	if err != nil {
 		return false, err
 	}
-	managed, err := w.managesDataset(ctx, action.Dataset())
-	if err != nil || !managed {
+	valid, err := w.proving.Check(ctx, action)
+	if err != nil || !valid {
 		return false, err
 	}
-	return w.proving.Check(ctx, action)
+	managed, err := w.managesDataset(ctx, action.Dataset())
+	if err != nil {
+		return false, err
+	}
+	// A branch change can hide otherwise canonical client memberships until
+	// their receipts are revalidated. Absence alone cannot stop this action.
+	if !managed {
+		return false, errProofMembershipUnavailable
+	}
+	return true, nil
 }
 
 func (w *Worker) ProofReceipt(ctx context.Context, id pgtype.UUID, call txmanager.Call, hash common.Hash, cancellation bool) (*evm.Inclusion, error) {

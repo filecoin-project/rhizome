@@ -35,7 +35,7 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 	call := txmanager.Call{ChainID: deployment.ChainID, Sender: "0x0000000000000000000000000000000000000001",
 		Target: "0x" + strings.Repeat("d", 40), Value: uint256.FromUint64(9), GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return store.EnqueueProof(ctx, tx, id, wake, call, testProofScope)
+		return store.EnqueueProof(ctx, tx, id, wake, call, deployment.FWSS, testProofScope)
 	}), nil)
 	return id, call
 }
@@ -48,6 +48,12 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	installDeployment(t, ctx, pools[0], otherFWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
+	required := must(store.RequiredScopes(ctx))(t)
+	if len(required) != 1 || required[0] != (txmanager.ExecutionScope{
+		ChainID: call.ChainID, FWSS: deployment.FWSS, Sender: call.Sender, Target: call.Target,
+	}) {
+		t.Fatalf("retained execution scopes = %+v", required)
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)
 	requireError(t, err, nil)
@@ -55,11 +61,14 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	cfg := proofConfig(call)
 	cfg.FWSS = common.HexToAddress(otherFWSS)
 	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger,
-		&proofPolicyFixture{t: t, scope: "other-proof"})
+		&proofPolicyFixture{t: t, id: id, call: call})
 	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
+	cfg.FWSS = common.HexToAddress(deployment.FWSS)
 	withoutProof := txmanager.New(store, chain, cfg, obs, logger, nil)
 	requireError(t, withoutProof.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
-	cfg.FWSS = common.HexToAddress(deployment.FWSS)
+	wrongProof := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger,
+		&proofPolicyFixture{t: t, scope: "other-proof"})
+	requireError(t, wrongProof.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
 	right := txmanager.New(store, chain, cfg, obs, logger, &proofPolicyFixture{t: t, id: id, call: call})
 	requireError(t, right.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()

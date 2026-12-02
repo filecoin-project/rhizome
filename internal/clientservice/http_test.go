@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +97,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	const fwss = "0x1111111111111111111111111111111111111111"
 	const providerID = "eligible-provider"
 	const creation = "https://provider.example/deployment/tus"
+	const providerScope = "provider-binding"
 	signer, err := staging.NewSigner("msp", "test-key", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
 	if err != nil {
 		t.Fatal(err)
@@ -115,15 +117,15 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
 				selections++
 				return UploadProvider{
-					ID: ProviderID(id), CreationURL: creation, Audience: "provider", MaxSize: 1024,
-					Route: ProviderRoute{ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public"},
+					ID: ProviderID(id), Scope: providerScope, CreationURL: creation, Audience: "provider", MaxSize: 1024,
+					ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public",
+					Refresh: func(context.Context, staging.RefreshRequest) (staging.RefreshResult, error) {
+						t.Fatal("preflight contacted provider instead of returning staging authority")
+						return staging.RefreshResult{}, nil
+					},
 				}, true
 			},
 			GrantSigner: signer, GrantTTL: time.Minute, MinimumRetention: time.Hour,
-			Refresh: func(context.Context, ProviderID, ProviderRoute, staging.RefreshRequest) (staging.RefreshResult, error) {
-				t.Fatal("preflight contacted provider instead of returning staging authority")
-				return staging.RefreshResult{}, nil
-			},
 		},
 		db: db, obs: obs,
 	}
@@ -167,7 +169,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		}},
 		{"invalid route", func(id provider.ID) (UploadProvider, bool) {
 			p, ok := lookup(id)
-			p.Route.RetrievalURL = "http://insecure.example"
+			p.RetrievalURL = "http://insecure.example"
 			return p, ok
 		}},
 	} {
@@ -188,7 +190,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		t.Fatalf("preflight = %d %q, decode error = %v", w.Code, w.Body, err)
 	}
 	if db.deployment != (Deployment{ChainID: 314, FWSS: fwss}) ||
-		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.Route.CreationURL != creation ||
+		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.ProviderScope != providerScope ||
 		grant.UploadID != db.upload.ID || grant.CreationURL != creation || grant.UploadGrant == "" ||
 		grant.MaxSize != 1024 || !grant.CreationExpiresAt.Equal(db.upload.Constraints.CreationDeadline) {
 		t.Fatalf("preflight grant does not match scoped upload: response = %+v, upload = %+v", grant, db.upload)
@@ -233,9 +235,10 @@ type preflightStore struct {
 }
 
 func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment Deployment, client string, provider ProviderID,
-	route ProviderRoute, constraints UploadConstraints) (Upload, error) {
+	providerScope string, constraints UploadConstraints) (Upload, error) {
 	s.deployment = deployment
-	s.upload = Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client, ProviderID: provider, Route: route, Constraints: constraints}
+	s.upload = Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client,
+		ProviderID: provider, ProviderScope: providerScope, Constraints: constraints}
 	return s.upload, nil
 }
 
@@ -279,10 +282,12 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var heads atomic.Int32
+	pieceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		heads.Add(1)
 		w.Header().Set("Content-Length", "128")
 	}))
-	defer provider.Close()
+	defer pieceServer.Close()
 	obs, _, err := telemetry.New(context.Background(), nil, false)
 	if err != nil {
 		t.Fatal(err)
@@ -296,17 +301,18 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	db := &disconnectStore{Store: admissions, disconnect: disconnect}
 	deployment := Deployment{ChainID: cfg.ChainID, FWSS: cfg.FWSS.Hex()}
 	nonceKey := NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(2)}
-	route := ProviderRoute{ServiceURL: provider.URL, RetrievalURL: provider.URL, CreationURL: provider.URL + "/tus"}
-	upload, err := admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "selected", route,
-		UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	witnessReady, sufficientRetention := true, true
+	retrievalPrefix := pieceServer.URL + "/provider%2Fpublic/"
+	const selectedID ProviderID = "selected"
+	const providerScope = "original-binding"
+	const reboundScope = "rebound"
+	constraints := UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}
+	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, providerScope, constraints))(t)
+	rebound := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, reboundScope, constraints))(t)
+	witnessReady, sufficientRetention, providerFound := true, true, false
 	funding, capacity := Unknown, Unknown
-	refresh := func(_ context.Context, provider ProviderID, selected ProviderRoute, req staging.RefreshRequest) (staging.RefreshResult, error) {
-		if provider != upload.ProviderID || selected != upload.Route || req.PieceCID != cid || req.StagingRef != "" {
-			t.Fatalf("incorrect source refresh provider=%q route=%+v request=%+v", provider, selected, req)
+	refresh := func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
+		if req.PieceCID != cid || req.StagingRef != "" {
+			t.Fatalf("incorrect source refresh request=%+v", req)
 		}
 		until := req.RetainUntil
 		if !sufficientRetention {
@@ -317,6 +323,10 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	core := &service{
 		cfg: Config{
 			Chain: cfg, Client: cfg.Sender, BasePath: "/msp", MinimumRetention: time.Hour,
+			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
+				return UploadProvider{ID: selectedID, Scope: providerScope, RetrievalURL: retrievalPrefix,
+					Refresh: refresh}, providerFound && id == provider.ID(selectedID)
+			},
 			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding, Capacity: capacity} },
 		},
 		db: db, chain: appendAdmissionChain{chain}, obs: obs,
@@ -331,19 +341,21 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	chainID := strconv.FormatInt(cfg.ChainID, 10)
 	prefix := "/msp/deployments/" + chainID + "/" + strings.ToLower(cfg.FWSS.Hex())
 	requestPrefix := "/msp/deployments/" + chainID + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
-	post := func(ctx context.Context, dataset, uploadID string, payload []byte) *httptest.ResponseRecorder {
+	postPair := func(ctx context.Context, dataset, first, second string, payload []byte) *httptest.ResponseRecorder {
 		entry := `{"pieceCid":"` + cid + `","subPieces":[{"subPieceCid":"` + cid + `"}]}`
-		body := `{"uploadIds":["` + uploadID + `","` + uploadID + `"],"extraData":"0x` + hex.EncodeToString(payload) +
+		body := `{"uploadIds":["` + first + `","` + second + `"],"extraData":"0x` + hex.EncodeToString(payload) +
 			`","pieces":[` + entry + `,` + entry + `]}`
 		r := httptest.NewRequest(http.MethodPost, requestPrefix+"/pdp/data-sets/"+dataset+"/pieces", strings.NewReader(body)).WithContext(ctx)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
+	post := func(ctx context.Context, dataset, uploadID string, payload []byte) *httptest.ResponseRecorder {
+		return postPair(ctx, dataset, uploadID, uploadID, payload)
+	}
 
-	blocked := func(message string) {
+	blockedResponse := func(w *httptest.ResponseRecorder, message string) {
 		t.Helper()
-		w := post(requestCtx, "42", upload.ID, data)
 		if w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != message {
 			t.Fatalf("response = %d %q; want 503 %q", w.Code, w.Body, message)
 		}
@@ -351,8 +363,16 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 			t.Fatalf("rejected admission left a nonce owner: %v", err)
 		}
 	}
+	blocked := func(message string) {
+		t.Helper()
+		blockedResponse(post(requestCtx, "42", upload.ID, data), message)
+	}
 	blocked(errSourceUnconfirmed.Error())
-	core.cfg.Refresh = refresh
+	providerFound = true
+	blockedResponse(postPair(requestCtx, "42", upload.ID, rebound.ID, data), errSourceUnconfirmed.Error())
+	if got := heads.Load(); got != 0 {
+		t.Fatalf("%d source HEADs ran before the batch's bindings were validated", got)
+	}
 	witnessReady = false
 	blocked(errSourceUnconfirmed.Error())
 	witnessReady, sufficientRetention = true, false
@@ -371,12 +391,12 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Entries) != 2 || saved.BackendFunding != string(Unknown) || saved.BackendCapacity != string(Unknown) {
-		t.Fatalf("missing ordered entries or eligibility evidence: %+v", saved.Acceptance)
+	if len(saved.Entries) != 2 {
+		t.Fatalf("missing ordered entries: %+v", saved.Entries)
 	}
 	for _, entry := range saved.Entries {
-		if entry.PieceCID != cid || !entry.WitnessReady || entry.ObservedAt.IsZero() || entry.RetainedUntil.Sub(entry.ObservedAt) < time.Hour {
-			t.Fatalf("missing accepted source evidence: %+v", entry)
+		if entry != (Entry{PieceCID: cid, UploadID: upload.ID}) {
+			t.Fatalf("unexpected retained entry: %+v", entry)
 		}
 	}
 	assertInterests := func() {
@@ -388,10 +408,22 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 	assertInterests()
+	var observed, retained time.Time
+	var sourceURL string
+	requireError(t, pools[1].QueryRow(ctx, `SELECT retrieval_url, observed_at, retained_until FROM storage_staged_sources
+		WHERE piece_cid = $1 AND provider_id = $2 AND reference = ''`, piece.Bytes, string(upload.ProviderID)).
+		Scan(&sourceURL, &observed, &retained), nil)
+	if sourceURL != retrievalPrefix+cid || observed.IsZero() || retained.Sub(observed) < time.Hour {
+		t.Fatalf("wrong staged source guarantee: %s [%s, %s]", sourceURL, observed, retained)
+	}
 
 	// The worker can sign after the HTTP request is gone. Neither the old
 	// staging endpoint nor the original upload ID is needed for a replay.
-	provider.Close()
+	pieceServer.Close()
+	core.cfg.LookupUpload = func(provider.ID) (UploadProvider, bool) {
+		t.Fatal("accepted replay resolved an upload binding")
+		return UploadProvider{}, false
+	}
 	funding = KnownShortfall
 	claim, err := worker.ClaimDue(ctx, time.Minute)
 	if err != nil || claim.ID != saved.ID {

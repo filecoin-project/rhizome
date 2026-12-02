@@ -65,7 +65,7 @@ PostgreSQL preserves accepted obligations and necessary results across instances
 
 ### Working scope boundary
 
-The initial service covers client admission, pooled PDP placement and repair, asynchronous backend removal, sampled monitoring, client-facing proving, incoming settlement and funding, direct retrieval routing, and recoverable execution across instances.
+The initial service design covers client admission, pooled PDP placement and repair, asynchronous backend removal, sampled monitoring, client-facing proving, incoming settlement and funding, direct retrieval routing, and recoverable execution across instances. Removal workflows and incoming rail settlement are designs, not implemented services.
 
 Public catalogue publication, packing, repair-in-place, and PoRep integration are later capabilities.
 
@@ -100,7 +100,7 @@ Curio must provide [retention protection](design/execution-and-integrations.md#p
 
 Confirm parking with a HEAD to the selected Upload SP's piece URL. Require HTTP 200 and a Content-Length equal to the expected raw size. The check transfers no body, verifies neither content nor future availability, and creates no reference or lease.
 
-Client-facing AddPieces inclusion and backend AddPieces inclusion are independent. The SDK waits on the returned transaction hash and succeeds at successful client-facing inclusion; backend placement completes at successful backend inclusion. Neither requires additional chain depth or finality. See [inclusion and reorgs](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs).
+Client-facing and backend AddPieces complete independently. The SDK waits on the returned transaction hash for successful client-facing inclusion. Storage management establishes each backend placement from [correlated terminal Curio success](design/execution-and-integrations.md#curio-backend-commitments), without an additional confirmation-depth wait for AddPieces.
 
 Admission can commit before a transaction hash is available. Wait for the hash outside the acceptance transaction. A disconnect ends that wait; the [hash response and replay contract](design/execution-and-integrations.md#transaction-hash-response-contract) preserves the accepted operation and its status identity.
 
@@ -122,7 +122,7 @@ Use the [storage model's protocol](design/storage-model.md#planning-consistency-
 
 - **Concurrent planning:** If two planners see one copy against a target of three, the second accounts for the work the first published before deciding whether to add more.
 - **Removal and re-addition:** The old placement's removal and the new placement's addition may finish in either order, including at the same SP. Apply each result to the placement it names.
-- **Late completion and owner loss:** An issued request can finish after demand or ownership changes. Ownership checks reject stale local writes; the current worker reconciles the external effect through the persisted operation.
+- **Late completion and owner loss:** An issued request can finish after demand or ownership changes. Ownership checks reject stale local writes. Apply observed effects only to the original operation, under its integration's recovery contract.
 
 ## Dataset topology and AddPieces batching
 
@@ -132,7 +132,7 @@ Pool pieces from many client datasets into fewer backend SP datasets. A client's
 
 ### Batch concentration and destination rotation
 
-Concentrate compatible additions in one open backend dataset per SP. Provision backend datasets separately and wait for creation finality before using them for AddPieces. This does not change the successful-inclusion boundary for AddPieces itself. Rotate destinations according to eligibility and urgency, and keep issued transfers with their assigned destination.
+Concentrate compatible additions in one open backend dataset per SP. Provision backend datasets separately and require the configured canonical creation depth before using them for AddPieces. Rotate destinations according to eligibility and urgency, and keep issued transfers with their assigned destination.
 
 ### Urgency-sensitive batching
 
@@ -152,7 +152,7 @@ In a future repair-in-place flow, an SP would restore an existing placement from
 
 ### Repair completion
 
-Replacement completes at successful backend AddPieces inclusion at another eligible SP, before any required later proving or monitoring. A reorg returns the placement to reconciliation.
+Replacement completes when the [backend status contract](design/execution-and-integrations.md#curio-backend-commitments) confirms an addition at another eligible SP, before any later proving or monitoring. Positive invalidation returns the piece to reconciliation.
 
 ### Placement sharing
 
@@ -168,7 +168,7 @@ Termination requires operator approval initially and leaves approximately 30 day
 
 ## Monitoring
 
-Sample possession routinely and escalate to targeted checks at placement, dataset, or provider scope. Monitoring supplies evidence for placement decisions independently of the backend inclusion that completes replacement.
+Sample possession routinely and escalate to targeted checks at placement, dataset, or provider scope. Monitoring supplies placement evidence independently of backend commitment confirmation.
 
 ## Proof witnesses and client-facing proving
 
@@ -180,16 +180,16 @@ Use PieceCID and committed-tree leaf positions so requests do not require a back
 
 ### Recoverable proof rounds
 
-The [proving design](design/proving-and-assessment.md) owns the chain schedule, PostgreSQL rounds and leases, witness orchestration, and transaction handoff. A shared worker pool claims due datasets, with at most one owner per dataset. Proving collects as soon as the challenge is available, checkpoints verified witnesses for takeover, revalidates before submitting, and owns the proof → scheduled deletion processing → next period sequence. Backend copy release follows its separate confidence gate.
+The [proving design](design/proving-and-assessment.md) owns the chain schedule, PostgreSQL leases and actions, witness orchestration, and transaction handoff. A shared worker pool claims due datasets, with at most one owner per dataset. Proving collects as soon as the challenge is available, revalidates before submitting, and owns the proof → scheduled deletion processing → next period sequence. Persist submission intent; add round and witness checkpoints only if measured takeover cannot meet the deadline by recollecting. Backend copy release follows its separate confidence gate.
 
 
 ## Chain inputs: receipt-first reconciliation
 
-Use MSP transaction receipts first, targeted current-state reads for facts the receipts cannot supply, and bounded event discovery when current state cannot recover a required fact.
+For MSP-submitted transactions, prefer receipts and targeted current-state reads. Use bounded event discovery where required for those operations or managed lifecycle state. Do not use it to discover unreported Curio commitments.
 
 ### Required recovery behavior
 
-After an outage, reconcile the current lifecycle state of known client and backend resources and interrupted operations, including lasting changes such as dataset termination. Discover managed resources not yet mapped locally. Recovery needs an identified consistent chain view and reorg handling. RPC methods, state references, and freshness remain integration decisions; apply the [confidence gate for irreversible actions](design/execution-and-integrations.md#chain-confidence-for-irreversible-actions).
+After an outage, reconcile known client and backend resources and interrupted operations, including lasting changes such as dataset termination. Discover managed resources only where the owning workflow requires it; inventory of unreported Curio effects is outside routine fulfillment. Chain-dependent decisions require an identified consistent view and reorg handling. Apply the [confidence gate for irreversible actions](design/execution-and-integrations.md#chain-confidence-for-irreversible-actions).
 
 ### Chain-access boundary
 
@@ -199,7 +199,7 @@ Receipts resolve submissions, lifecycle reads recover managed resources, and fun
 
 ### Read failures, freshness, and reorgs
 
-A failed RPC leaves the result unknown. After successful AddPieces inclusion, continue dependent work and reconcile any later reorg: resubmit an unconsumed client authorization or rerun necessary backend placement work as described in the [inclusion/reorg contract](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs). Refresh noncanonical views and retain physical transfers and accepted intent. Transaction management revises its observations; domain modules reconcile current facts and unresolved operations.
+A failed RPC leaves the observation unknown. On a fork, apply the [client-facing reorg contract](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs) to direct submissions. Reassess known backend commitments under their [status contract](design/execution-and-integrations.md#curio-backend-commitments). Refresh noncanonical views and retain physical transfers and accepted intent.
 
 ### Recovery ordering
 
@@ -214,11 +214,11 @@ Refresh the relevant obligation and backend lifecycle before dependent repair, p
 
 ### Recoverable external operations
 
-Persist an operation's stable identity before its external effect and record the observed result. After a crash or lost response, treat a missing result as unknown and recover the outcome or safely replay the same operation. Client-facing and Upload-SP commitments are independently recoverable.
+Persist stable intent before an external effect and retain the evidence the operation's recovery contract requires. Recover the accepted client obligation after any interruption; this does not require accounting for every unconfirmed provider-relayed effect. Resolve or safely replay direct submissions under the original identity. For Curio commitments, poll a saved handle, but do not replay a possibly issued POST or discover unreported effects; use [bounded replanning](design/execution-and-integrations.md#curio-backend-commitments) to recover protection instead.
 
 Storage execution records cover placement work, eager transfers, batches with ordered signed payload and client nonce, and exact removal operations. A placement belongs to at most one frozen batch. Preserve the frozen payload once its authorization may have escaped; an alternative authorization requires a new placement, though it may reuse parked bytes. Apply outcomes to the exact memberships they name.
 
-Transaction management coordinates sending-account nonces and retains signed bytes and hashes for direct submissions. Separately, it owns [FWSS nonce claims](design/storage-model.md#acceptance-records), `tx.fwss_nonce_claims`, which coordinate authorization identity by chain, FWSS, payer, and client nonce for both direct and provider-relayed work. Preserve the exact backend payload and authorization through recovery. SP sender nonces and MSP sending-account nonces are distinct. The [execution contract](design/execution-and-integrations.md) describes provider outcome recovery.
+Transaction management coordinates sending-account nonces and retains exact signed bytes and hashes for direct submissions. It also owns [FWSS nonce claims](design/storage-model.md#acceptance-records) for authorization identity by chain, FWSS, payer, and client nonce. A Curio commitment keeps its frozen payload and authorization even if a replacement is planned; Curio's sending-account nonce is independent of MSP's.
 
 
 ## Transaction submission and completion
@@ -281,7 +281,7 @@ Client service applies initial and later interest changes through Storage's API 
 
 Provide a PDP-compatible retrieval redirect and location-resolution API with preferred and alternative direct-download locations. Storage management owns the durable client-piece-to-representation/placement mapping that live retrieval queries.
 
-The later public catalogue publishes versioned snapshots of that mapping independently of MSP. Each advertised version must be complete enough for a consumer to reconstruct the current mapping without the MSP database or internal event history. Placement changes trigger asynchronous publication. Publish a replacement before intentionally retiring the last published usable representation. Replacement itself completes at backend AddPieces inclusion.
+The later public catalogue publishes versioned snapshots of that mapping independently of MSP. Each advertised version must be complete enough for a consumer to reconstruct the current mapping without the MSP database or internal event history. Placement changes trigger asynchronous publication. Publish a replacement before intentionally retiring the last published usable representation; publishing is not the backend commitment confirmation step.
 
 Continuation of care when the original MSP stops operating means clients can transition to another MSP. This is a later catalogue and handoff concern, separate from Rhizome instances recovering their own durable work.
 
@@ -294,7 +294,7 @@ Future packing can map multiple client pieces into one provider-facing represent
 
 - [Upload preflight](design/execution-and-integrations.md#upload-preflight-and-destination-handoff) gives Synapse an MSP upload ID and an authorized tus Creation URL. The SDK creates, uploads to, and reads results from the selected SP; signed AddPieces stays with MSP.
 - Curio needs [parking refresh](design/execution-and-integrations.md#parking-refresh-and-retention), [MSP JWT authorization for direct pulls](design/execution-and-integrations.md#provider-pulls), and a [piece-witness endpoint](#shared-curio-endpoint) that supports staging.
-- Backend AddPieces needs provider-side recovery of the association between a transaction that may have escaped and its membership tracking records.
+- For [backend commitments](design/execution-and-integrations.md#curio-backend-commitments), verify Curio's `201 Location` and the correlated terminal result from its status endpoint.
 
 
 ## Open questions

@@ -66,3 +66,26 @@ sql:
         out: ../../txmanager/internal/sender
         sql_package: pgx/v5
         omit_unused_structs: true
+  - engine: postgresql
+    schema:
+      - schema.sql
+      - networks.sql
+      - storage.sql
+    queries: ../../storage/internal/storagesql
+    gen:
+      go:
+        package: storagesql
+        out: ../../storage/internal/storagesql
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema:
+      - schema.sql
+      - networks.sql
+    queries: ../evm/chainevidence/internal/chainsql
+    gen:
+      go:
+        package: chainsql
+        out: ../evm/chainevidence/internal/chainsql
+        sql_package: pgx/v5
+        omit_unused_structs: true

@@ -47,12 +47,43 @@ func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const clientAdmissionBound = `-- name: ClientAdmissionBound :one
+SELECT EXISTS (
+    SELECT 1
+    FROM client_admissions a JOIN client_admission_work w ON w.admission_id = a.id
+    WHERE a.id = $1 AND a.transaction_request_id = $2
+        AND a.chain_id = $3::bigint AND a.fwss = $4
+        AND w.admission_id = $5
+)::boolean
+`
+
+type ClientAdmissionBoundParams struct {
+	AdmissionID pgtype.UUID
+	RequestID   pgtype.UUID
+	ChainID     int64
+	Fwss        string
+	WakeKey     pgtype.UUID
+}
+
+func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionBoundParams) (bool, error) {
+	row := q.db.QueryRow(ctx, clientAdmissionBound,
+		arg.AdmissionID,
+		arg.RequestID,
+		arg.ChainID,
+		arg.Fwss,
+		arg.WakeKey,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const enqueue = `-- name: Enqueue :one
-INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, sender, target,
+INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, fwss, sender, target,
     value, gas_limit, calldata, expected_entry_count, expected_dataset_id)
 VALUES ($1, $2, $3, $4, $5,
-    $6::bigint, $7, $8, $9::"numeric",
-    $10::numeric, $11, $12, $13::numeric)
+    $6::bigint, $7, $8, $9, $10::"numeric",
+    $11::numeric, $12, $13, $14::numeric)
 ON CONFLICT (caller_module, caller_operation_id) DO NOTHING RETURNING id
 `
 
@@ -63,6 +94,7 @@ type EnqueueParams struct {
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
 	ChainID            int64
+	Fwss               string
 	Sender             string
 	Target             string
 	Value              uint256.Int
@@ -80,6 +112,7 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 		arg.CallerOperationID,
 		arg.WakeKey,
 		arg.ChainID,
+		arg.Fwss,
 		arg.Sender,
 		arg.Target,
 		arg.Value,
@@ -135,11 +168,11 @@ SELECT id FROM tx_requests
 WHERE id = $1 AND caller_module = $2
     AND caller_scope = $3
     AND caller_operation_id = $4 AND wake_key = $5
-    AND chain_id = $6::bigint
-    AND sender = $7 AND target = $8 AND value = $9::"numeric"
-    AND gas_limit = $10::numeric AND calldata = $11
-    AND expected_entry_count = $12
-    AND expected_dataset_id IS NOT DISTINCT FROM $13::numeric
+    AND chain_id = $6::bigint AND fwss = $7
+    AND sender = $8 AND target = $9 AND value = $10::"numeric"
+    AND gas_limit = $11::numeric AND calldata = $12
+    AND expected_entry_count = $13
+    AND expected_dataset_id IS NOT DISTINCT FROM $14::numeric
 `
 
 type MatchEnqueueParams struct {
@@ -149,6 +182,7 @@ type MatchEnqueueParams struct {
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
 	ChainID            int64
+	Fwss               string
 	Sender             string
 	Target             string
 	Value              uint256.Int
@@ -166,6 +200,7 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 		arg.CallerOperationID,
 		arg.WakeKey,
 		arg.ChainID,
+		arg.Fwss,
 		arg.Sender,
 		arg.Target,
 		arg.Value,
@@ -180,12 +215,7 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 }
 
 const requiredScopes = `-- name: RequiredScopes :many
-SELECT DISTINCT a.chain_id, a.sender, a.target, c.fwss
-FROM tx_requests a JOIN client_admissions c ON c.transaction_request_id = a.id
-UNION
-SELECT DISTINCT a.chain_id, a.sender, a.target, d.fwss
-FROM tx_requests a JOIN fulfillment_actions p ON p.id = a.id
-JOIN fulfillment_datasets d ON d.id = p.dataset_id
+SELECT DISTINCT chain_id, sender, target, fwss FROM tx_requests
 `
 
 type RequiredScopesRow struct {

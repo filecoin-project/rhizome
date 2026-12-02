@@ -9,21 +9,12 @@ import (
 	"errors"
 
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
-
-// Batch discovery and freezing share these facts. Each decision applies its
-// own retention cutoff; freezing also rechecks the protection deficit.
-const batchReadyPlacements = `WITH batch_ready_placements AS NOT MATERIALIZED (
-	SELECT p.id, p.provider_id, p.piece_cid, p.commit_by, s.retained_until,
-		substring(p.piece_cid FROM octet_length(p.piece_cid) - 31) AS commitment_root
-	FROM storage_placements p JOIN storage_staged_sources s ON s.id = p.source_id
-	WHERE p.state = 'ready' AND s.unavailable_at IS NULL
-		AND EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect)
-)`
 
 type readyPlacement struct {
 	id    string
@@ -38,19 +29,11 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 	}
 	var work bool
 	err := w.store.begin(ctx, func(tx pgx.Tx) error {
-		var provider string
-		err := tx.QueryRow(ctx, batchReadyPlacements+`
-			SELECT p.provider_id FROM batch_ready_placements p
-			JOIN unnest($1::text[], $3::text[]) AS target(id, scope) ON target.id = p.provider_id
-			LEFT JOIN storage_dataset_slots slot ON slot.provider_id = p.provider_id
-			LEFT JOIN storage_datasets d ON d.id = slot.current_id
-			LEFT JOIN storage_backend_operations creation ON creation.id = d.id
-			WHERE p.retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
-			AND (slot.current_id IS NULL OR d.state = 'accepting' AND (creation.intent ->> 'ProviderScope') = target.scope)
-			GROUP BY p.provider_id, slot.current_id
-			HAVING slot.current_id IS NULL OR min(p.commit_by) <= statement_timestamp() OR
-				count(DISTINCT p.commitment_root) >= $4
-			ORDER BY min(p.commit_by), p.provider_id LIMIT 1`, eligible, readyMargin.Milliseconds(), scopes, batchLimit).Scan(&provider)
+		q := storagesql.New(tx)
+		provider, err := q.DueBatchProvider(ctx, storagesql.DueBatchProviderParams{
+			EligibleProviders: eligible, ProviderScopes: scopes, ReadyMarginMs: readyMargin.Milliseconds(),
+			BatchLimit: batchLimit, MaxPending: maxPendingBatches,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -68,18 +51,23 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 		if err := lockPieces(ctx, tx, keys); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO storage_dataset_slots (provider_id) VALUES ($1) ON CONFLICT DO NOTHING`, provider); err != nil {
+		if err := q.EnsureSlot(ctx, provider); err != nil {
 			return err
 		}
-		dataset, err := lockSlot(ctx, tx, provider)
-		if err != nil {
+		dataset, cooled, err := lockSlot(ctx, tx, provider)
+		if err != nil || cooled {
 			return err
 		}
 		var creation *Inclusion
+		var generation int64
 		if dataset != "" {
 			var scope string
-			creation, scope, err = lockDataset(ctx, tx, dataset)
+			creation, scope, generation, err = lockDataset(ctx, tx, dataset)
 			if err != nil || creation == nil || scope != w.providers[provider].Scope {
+				return err
+			}
+			pending, err := q.CountPendingBatches(ctx, storagesql.CountPendingBatchesParams{DatasetID: dataset, ProviderID: provider})
+			if err != nil || pending >= maxPendingBatches {
 				return err
 			}
 		}
@@ -95,38 +83,28 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 			return nil
 		}
 		work = true
-		return w.freezeBatch(ctx, tx, provider, dataset, creation, ready)
+		return w.freezeBatch(ctx, tx, provider, dataset, generation, creation, ready)
 	})
 	return work, err
 }
 
 func (w *Worker) batchCandidates(ctx context.Context, tx pgx.Tx, provider string) ([]readyPlacement, error) {
 	// Curio allows each commitment root at most once in an AddPieces request.
-	rows, err := tx.Query(ctx, batchReadyPlacements+`
-		SELECT id::text, piece_cid FROM (
-			SELECT DISTINCT ON (commitment_root) id, piece_cid, commit_by
-			FROM batch_ready_placements
-			WHERE provider_id = $1 AND retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
-			ORDER BY commitment_root, commit_by, id
-		) AS ready ORDER BY commit_by, ready.id LIMIT $3`, provider, readyMargin.Milliseconds(), batchLimit)
+	rows, err := storagesql.New(tx).BatchCandidates(ctx, storagesql.BatchCandidatesParams{
+		ProviderID: provider, ReadyMarginMs: readyMargin.Milliseconds(), BatchLimit: batchLimit,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var placements []readyPlacement
-	for rows.Next() {
-		var p readyPlacement
-		var key []byte
-		if err := rows.Scan(&p.id, &key); err != nil {
-			return nil, err
-		}
-		p.piece, err = piececid.ParseBinary(key)
+	placements := make([]readyPlacement, 0, len(rows))
+	for _, row := range rows {
+		piece, err := piececid.ParseBinary(row.PieceCid)
 		if err != nil {
 			return nil, err
 		}
-		placements = append(placements, p)
+		placements = append(placements, readyPlacement{id: row.ID, piece: piece})
 	}
-	return placements, rows.Err()
+	return placements, nil
 }
 
 func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPlacement, eligible []string) ([]readyPlacement, bool, error) {
@@ -134,26 +112,8 @@ func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPl
 	for i, p := range candidates {
 		ids[i] = p.id
 	}
-	rows, err := tx.Query(ctx, batchReadyPlacements+`
-		SELECT p.id::text, p.commit_by <= statement_timestamp()
-		FROM unnest($1::text[]) WITH ORDINALITY AS candidate(id, entry_index)
-		JOIN batch_ready_placements p ON p.id = candidate.id::uuid
-		WHERE p.retained_until > clock_timestamp() + $4::bigint * interval '1 millisecond'
-		AND NOT EXISTS (SELECT 1 FROM storage_placements x WHERE x.piece_cid = p.piece_cid AND x.provider_id = p.provider_id AND x.state = 'committed')
-		AND (SELECT count(DISTINCT x.provider_id) FROM storage_placements x WHERE x.piece_cid = p.piece_cid
-			AND x.provider_id = ANY($2::text[]) AND x.state = 'committed') < $3
-		ORDER BY candidate.entry_index`, ids, eligible, protectionTarget, readyMargin.Milliseconds())
-	if err != nil {
-		return nil, false, err
-	}
-	type match struct {
-		id  string
-		due bool
-	}
-	matching, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (match, error) {
-		var m match
-		err := row.Scan(&m.id, &m.due)
-		return m, err
+	matching, err := storagesql.New(tx).RecheckBatchCandidates(ctx, storagesql.RecheckBatchCandidatesParams{
+		PlacementIds: ids, EligibleProviders: eligible, ProtectionTarget: protectionTarget, ReadyMarginMs: readyMargin.Milliseconds(),
 	})
 	if err != nil {
 		return nil, false, err
@@ -162,8 +122,8 @@ func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPl
 	var i int
 	var due bool
 	for _, m := range matching {
-		due = due || m.due
-		for candidates[i].id != m.id {
+		due = due || m.Due
+		for candidates[i].id != m.ID {
 			i++
 		}
 		ready = append(ready, candidates[i])
@@ -172,32 +132,25 @@ func (w *Worker) stillReady(ctx context.Context, tx pgx.Tx, candidates []readyPl
 	return ready, due, nil
 }
 
-func lockSlot(ctx context.Context, tx pgx.Tx, provider string) (string, error) {
-	var current string
-	err := tx.QueryRow(ctx, `SELECT coalesce(current_id::text, '') FROM storage_dataset_slots WHERE provider_id = $1 FOR UPDATE`, provider).Scan(&current)
-	return current, err
+func lockSlot(ctx context.Context, tx pgx.Tx, provider string) (string, bool, error) {
+	row, err := storagesql.New(tx).LockSlot(ctx, provider)
+	return row.CurrentID, row.Cooled, err
 }
 
-func lockDataset(ctx context.Context, tx pgx.Tx, id string) (*Inclusion, string, error) {
-	var encoded []byte
-	var state, scope string
-	var datasetID *uint64
-	err := tx.QueryRow(ctx, `SELECT d.state, d.dataset_id::numeric, o.observation, b.intent ->> 'ProviderScope' FROM storage_datasets d
-		JOIN storage_backend_operations b ON b.id = d.id LEFT JOIN storage_backend_outcomes o
-		  ON o.operation_id = b.id AND b.current_inclusion_revision IS NOT NULL AND o.revision = b.outcome_revision
-		WHERE d.id = $1::text::uuid FOR UPDATE OF d`, id).Scan(&state, &datasetID, &encoded, &scope)
-	if err != nil || state != "accepting" {
-		return nil, scope, err
+func lockDataset(ctx context.Context, tx pgx.Tx, id string) (*Inclusion, string, int64, error) {
+	row, err := storagesql.New(tx).LockDataset(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", 0, nil
 	}
-	var observation Observation
-	if err := json.Unmarshal(encoded, &observation); err != nil {
-		return nil, "", err
+	if err != nil {
+		return nil, "", 0, err
 	}
-	c := observation.Inclusion
-	if c == nil || *datasetID != c.DataSetID || !c.Success || !c.Finalized || !c.ProviderTracked {
-		return nil, "", errors.New("accepting dataset has no matching finalized creation")
+	if !row.ReadyForAdditions {
+		return nil, row.ProviderScope, 0, nil
 	}
-	return c, scope, nil
+	return &Inclusion{TxHash: row.EffectTxHash, BlockHash: row.EffectBlockHash, BlockNumber: row.EffectBlockNumber,
+		DataSetID: row.AssignedDatasetID, ClientDataSetID: row.Nonce, Success: true, Finalized: true},
+		row.ProviderScope, row.ConfirmationGeneration, nil
 }
 
 func (w *Worker) createDataset(ctx context.Context, tx pgx.Tx, provider string) error {
@@ -205,36 +158,36 @@ func (w *Worker) createDataset(ctx context.Context, tx pgx.Tx, provider string) 
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO storage_datasets (id, provider_id) VALUES ($1::text::uuid, $2)`, id, provider); err != nil {
+	q := storagesql.New(tx)
+	if err := q.CreateDataset(ctx, storagesql.CreateDatasetParams{ID: id, ProviderID: provider}); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE storage_dataset_slots SET current_id = $2::text::uuid WHERE provider_id = $1`, provider, id); err != nil {
+	if err := q.SelectDataset(ctx, storagesql.SelectDatasetParams{DatasetID: id, ProviderID: provider}); err != nil {
 		return err
 	}
 	return queueIO(ctx, tx, id, "backend")
 }
 
-func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, provider, dataset string, creation *Inclusion, ready []readyPlacement) error {
+func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, provider, dataset string, generation int64, creation *Inclusion, ready []readyPlacement) error {
 	pieces := make([]string, len(ready))
 	placements := make([]string, len(ready))
-	keys := make([][]byte, len(ready))
 	for i, placement := range ready {
-		pieces[i], placements[i], keys[i] = placement.piece.String(), placement.id, placement.piece.Bytes
+		pieces[i], placements[i] = placement.piece.String(), placement.id
 	}
 	id, err := w.freezeIntent(ctx, tx, provider, creation, pieces)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO storage_batches (id, dataset_id) VALUES ($1::text::uuid, $2::text::uuid)`, id, dataset); err != nil {
+	q := storagesql.New(tx)
+	if err := q.FreezeBatch(ctx, storagesql.FreezeBatchParams{
+		ID: id, DatasetID: dataset, TargetDatasetID: creation.DataSetID, TargetCreationGeneration: generation,
+	}); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO storage_batch_entries (batch_id, entry_index, placement_id, piece_cid)
-		SELECT $1::text::uuid, entry_index - 1, placement::uuid, piece_cid
-		FROM unnest($2::text[], $3::bytea[]) WITH ORDINALITY AS t(placement, piece_cid, entry_index)`, id, placements, keys); err != nil {
+	if err := q.FreezeBatchEntries(ctx, storagesql.FreezeBatchEntriesParams{BatchID: id, PlacementIds: placements}); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE storage_placements p SET state = 'frozen' FROM storage_batch_entries e
-		WHERE e.batch_id = $1::text::uuid AND p.id = e.placement_id`, id); err != nil {
+	if err := q.ConsumeBatchReadiness(ctx, id); err != nil {
 		return err
 	}
 	return queueIO(ctx, tx, id, "backend")
@@ -259,8 +212,8 @@ func (w *Worker) freezeIntent(ctx context.Context, tx pgx.Tx, provider string, c
 	if err != nil {
 		return "", err
 	}
-	// The nonce binds the immutable authorization inputs, not the creation
-	// block anchoring a later validation of the same dataset.
+	// The receipt anchor gates local issue; the chain and client dataset IDs
+	// are the immutable dataset inputs to the authorization digest.
 	var account struct {
 		ID, ProviderID, ProviderScope     string
 		Binding                           Binding
@@ -289,7 +242,8 @@ func (w *Worker) freezeIntent(ctx context.Context, tx pgx.Tx, provider string, c
 	}}); err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO storage_backend_operations (id, provider_id, kind, nonce, intent)
-		VALUES ($1::text::uuid, $2, $3, $4::numeric, $5::jsonb)`, id, provider, kind, nonce, encoded)
+	err = storagesql.New(tx).FreezeOperation(ctx, storagesql.FreezeOperationParams{
+		ID: id, ProviderID: provider, Kind: kind, Nonce: nonce, Intent: encoded, PlanBudgetMs: backendPlanBudget.Milliseconds(),
+	})
 	return id, err
 }

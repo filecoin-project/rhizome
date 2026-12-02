@@ -20,7 +20,7 @@ WITH due AS (
 SELECT c.id, c.generation, d.dataset FROM claimed c JOIN fulfillment_datasets d ON d.id = c.id;
 
 -- name: LockDataset :one
-SELECT id FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE;
+SELECT fwss, scope FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: FenceDataset :one
 WITH locked AS MATERIALIZED (

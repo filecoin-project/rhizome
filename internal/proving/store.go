@@ -28,7 +28,6 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 type Lease struct {
-	Scope      string
 	Dataset    uint64
 	id         pgtype.UUID
 	generation int64
@@ -68,7 +67,7 @@ func (s *Store) Claim(ctx context.Context, scope string, ttl time.Duration) (Lea
 	if err != nil {
 		return Lease{}, err
 	}
-	return Lease{Scope: scope, Dataset: row.Dataset, id: row.ID, generation: row.Generation}, nil
+	return Lease{Dataset: row.Dataset, id: row.ID, generation: row.Generation}, nil
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -186,7 +185,8 @@ func (s *Store) EnqueueAction(ctx context.Context, c Lease, requests *txmanager.
 			return ErrDatasetChanged
 		}
 		q := s.queries.WithTx(tx)
-		if _, err := q.LockDataset(ctx, c.id); err != nil {
+		dataset, err := q.LockDataset(ctx, c.id)
+		if err != nil {
 			return err
 		}
 		pending, err := q.HasOutstandingAction(ctx, c.id)
@@ -200,7 +200,7 @@ func (s *Store) EnqueueAction(ctx context.Context, c Lease, requests *txmanager.
 		if err != nil {
 			return err
 		}
-		if err := requests.EnqueueProof(ctx, tx, id, c.id, call, c.Scope); err != nil {
+		if err := requests.EnqueueProof(ctx, tx, id, c.id, call, dataset.Fwss, dataset.Scope); err != nil {
 			return err
 		}
 		if err := fence(ctx, q, c); err != nil {

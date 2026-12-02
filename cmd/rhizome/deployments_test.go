@@ -90,23 +90,33 @@ func TestProviderDerivedScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := p
-	legacy.PDPURL = "https://sp.example"
-	legacy.RetrievalURL = "https://sp.example/public/"
-	legacy.CreationURL = "https://sp.example/tus"
-	legacy.RefreshURL = "https://sp.example/pdp/staging/refresh"
-	legacy.PullURL = "https://sp.example/pdp/pulls"
-	legacy.PullStatusURL = "https://sp.example/pdp/pulls/status"
-	if providers[0].scope() != legacy.scope() || providers[0].CreationURL != legacy.CreationURL {
-		t.Fatal("derived endpoints changed the existing scope")
+	const issuer = "issuer"
+	baseline := providers[0]
+	if baseline.CreationURL != "https://sp.example/tus" {
+		t.Fatalf("wrong creation route: %s", baseline.CreationURL)
 	}
-	p.BaseURL = "https://other.example"
-	changed, err := loadProviders([]providerConfig{p})
-	if err != nil {
-		t.Fatal(err)
+	p.BaseURL += "/"
+	withSlash, err := loadProviders([]providerConfig{p})
+	if err != nil || withSlash[0].scope(issuer) != baseline.scope(issuer) {
+		t.Fatalf("equivalent origin changed provider scope: %v", err)
 	}
-	if changed[0].scope() == legacy.scope() {
-		t.Fatal("changed origin did not fence provider scope")
+	for _, bind := range []struct {
+		name   string
+		change func(*providerConfig)
+	}{
+		{"origin", func(p *providerConfig) { p.PDPURL = "https://other.example" }},
+		{"audience", func(p *providerConfig) { p.Audience = "other" }},
+		{"payee", func(p *providerConfig) { p.Payee = "0x2222222222222222222222222222222222222222" }},
+		{"profile", func(p *providerConfig) { p.NativeDevnet = true }},
+	} {
+		changed := baseline
+		bind.change(&changed)
+		if changed.scope(issuer) == baseline.scope(issuer) {
+			t.Errorf("changed %s did not fence provider scope", bind.name)
+		}
+	}
+	if baseline.scope("another-issuer") == baseline.scope(issuer) {
+		t.Fatal("changed issuer did not fence provider scope")
 	}
 	for _, invalid := range []string{"http://sp.example", "https://sp.example/path", "https://user@sp.example", "https://sp.example?x=1"} {
 		p.BaseURL = invalid

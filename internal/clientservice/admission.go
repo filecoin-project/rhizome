@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
@@ -22,9 +23,11 @@ type NonceKey struct {
 }
 
 type Entry struct {
-	UploadID, PieceCID        string
-	ObservedAt, RetainedUntil time.Time
-	WitnessReady              bool
+	UploadID, PieceCID string
+	// Trusted source observation passed to Accept, not retained in the entry.
+	ProviderID                  ProviderID
+	ProviderScope, RetrievalURL string
+	ObservedAt, RetainedUntil   time.Time
 }
 
 type Acceptance struct {
@@ -38,12 +41,8 @@ type Acceptance struct {
 	// signatures and transport-only upload IDs. Call retains the exact first calldata.
 	Binding []byte
 
-	PreflightBlockHash   string
-	PreflightBlockNumber uint64
-	BackendFunding       string
-	BackendCapacity      string
-	Entries              []Entry
-	Call                 txmanager.Call
+	Entries []Entry
+	Call    txmanager.Call
 }
 
 type State string
@@ -134,33 +133,22 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	if err != nil {
 		return Admission{}, err
 	}
-	a.PreflightBlockHash, err = hexWord(a.PreflightBlockHash, 64)
-	if err != nil {
-		return Admission{}, err
-	}
 	if a.Call.GasLimit == 0 || len(a.Call.Data) == 0 {
 		return Admission{}, fmt.Errorf("%w: accepted intent requires gas limit and calldata", ErrInvalid)
 	}
-	if a.BackendFunding == "" {
-		a.BackendFunding = "unknown"
-	}
-	if a.BackendCapacity == "" {
-		a.BackendCapacity = "unknown"
-	}
 	entries := admission.CreateEntriesParams{
 		UploadIds: make([]pgtype.UUID, len(a.Entries)), PieceCids: make([]string, len(a.Entries)),
-		ObservedTimes: make([]pgtype.Timestamptz, len(a.Entries)), RetentionTimes: make([]pgtype.Timestamptz, len(a.Entries)),
+		ProviderIds: make([]string, len(a.Entries)), ProviderScopes: make([]string, len(a.Entries)),
 	}
 	for i, entry := range a.Entries {
 		if err := entries.UploadIds[i].Scan(entry.UploadID); err != nil {
 			return Admission{}, ErrNotFound
 		}
-		if !entry.WitnessReady || entry.ObservedAt.IsZero() || !entry.RetainedUntil.After(entry.ObservedAt) {
+		if entry.ObservedAt.IsZero() || !entry.RetainedUntil.After(entry.ObservedAt) {
 			return Admission{}, fmt.Errorf("%w: entry %d lacks validated parked-source evidence", ErrInvalid, i)
 		}
 		entries.PieceCids[i] = entry.PieceCID
-		entries.ObservedTimes[i] = timestamp(entry.ObservedAt)
-		entries.RetentionTimes[i] = timestamp(entry.RetainedUntil)
+		entries.ProviderIds[i], entries.ProviderScopes[i] = string(entry.ProviderID), entry.ProviderScope
 	}
 	var admissionID pgtype.UUID
 	err = s.begin(ctx, func(tx pgx.Tx) error {
@@ -179,9 +167,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			ChainID: a.AddNonce.ChainID, Fwss: a.AddNonce.FWSS, Payer: a.AddNonce.Payer,
 			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce,
 			ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID,
-			Binding: a.Binding, EntryCount: int32(len(a.Entries)),
-			PreflightBlockHash: a.PreflightBlockHash, PreflightBlockNumber: a.PreflightBlockNumber,
-			BackendFunding: a.BackendFunding, BackendCapacity: a.BackendCapacity, Payee: a.Payee,
+			Binding: a.Binding, EntryCount: int32(len(a.Entries)), Payee: a.Payee,
 		}); err != nil {
 			return err
 		}
@@ -193,21 +179,24 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 		if count != int64(len(a.Entries)) {
 			return ErrNotFound
 		}
-		if err := s.acceptInterests(ctx, tx, q, admissionID, entries.PieceCids); err != nil {
+		if err := s.acceptInterests(ctx, tx, admissionID, entries.PieceCids, a.Entries); err != nil {
 			return err
 		}
 		if err := claimNonces(ctx, tx, admissionID, a); err != nil {
 			return err
 		}
+		if err := q.RegisterOutcomeWake(ctx, admissionID); err != nil {
+			return err
+		}
 		requestID, err := s.transactions.Enqueue(ctx, tx, ids.TransactionRequestID, txmanager.CallerClient,
-			admissionID, admissionID, a.Call, int32(len(a.Entries)), a.DatasetID)
+			admissionID, admissionID, a.Call, a.AddNonce.FWSS, int32(len(a.Entries)), a.DatasetID)
 		if err != nil {
 			return err
 		}
 		if requestID != ids.TransactionRequestID {
 			return ErrConflict
 		}
-		return q.RegisterOutcomeWake(ctx, admissionID)
+		return nil
 	})
 	if errors.Is(err, ErrConflict) {
 		// A uniqueness conflict rolled back all attempted claims and entries. Read
@@ -221,6 +210,11 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	if err != nil {
 		return Admission{}, err
 	}
+	ordered := make([]Entry, len(a.Entries))
+	for i, entry := range a.Entries {
+		ordered[i] = Entry{UploadID: entries.UploadIds[i].String(), PieceCID: entry.PieceCID}
+	}
+	a.Entries = ordered
 	return Admission{ID: admissionID.String(), Acceptance: a, State: StateAccepted}, nil
 }
 
@@ -329,9 +323,7 @@ func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, e
 	a := Admission{ID: row.ID.String(), State: State(request.State), Signed: request.Signed, Receipt: request.Outcome.Receipt,
 		Acceptance: Acceptance{
 			Client: row.Client, Payee: row.Payee, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
-			Call: request.Call, PreflightBlockHash: row.PreflightBlockHash, PreflightBlockNumber: row.PreflightBlockNumber,
-			AddNonce:       NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
-			BackendFunding: row.BackendFunding, BackendCapacity: row.BackendCapacity,
+			Call: request.Call, AddNonce: NonceKey{ChainID: row.ChainID, FWSS: row.Fwss, Payer: row.Payer, Nonce: row.AddNonce},
 		}}
 	if row.CreateNonce != nil {
 		key := a.AddNonce
@@ -344,8 +336,7 @@ func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, e
 	}
 	a.Entries = make([]Entry, len(entries))
 	for i, entry := range entries {
-		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid, WitnessReady: entry.WitnessReady,
-			ObservedAt: entry.ObservedAt.Time, RetainedUntil: entry.RetainedUntil.Time}
+		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid}
 	}
 	return a, nil
 }
@@ -365,8 +356,8 @@ func (k NonceKey) normalize() (NonceKey, error) {
 }
 
 func (a Acceptance) normalize() (Acceptance, error) {
-	if a.Client == "" || len(a.Binding) == 0 || len(a.Entries) == 0 {
-		return a, fmt.Errorf("%w: acceptance needs a client, binding and entries", ErrInvalid)
+	if a.Client == "" || len(a.Binding) == 0 || len(a.Entries) == 0 || len(a.Entries) > math.MaxInt32 {
+		return a, fmt.Errorf("%w: acceptance needs a client, binding and supported entry count", ErrInvalid)
 	}
 	var err error
 	if a.Payee, err = hexWord(a.Payee, 40); err != nil {

@@ -42,9 +42,14 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 			if err := right.LockPieces(ctx, tx, []string{cid}); err != nil {
 				return err
 			}
+			if err := right.RecordStagedSources(ctx, tx, []StagedSource{{
+				PieceCID: cid, ProviderID: provider, RetrievalURL: "https://source.test/piece/" + cid,
+				ObservedAt: now, RetainedUntil: retainedUntil,
+			}}); err != nil {
+				return err
+			}
 			return right.ApplyInterests(ctx, tx, []Interest{{
-				AdmissionID: "00000000-0000-4000-8000-000000000001", EntryIndex: index, PieceCID: cid, ProviderID: provider,
-				RetrievalURL: "https://source.test/piece/" + cid, ObservedAt: now, RetainedUntil: retainedUntil, Protect: true,
+				AdmissionID: "00000000-0000-4000-8000-000000000001", EntryIndex: index, PieceCID: cid, Protect: true,
 			}})
 		}); err != nil {
 			t.Fatal(err)
@@ -158,7 +163,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	}
 
 	var untouched, queued bool
-	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NULL AND t.result IS NULL AND
+	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NULL AND t.result_source_id IS NULL AND
 		w.generation = $2 AND w.lease_until > clock_timestamp() AND
 		NOT EXISTS (SELECT 1 FROM storage_staged_sources WHERE reference = 'stale'),
 		EXISTS (SELECT 1 FROM storage_io WHERE id = $3::text::uuid AND kind = 'backend'
@@ -184,9 +189,10 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recovered bool
-	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NOT NULL AND t.result ->> 'StagingReference' = 'recovered'
+	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NOT NULL AND s.reference = 'recovered'
 		AND p.state = 'ready' AND w.lease_until IS NULL
 		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id JOIN storage_io w ON w.id = t.id
+		JOIN storage_staged_sources s ON s.id = t.result_source_id
 		WHERE t.id = $1::text::uuid`, original.ID).Scan(&recovered); err != nil || !recovered {
 		t.Fatalf("takeover did not commit the recovered pull: %t, %v", recovered, err)
 	}

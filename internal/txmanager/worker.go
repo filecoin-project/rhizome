@@ -44,14 +44,20 @@ type ProofPolicy interface {
 type Worker struct {
 	db     *Store
 	chain  transactionChain
-	scope  evm.Config
+	scope  claimScope
 	obs    *telemetry.Instruments
 	logger *slog.Logger
 	proof  ProofPolicy
 }
 
 func New(db *Store, chain transactionChain, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger, proof ProofPolicy) *Worker {
-	return &Worker{db: db, chain: chain, scope: scope, obs: obs, logger: logger, proof: proof}
+	route := claimScope{chainID: pgtype.Int8{Int64: scope.ChainID, Valid: true},
+		sender: strings.ToLower(scope.Sender.Hex()), target: strings.ToLower(scope.Verifier.Hex()),
+		fwss: strings.ToLower(scope.FWSS.Hex())}
+	if proof != nil {
+		route.proofScope = proof.ProofScope()
+	}
+	return &Worker{db: db, chain: chain, scope: route, obs: obs, logger: logger, proof: proof}
 }
 
 // Run stops making new claims on claimCtx cancellation; already claimed work
@@ -95,13 +101,7 @@ func (a *Worker) Run(claimCtx, drainCtx context.Context) {
 // claim errors (including ErrNotFound); the worker handles execution retries.
 func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
 	ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
-	var proofScope string
-	if a.proof != nil {
-		proofScope = a.proof.ProofScope()
-	}
-	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: pgtype.Int8{Int64: a.scope.ChainID, Valid: true},
-		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex()),
-		fwss: strings.ToLower(a.scope.FWSS.Hex()), proofScope: proofScope})
+	claim, err := a.db.claimDue(ctx, workLease, a.scope)
 	cancel()
 	if err != nil {
 		return err
@@ -140,8 +140,8 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 
 func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	call := &claim.Call
-	if !common.IsHexAddress(call.Sender) || common.HexToAddress(call.Sender) != a.scope.Sender ||
-		!common.IsHexAddress(call.Target) || common.HexToAddress(call.Target) != a.scope.Verifier || call.ChainID != a.scope.ChainID {
+	if call.ChainID != a.scope.chainID.Int64 || call.Sender != a.scope.sender || call.Target != a.scope.target ||
+		claim.fwss != a.scope.fwss || (claim.callerScope != "" && claim.callerScope != a.scope.proofScope) {
 		return errors.New("durable transaction does not match configured execution scope")
 	}
 
@@ -170,7 +170,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.broadcast(ctx, claim, claim.replacement.Raw)
 	}
 
-	isProof := claim.caller == callerProving
+	isProof := claim.callerScope != ""
 	if isProof {
 		valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
 		if err != nil {
@@ -265,7 +265,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 	defer func() { done(err) }()
 	signed := claim.Signed
 	hash := common.HexToHash(signed.Hash)
-	isProof := claim.caller == callerProving
+	isProof := claim.callerScope != ""
 	var included *evm.Inclusion
 	var originalErr error
 	if isProof {

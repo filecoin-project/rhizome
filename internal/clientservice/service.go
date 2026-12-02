@@ -15,7 +15,7 @@ import (
 )
 
 type clientStore interface {
-	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, ProviderRoute, UploadConstraints) (Upload, error)
+	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, string, UploadConstraints) (Upload, error)
 	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
 	FindByNonce(context.Context, NonceKey) (Admission, error)
 	Accept(context.Context, Acceptance) (Admission, error)
@@ -41,7 +41,6 @@ type Config struct {
 	GrantSigner      *staging.Signer
 	GrantTTL         time.Duration
 	MinimumRetention time.Duration
-	Refresh          func(context.Context, ProviderID, ProviderRoute, staging.RefreshRequest) (staging.RefreshResult, error)
 	// BackendEvidence reads an already available, scoped view. Missing, stale
 	// and incomplete evidence is unknown. The callback must not probe or do RPC.
 	BackendEvidence func() BackendEvidence
@@ -49,11 +48,14 @@ type Config struct {
 
 type UploadProvider struct {
 	ID           ProviderID
-	Route        ProviderRoute
+	Scope        string
+	ServiceURL   string
+	RetrievalURL string
 	CreationURL  string
 	Audience     string
 	MaxSize      uint64
 	NativeDevnet bool
+	Refresh      func(context.Context, staging.RefreshRequest) (staging.RefreshResult, error)
 }
 
 type EvidenceState string
@@ -73,7 +75,7 @@ type service struct {
 	deployment Deployment
 	client     string
 	payer      common.Address
-	sources    sync.Map // trusted persisted retrieval prefix -> *pdphttp.PieceSource
+	sources    sync.Map // configured retrieval prefix -> *pdphttp.PieceSource
 	db         clientStore
 	chain      admissionChain
 	obs        *telemetry.Instruments

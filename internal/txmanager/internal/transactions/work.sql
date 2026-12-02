@@ -6,12 +6,8 @@ WITH due AS (
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND (sqlc.narg(scope_chain)::bigint IS NULL OR
            a.chain_id = sqlc.narg(scope_chain)::bigint AND a.sender = sqlc.arg(scope_sender)::text
-           AND a.target = sqlc.arg(scope_target)::text
-           AND ((a.caller_module = 'proving' AND a.caller_scope = sqlc.arg(proof_scope)::text)
-                OR (a.caller_module = 'client' AND EXISTS (
-                    SELECT 1 FROM client_admissions c
-                    WHERE c.transaction_request_id = a.id AND c.chain_id = a.chain_id
-                      AND c.fwss = sqlc.arg(scope_fwss)::text))))
+           AND a.target = sqlc.arg(scope_target)::text AND a.fwss = sqlc.arg(scope_fwss)::text
+           AND a.caller_module IN ('client', 'proving') AND a.caller_scope IN ('', sqlc.arg(proof_scope)::text))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -22,7 +18,7 @@ FROM due WHERE a.id = due.id
 RETURNING a.id, a.generation, a.sender_nonce;
 
 -- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id, a.sender, a.target, a.value,
+SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,

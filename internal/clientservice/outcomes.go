@@ -3,32 +3,53 @@ package clientservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
-	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/storage"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func (s *Store) acceptInterests(ctx context.Context, tx pgx.Tx, q *admission.Queries, id pgtype.UUID, pieces []string) error {
+func (s *Store) acceptInterests(ctx context.Context, tx pgx.Tx, id pgtype.UUID, pieces []string, entries []Entry) error {
 	if err := s.storage.LockPieces(ctx, tx, pieces); err != nil {
 		return err
 	}
-	sources, err := q.AdmissionSources(ctx, id)
-	if err != nil {
+	seen := make(map[storage.StagedSource]struct{}, len(entries))
+	staged := make([]storage.StagedSource, 0, len(entries))
+	for _, entry := range entries {
+		source := storage.StagedSource{
+			PieceCID: entry.PieceCID, ProviderID: string(entry.ProviderID), RetrievalURL: entry.RetrievalURL,
+			ObservedAt: entry.ObservedAt, RetainedUntil: entry.RetainedUntil,
+		}
+		if _, exists := seen[source]; exists {
+			continue
+		}
+		seen[source] = struct{}{}
+		staged = append(staged, source)
+	}
+	// Storage applies the loss cutoff to each observation and merges guarantees.
+	slices.SortStableFunc(staged, func(a, b storage.StagedSource) int {
+		return a.ObservedAt.Compare(b.ObservedAt)
+	})
+	if err := s.storage.RecordStagedSources(ctx, tx, staged); err != nil {
 		return err
 	}
-	changes := make([]storage.Interest, len(sources))
+	return s.storage.ApplyInterests(ctx, tx, entryInterests(id, pieces, true))
+}
+
+func entryInterests(id pgtype.UUID, pieces []string, protect bool) []storage.Interest {
+	interests := make([]storage.Interest, len(pieces))
 	admissionID := id.String()
-	for i, source := range sources {
-		changes[i] = storage.Interest{AdmissionID: admissionID, EntryIndex: int(source.EntryIndex), PieceCID: source.PieceCid,
-			ProviderID: source.ProviderID, RetrievalURL: (ProviderRoute{RetrievalURL: source.RetrievalUrl}).PieceURL(source.PieceCid),
-			ObservedAt: source.ObservedAt.Time, RetainedUntil: source.RetainedUntil.Time, Protect: true}
+	for i, piece := range pieces {
+		interests[i] = storage.Interest{AdmissionID: admissionID, EntryIndex: i, PieceCID: piece, Protect: protect}
 	}
-	return s.storage.ApplyInterests(ctx, tx, changes)
+	return interests
 }
 
 const outcomeBatchSize = 32
@@ -91,13 +112,9 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 		if err != nil {
 			return err
 		}
-		sources, err := q.AdmissionSources(ctx, work.AdmissionID)
+		pieces, err := q.EntryPieces(ctx, work.AdmissionID)
 		if err != nil {
 			return err
-		}
-		pieces := make([]string, len(sources))
-		for i, source := range sources {
-			pieces[i] = source.PieceCid
 		}
 		if err := s.storage.LockPieces(ctx, tx, pieces); err != nil {
 			return err
@@ -109,49 +126,26 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 		if outcome.RevalidationRequired || outcome.Revision == current.AppliedOutcomeRevision {
 			return consumeOutcomeWake(ctx, q, work.AdmissionID)
 		}
-		if current.CurrentInclusionRevision.Valid && current.CurrentInclusionRevision.Int64 != outcome.InclusionRevision {
-			// Retire in a separate commit. On a fork, two admissions may swap
-			// membership IDs; neither new binding can block the other's retirement.
-			if err := q.RemoveMemberships(ctx, work.AdmissionID); err != nil {
-				return err
-			}
-			if err := q.ClearInclusion(ctx, work.AdmissionID); err != nil {
-				return err
-			}
-			due, err := q.CheckOutcomeWake(ctx, work.AdmissionID)
-			if err == nil && !due {
-				return errWakeNotDue
-			}
-			return err
-		}
-		if outcome.InclusionRevision != 0 && !current.CurrentInclusionRevision.Valid {
+		if outcome.InclusionRevision != 0 && current.CurrentInclusionRevision.Int64 != outcome.InclusionRevision {
 			receipt := outcome.Receipt
-			assert.That(ctx, receipt != nil && receipt.DatasetID != nil,
-				"published client inclusion must have a dataset ID", "admission", work.AdmissionID, "revision", outcome.InclusionRevision)
-			dataset := current.DatasetID
-			if len(receipt.PieceIDs) != int(current.EntryCount) || dataset != nil && *dataset != *receipt.DatasetID {
-				return errors.New("admission outcome does not match the admitted entries or dataset")
-			}
-			if err := q.InsertInclusion(ctx, admission.InsertInclusionParams{AdmissionID: work.AdmissionID,
-				InclusionRevision: outcome.InclusionRevision, DatasetID: *receipt.DatasetID, BlockHash: receipt.BlockHash}); err != nil {
+			first, err := inclusionStart(receipt, current.DatasetID, current.EntryCount)
+			if err != nil {
 				return err
 			}
-			if err := q.InstallMemberships(ctx, admission.InstallMembershipsParams{AdmissionID: work.AdmissionID,
-				InclusionRevision: outcome.InclusionRevision, PieceIds: receipt.PieceIDs}); err != nil {
+			n, err := q.InsertInclusion(ctx, admission.InsertInclusionParams{
+				AdmissionID: work.AdmissionID, InclusionRevision: outcome.InclusionRevision, DatasetID: *receipt.DatasetID,
+				BlockHash: receipt.BlockHash, FirstPieceID: first, EntryCount: current.EntryCount,
+			})
+			if err != nil {
 				return err
+			}
+			if n != 1 {
+				return fmt.Errorf("%w: inclusion does not match admission", ErrInvalid)
 			}
 		}
 		failed := outcome.Receipt != nil && !outcome.Receipt.Success
 		if failed != current.Failed {
-			changes := make([]storage.Interest, 0, len(sources))
-			id := work.AdmissionID.String()
-			for _, source := range sources {
-				if source.ServiceRequested {
-					changes = append(changes, storage.Interest{AdmissionID: id, EntryIndex: int(source.EntryIndex),
-						PieceCID: source.PieceCid, Protect: !failed})
-				}
-			}
-			if err := s.storage.ApplyInterests(ctx, tx, changes); err != nil {
+			if err := s.storage.ApplyInterests(ctx, tx, entryInterests(work.AdmissionID, pieces, !failed)); err != nil {
 				return err
 			}
 		}
@@ -165,6 +159,23 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 		return nil
 	}
 	return err
+}
+
+func inclusionStart(receipt *txmanager.Receipt, dataset *uint64, count int32) (uint64, error) {
+	if receipt == nil || !receipt.Success || receipt.DatasetID == nil ||
+		(dataset != nil && *dataset != *receipt.DatasetID) || count <= 0 || len(receipt.PieceIDs) != int(count) {
+		return 0, fmt.Errorf("%w: inclusion does not match the admitted entries or dataset", ErrInvalid)
+	}
+	first := receipt.PieceIDs[0]
+	if first > math.MaxUint64-uint64(count-1) {
+		return 0, fmt.Errorf("%w: assigned piece ID range overflows uint64", ErrInvalid)
+	}
+	for i, id := range receipt.PieceIDs[1:] {
+		if id != first+uint64(i)+1 {
+			return 0, fmt.Errorf("%w: assigned piece IDs are not contiguous and ordered", ErrInvalid)
+		}
+	}
+	return first, nil
 }
 
 func consumeOutcomeWake(ctx context.Context, q *admission.Queries, id pgtype.UUID) error {

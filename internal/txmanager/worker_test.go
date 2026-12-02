@@ -32,9 +32,8 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	installDeployment(t, ctx, pools[0], other.FWSS)
 	work := newTxStore(pools[0])
 	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
-	route := clientservice.ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public", CreationURL: "http://curio/tus"}
 	size := uint64(127)
-	upload := must(admissions.CreateDeploymentUpload(ctx, other, "alice", "provider-A", route,
+	upload := must(admissions.CreateDeploymentUpload(ctx, other, "alice", "provider-A", "provider-binding",
 		clientservice.UploadConstraints{PieceCID: "bafkzcibcaac542av3szurbbscwuu3zjssvfwbpsvbjf6y3tukvlgl2nf5rha6pa",
 			Size: &size, MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}))(t)
 	input := acceptance([2]clientservice.Upload{upload, upload}, 81)

@@ -64,12 +64,8 @@ WITH due AS (
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND ($2::bigint IS NULL OR
            a.chain_id = $2::bigint AND a.sender = $3::text
-           AND a.target = $4::text
-           AND ((a.caller_module = 'proving' AND a.caller_scope = $5::text)
-                OR (a.caller_module = 'client' AND EXISTS (
-                    SELECT 1 FROM client_admissions c
-                    WHERE c.transaction_request_id = a.id AND c.chain_id = a.chain_id
-                      AND c.fwss = $6::text))))
+           AND a.target = $4::text AND a.fwss = $5::text
+           AND a.caller_module IN ('client', 'proving') AND a.caller_scope IN ('', $6::text))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -85,8 +81,8 @@ type ClaimDueParams struct {
 	ScopeChain  pgtype.Int8
 	ScopeSender string
 	ScopeTarget string
-	ProofScope  string
 	ScopeFwss   string
+	ProofScope  string
 }
 
 type ClaimDueRow struct {
@@ -101,8 +97,8 @@ func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow
 		arg.ScopeChain,
 		arg.ScopeSender,
 		arg.ScopeTarget,
-		arg.ProofScope,
 		arg.ScopeFwss,
+		arg.ProofScope,
 	)
 	var i ClaimDueRow
 	err := row.Scan(&i.ID, &i.Generation, &i.SenderNonce)
@@ -353,7 +349,7 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 }
 
 const readRequest = `-- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id, a.sender, a.target, a.value,
+SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
@@ -371,8 +367,10 @@ WHERE a.id = $1
 type ReadRequestRow struct {
 	ID                pgtype.UUID
 	CallerModule      string
+	CallerScope       string
 	CallerOperationID pgtype.UUID
 	ChainID           int64
+	Fwss              string
 	Sender            string
 	Target            string
 	Value             uint256.Int
@@ -403,8 +401,10 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 	err := row.Scan(
 		&i.ID,
 		&i.CallerModule,
+		&i.CallerScope,
 		&i.CallerOperationID,
 		&i.ChainID,
+		&i.Fwss,
 		&i.Sender,
 		&i.Target,
 		&i.Value,

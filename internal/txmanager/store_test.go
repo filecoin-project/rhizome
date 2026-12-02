@@ -21,6 +21,8 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -63,9 +65,6 @@ func installDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fw
 
 func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.Store) [2]clientservice.Upload {
 	t.Helper()
-	route := clientservice.ProviderRoute{
-		ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public", CreationURL: "http://curio/tus",
-	}
 	deadline := time.Now().Add(time.Hour)
 	var uploads [2]clientservice.Upload
 	for i, piece := range [...]struct {
@@ -75,7 +74,7 @@ func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.
 		{"bafkzcibcaac542av3szurbbscwuu3zjssvfwbpsvbjf6y3tukvlgl2nf5rha6pa", 127},
 		{"bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy", 128},
 	} {
-		uploads[i] = must(admissions.CreateDeploymentUpload(ctx, deployment, "alice", "provider-A", route,
+		uploads[i] = must(admissions.CreateDeploymentUpload(ctx, deployment, "alice", "provider-A", "provider-binding",
 			clientservice.UploadConstraints{PieceCID: piece.cid, Size: &piece.size, MaxSize: 1024, CreationDeadline: deadline}))(t)
 	}
 	return uploads
@@ -86,18 +85,18 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 	source := func(upload clientservice.Upload) clientservice.Entry {
 		return clientservice.Entry{
 			UploadID: upload.ID, PieceCID: upload.Constraints.PieceCID,
-			ObservedAt: observed, RetainedUntil: observed.Add(time.Hour), WitnessReady: true,
+			ProviderID: upload.ProviderID, ProviderScope: upload.ProviderScope,
+			RetrievalURL: "http://curio/public/" + upload.Constraints.PieceCID,
+			ObservedAt: observed, RetainedUntil: observed.Add(time.Hour),
 		}
 	}
 	first := source(uploads[0])
 	addNonce := uint256.FromUint64(nonce)
 	return clientservice.Acceptance{
-		Client:               uploads[0].Client,
-		Payee:                "0x" + strings.Repeat("e", 40),
-		ClientDatasetID:      uint256.FromUint64(54),
-		DatasetID:            new(uint64(21)),
-		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
-		PreflightBlockNumber: 98,
+		Client:          uploads[0].Client,
+		Payee:           "0x" + strings.Repeat("e", 40),
+		ClientDatasetID: uint256.FromUint64(54),
+		DatasetID:       new(uint64(21)),
 		AddNonce: clientservice.NonceKey{
 			ChainID: deployment.ChainID,
 			FWSS:    deployment.FWSS,
@@ -116,6 +115,86 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 	}
 }
 
+func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 1)
+	pool := pools[0]
+	requireError(t, postgres.Migrate(ctx, pool), nil)
+	otherFWSS := "0x" + strings.Repeat("b", 40)
+	installDeployment(t, ctx, pool, deployment.FWSS)
+	installDeployment(t, ctx, pool, otherFWSS)
+	work := newTxStore(pool)
+	admissions := clientservice.NewStore(pool, work, storage.New(pool))
+	input := acceptance(scopedUploads(t, ctx, admissions), 81)
+	var orphan pgtype.UUID
+	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&orphan), nil)
+	enqueue := func(tx pgx.Tx, requestID, operation, wake pgtype.UUID, call txmanager.Call, fwss string) error {
+		retained, err := work.Enqueue(ctx, tx, requestID, txmanager.CallerClient, operation, wake, call, fwss,
+			int32(len(input.Entries)), input.DatasetID)
+		if err == nil && retained != requestID {
+			t.Errorf("enqueue returned request %s; want %s", retained, requestID)
+		}
+		return err
+	}
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return enqueue(tx, orphan, orphan, orphan, input.Call, deployment.FWSS)
+	}), txmanager.ErrInvalid)
+
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return work.EnqueueProof(ctx, tx, orphan, orphan, input.Call, "0x"+strings.Repeat("c", 40), "proof")
+	})
+	var foreignKey *pgconn.PgError
+	if !errors.As(err, &foreignKey) || foreignKey.Code != "23503" {
+		t.Fatalf("enqueue to unregistered deployment = %v; want foreign-key violation", err)
+	}
+
+	accepted := must(admissions.Accept(ctx, input))(t)
+	var admissionID, requestID pgtype.UUID
+	requireError(t, admissionID.Scan(accepted.ID), nil)
+	requireError(t, pool.QueryRow(ctx, `SELECT transaction_request_id FROM client_admissions WHERE id = $1`,
+		admissionID).Scan(&requestID), nil)
+	for _, invalid := range []struct {
+		name            string
+		requestID, wake pgtype.UUID
+		chainID         int64
+		fwss            string
+	}{
+		{"request", orphan, admissionID, deployment.ChainID, deployment.FWSS},
+		{"wake", requestID, orphan, deployment.ChainID, deployment.FWSS},
+		{"chain", requestID, admissionID, deployment.ChainID + 1, deployment.FWSS},
+		{"deployment", requestID, admissionID, deployment.ChainID, otherFWSS},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			call := input.Call
+			call.ChainID = invalid.chainID
+			requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				return enqueue(tx, invalid.requestID, admissionID, invalid.wake, call, invalid.fwss)
+			}), txmanager.ErrInvalid)
+		})
+	}
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM client_admission_work WHERE admission_id = $1`, admissionID); err != nil {
+			return err
+		}
+		return enqueue(tx, requestID, admissionID, admissionID, input.Call, deployment.FWSS)
+	}), txmanager.ErrInvalid)
+
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return enqueue(tx, requestID, admissionID, admissionID, input.Call, deployment.FWSS)
+	}), nil)
+	changed := input.Call
+	changed.Data = []byte{5}
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return enqueue(tx, requestID, admissionID, admissionID, changed, deployment.FWSS)
+	}), txmanager.ErrConflict)
+
+	scopes := must(work.RequiredScopes(ctx))(t)
+	want := []txmanager.ExecutionScope{{ChainID: deployment.ChainID, FWSS: deployment.FWSS,
+		Sender: input.Call.Sender, Target: input.Call.Target}}
+	if !reflect.DeepEqual(scopes, want) {
+		t.Fatalf("required execution scopes = %+v; want %+v", scopes, want)
+	}
+}
+
 func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
@@ -126,7 +205,6 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	input := acceptance(uploads, 81)
 	input.DatasetID = new(uint64(math.MaxUint64))
 	input.Call.GasLimit = math.MaxUint64
-	input.PreflightBlockNumber = math.MaxUint64 - 1
 	a := must(one.Accept(ctx, input))(t)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
 		t.Fatalf("unpublished admission returned hash %q", hash)
@@ -141,9 +219,6 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	}
 	if first.Call.GasLimit != input.Call.GasLimit || !bytes.Equal(first.Call.Data, input.Call.Data) {
 		t.Fatalf("claim lost the executable call: %+v", first.Call)
-	}
-	if got := must(two.GetAdmission(ctx, a.ID))(t); got.PreflightBlockNumber != input.PreflightBlockNumber {
-		t.Fatalf("admission lost its preflight block number: %+v", got)
 	}
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("e", 64), Raw: []byte{0xfa, 0xce}}
 	requireError(t, workOne.SaveSigned(ctx, first, signed), nil)

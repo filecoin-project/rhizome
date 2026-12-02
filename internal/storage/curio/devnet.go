@@ -104,13 +104,14 @@ func (p *DevnetOperations) Pull(ctx context.Context, request storage.PullRequest
 	default:
 		return storage.PullResult{}, errors.New("unknown native Curio pull status")
 	}
-	if err := p.source.Head(ctx, request.PieceCID, uint64(piece.RawSize())); err != nil {
+	retrievalURL, err := p.source.Head(ctx, request.PieceCID, uint64(piece.RawSize()))
+	if err != nil {
 		return storage.PullResult{}, err
 	}
 	// Storage uses a nonempty reference to identify completed staging.
 	// Native devnet staging is addressed by destination and PieceCID.
 	return storage.PullResult{PieceCID: request.PieceCID, StagingReference: request.PieceCID,
-		RetrievalURL: p.retrieval + request.PieceCID, RetainedUntil: smokeStagingDeadline()}, nil
+		RetrievalURL: retrievalURL, RetainedUntil: smokeStagingDeadline()}, nil
 }
 
 type nativePullRequest struct {
@@ -156,7 +157,7 @@ func (p *DevnetOperations) Refresh(ctx context.Context, request storage.RefreshR
 	if err != nil {
 		return storage.RefreshResult{}, err
 	}
-	if err := p.source.Head(ctx, request.PieceCID, uint64(piece.RawSize())); err != nil {
+	if _, err := p.source.Head(ctx, request.PieceCID, uint64(piece.RawSize())); err != nil {
 		return storage.RefreshResult{}, err
 	}
 	return storage.RefreshResult{RetainedUntil: smokeStagingDeadline()}, nil

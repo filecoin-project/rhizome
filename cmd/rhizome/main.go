@@ -195,7 +195,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		routeConfig := clientCfg
 		routeConfig.Chain, routeConfig.Client = client.chain, client.client
 		routes = append(routes, clientservice.RouteDeployment{Config: routeConfig, Chain: chain})
-		proofWorker := proving.NewWorker(workDB, admissions, transactions, prover, client.chain, obs, logger)
+		proofWorker := proving.NewWorker(workDB, admissions, protection.WitnessSources, transactions, prover, client.chain, obs, logger)
 		proofScopes[clientservice.Deployment{ChainID: client.chain.ChainID, FWSS: strings.ToLower(client.chain.FWSS.Hex())}] = proofWorker.ProofScope()
 		proofWorkers = append(proofWorkers, proofWorker)
 		workers = append(workers, txmanager.New(transactions, chain, client.chain, obs, logger, proofWorker))
@@ -209,7 +209,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	return serveHTTP(ctx, cfg, pool, api, workers, proofWorkers, admissions, storageDB, protection, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, workers, proofWorkers, admissions, protection, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
@@ -234,7 +234,7 @@ func signerScope(cfg clientConfig) signer.Scope {
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
 	worker []*txmanager.Worker, proofWorker []*proving.Worker, admissions *clientservice.Store,
-	storageDB *storage.Store, protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
+	protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
 	admin.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -249,7 +249,7 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 	})
 	admin.Handle("GET /metrics", obs.Metrics())
 	admin.HandleFunc("GET /devnet/fulfillment", proofWorker[0].Status)
-	admin.HandleFunc("GET /storage/protection/{pieceCID}", protectionStatus(storageDB))
+	admin.HandleFunc("GET /storage/protection/{pieceCID}", protectionStatus(protection))
 	admit := make(chan struct{}, 64)
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !draining.Load() {

@@ -48,14 +48,18 @@ For a particular interest, accounting must distinguish:
 
 - **Established protection:** committed placements suitable for the interest, with usability assessed from current evidence.
 - **Available sources:** observed usable data locations, including staging and outgoing placements, that can supply replication or repair.
-- **Planned protection:** suitable outstanding placement work, including transfers and unresolved commitments, used to calculate the remaining deficit. When a stalled commitment stops counting is [unresolved](README.md#4-complete-storage-maintenance-and-retrieval).
+- **Planned protection:** suitable outstanding work, including transfers and unconfirmed commitments, while it remains within its coverage window. Use it to calculate the remaining deficit, not to report established protection.
 - **Outgoing protection:** placements with authorized removals, excluded from established protection.
 
 Count distinct suitable SPs toward each active interest's three-SP target. Shared placements can satisfy several interests simultaneously.
 
+Keep the coverage deadline on the candidate placement or operation, not in a separate coverage table. Under the piece lock, derive which additional SPs have live planned coverage, which SPs provide established protection, and which sources are usable. The deadline bounds how long a candidate suppresses an alternative; expiry changes neither the escaped intent nor what it did. An alternative needs current demand, a fresh identity, and a bounded retry budget. The [backend execution policy](execution-and-integrations.md#curio-backend-commitments) owns the effect of nonconfirmation.
+
 Alice and Bob can share three suitable placements. Alice's withdrawal leaves the protection Bob requires in place. Coordinate this sharing [per piece](#planning-consistency-protocol).
 
 ### Client piece deletion
+
+This section defines the intended removal workflow; client removal and backend copy release are not implemented end to end.
 
 After canonical inclusion of [`PiecesScheduledForRemoval`](https://github.com/FilOzone/pdp/blob/4d6b30f95845ca5ef35f9430a3a3f435af54d291/src/PDPVerifier.sol#L1029-L1040) for an exact membership, Client service changes the interest to `retain_for_proving` in the same transaction that records the scheduling outcome. The piece can still be challenged. Under the piece lock, Storage management retains all usable committed copies; do not intentionally downsize because an interest is deleting. If there is no continuing, authorized, witness-capable committed copy, plan to establish one. A staged copy can supply witnesses or repair bytes but does not satisfy this requirement. Other active interests still require their normal protection.
 
@@ -71,14 +75,14 @@ Proving processes scheduled deletions and supplies the exact [`PiecesRemoved`](h
 6. **Immutable escaped work:** a possibly issued request/authorization retains its identity and payload. Demand changes trigger reconciliation, not rewriting its history.
 7. **One frozen batch per placement:** a placement appears in at most one frozen batch. Its entry is the assignment; alternate authorizations use new placement identities, though parked bytes may be reused. Signing/network I/O occurs after freezing.
 8. **Specific outcome application:** record an operation result and its exact affected placements atomically, with chain reference where applicable. Reapplying the observation cannot create another placement or erase unrelated/newer work.
-9. **Unresolved effects remain tracked:** lost responses, timeouts, cancellation and expired claims preserve the operation for reconciliation.
+9. **Bounded uncertainty:** keep issued intent immutable. Reconcile exact operations when required, or retain minimal issue evidence and replan as allowed by the Curio backend contract. An unconfirmed attempt by itself cannot establish protection or authorize a removal.
 10. **Recoverable follow-on work:** applying an interest or outcome atomically leaves its reconciliation discoverable.
 
 Modules access records through their owners' interfaces. Planners use Storage management's applied interest view. A new admission commits its interest under the same piece lock as removal authorization. An authorized removal counts as outgoing until it is resolved or cancelled. Under the piece lock recheck demand before marking a removal as possibly issued; cancel an unissued removal if the placement is needed again.
 
 ## Reuse compatibility
 
-Rhizome configuration supplies the backend deployment. Database initialization pins it in [`storage.backend_binding`](#acceptance-records). Before serving requests or claiming work, each process checks that its configured backend resolves to that pin, including the chain's configured PDP verifier and Filecoin Pay v1 addresses. Missing or mismatched bindings prevent startup. Ordinary startup does not create or overwrite the pin; changing an existing database's backend is outside this design.
+Rhizome configuration supplies the backend deployment. Database initialization pins it in the [installed storage schema](../../internal/platform/postgres/storage.sql). Before serving requests or claiming work, each process checks that its configured backend resolves to that pin, including the chain's configured PDP verifier and Filecoin Pay v1 addresses. Missing or mismatched bindings prevent startup. Ordinary startup does not create or overwrite the pin; changing an existing database's backend is outside this design.
 
 The shared backend supplies provider eligibility, funding and destination checks, and commitment targets. Persist the exact backend binding with issued work; never derive it from the client route.
 
@@ -107,18 +111,18 @@ Retain coordination rows while interests, placements, unresolved operations or r
 
 ### Multi-piece batches and lock order
 
-Batch discovery reads candidate ready placements. A bounded freezing transaction takes distinct piece locks in canonical order, rechecks need/readiness and absence of a prior frozen entry, then validates that the destination dataset is open for additions and its on-chain ID matches its finalized creation result. Persist the exact ordered entries atomically, preserving every signed entry and interest.
+Batch discovery reads candidate ready placements. A bounded freezing transaction takes distinct piece locks in canonical order, rechecks need/readiness and absence of a prior frozen entry, then validates that the destination dataset is open and matches its creation result with the configured canonical depth. Persist the exact ordered entries atomically, preserving every signed entry and interest.
 
 For paths that combine these locks, use this order:
 
-1. Shared `chain.reconciliation_basis` row (`FOR SHARE`) if validating chain applicability; then Client admission rows in ID order if the transaction changes Client records.
+1. Shared chain reconciliation basis (`FOR SHARE`) if validating chain applicability; then Client admission rows in ID order if the transaction changes Client records.
 2. Distinct piece rows sorted by `piece_cid` bytes, then destination slots/datasets by ID.
 3. FWSS nonce claims by `(chain_id, fwss_address, payer, nonce)`, then placement, batch and operation rows by ID. Take Transaction management request locks after the piece locks on paths that use both.
 4. Separate scheduling rows last, under the [work coordination contract](execution-and-integrations.md#durable-work-coordination).
 
 Acquire all affected piece locks before applying a multi-piece change. A caller that learns it needs another piece key after taking later locks rolls back and retries with the full key set. Storage paths do not acquire Client admission locks after taking piece locks.
 
-Apply batch outcomes under the affected piece locks, recording the outcome and exact placement changes together. Fetch receipt/nonce evidence before entering the transaction, then validate its applicability during application.
+Apply batch outcomes under the affected piece locks, recording the attributed result and exact placement changes together. Fetch provider status and any required chain evidence outside the transaction; recheck applicability in the transaction before committing.
 
 Bound transaction work and lock acquisition. On contention, timeout or deadlock, roll back the attempt and retry the durable work.
 
@@ -136,143 +140,43 @@ The protocol serializes local planning facts. Provider assessments and chain obs
 
 ## Admission persistence
 
-SQL schemas identify module ownership. Workflow IDs are UUIDs and local revisions are positive `bigint`s. Chain IDs are positive signed 64-bit integers; other protocol integers use unsigned 256-bit values, encoded as decimal strings in JSON. The EVM `chain_id` identifies a network; one database cannot bind the same chain ID to different networks. An FWSS deployment is identified by `(chain_id, fwss_address)`. Addresses and hashes are binary; PieceCIDs use validated canonical v2 bytes.
+The installed PostgreSQL baseline is defined by [core](../../internal/platform/postgres/schema.sql), [network registry](../../internal/platform/postgres/networks.sql), and [storage](../../internal/platform/postgres/storage.sql) SQL, composed by the [installer](../../internal/platform/postgres/db.go). Those files are the executable schema; the contracts here describe ownership, durable facts, and invariants, not table layouts.
 
 ### Acceptance records
 
-`chain.networks` stores one PDP verifier and Filecoin Pay v1 address per chain ID. `chain.deployments` identifies FWSS deployments by `(chain_id, fwss_address)`. Client route enablement is operator configuration, not implied by a deployment row or the backend pin. Provision additional FWSS addresses by inserting rows, not by updating an existing deployment. The ordinary service role must not update or delete chain identities, deployment rows or the backend pin. These references replace repeated identity columns, not the exact addresses retained in signed payloads, calls or observations.
+The network registry binds each EVM chain ID to one PDP verifier and one Filecoin Pay v1 address. An FWSS deployment is identified by its chain and FWSS address. A registry row does not enable a client route. Preserve stable bindings in accepted and escaped operations; register a new FWSS address rather than repointing the existing binding.
 
-`client.admissions` stores the accepted request envelope, transaction reference and decision evidence. Client service creates it after authorization, preflight and parking checks in the [acceptance transaction](storage-workflows.md#acceptance-and-concurrent-replay). `client.entries` records its ordered pieces.
+Client service owns the accepted request envelope, durable transaction reference, and ordered entry identities. It records those atomically in the [acceptance transaction](storage-workflows.md#acceptance-and-concurrent-replay) after validation, required preflight, and positive parked-source evidence.
 
-`tx.fwss_nonce_claims` assigns each `(chain_id, fwss_address, payer, nonce)` to a module's logical operation and authorization digest. Transaction management owns the table; Client service and Storage management insert claims through its API. Creation and addition share this key space, including when one FWSS serves both client and backend roles. Insert claims in key order and commit them with the operation.
+Transaction management owns FWSS nonce claims. Each `(chain_id, fwss_address, payer, nonce)` maps to its logical operation and authorization digest. Creation and addition share this key space, including when one FWSS serves both client and backend roles. Owners claim through Transaction management's API in key order in the same commit as their operation.
 
 Owner APIs validate authorization bindings, complete nonce claims, contiguous entry indexes and an applied interest per entry before commit.
 
-Client service owns preflight upload records: MSP upload ID, `(chain_id, fwss_address)` referencing `chain.deployments`, immutable constraints, chosen SP and endpoint binding, and creation deadline. Apply the [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for authenticated client binding. The record authorizes staging and identifies the provider; it is not an admission, nonce claim, or evidence of uploaded bytes.
+Client service owns preflight upload records: MSP upload ID, deployment, immutable constraints, the chosen provider binding and creation deadline. The [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) owns authenticated client binding. An upload record identifies the provider; it is not an admission, nonce claim, or evidence of uploaded bytes.
 
-```sql
-CREATE DOMAIN uint256 AS numeric(78, 0)
-    CHECK (VALUE >= 0 AND VALUE <=
-      115792089237316195423570985008687907853269984665640564039457584007913129639935);
-CREATE DOMAIN evm_address AS bytea CHECK (octet_length(VALUE) = 20);
-CREATE DOMAIN evm_hash AS bytea CHECK (octet_length(VALUE) = 32);
-CREATE SCHEMA chain;
-CREATE SCHEMA client;
-CREATE SCHEMA tx;
-CREATE SCHEMA storage;
+Retain the complete typed accepted envelope, including the original domain, digests, signed fields and array order, dataset route or creation variant/terms, and exact call. Equivalent encodings and separately valid equivalent signatures compare equal on replay; execution keeps the first accepted authorization and call.
 
-CREATE TABLE chain.networks (
-    chain_id bigint PRIMARY KEY CHECK (chain_id > 0),
-    pdp_verifier_address evm_address NOT NULL,
-    filecoin_pay_v1_address evm_address NOT NULL
-);
+Keep each ordered entry and its upload attribution; an upload ID is routing metadata, not proof of provenance. Readiness is an acceptance precondition, not a long-lived per-entry flag. Storage management owns the live parking guarantee for each source and PieceCID (exact staging reference for pulled data). Acceptance publishes that guarantee in the same transaction as demand, including for repeated entries. The guarantee and its refreshes are not copied onto interests or entries. A separate admission-time observation is useful only for a named audit or recovery consumer and does not advance the live guarantee.
 
-CREATE TABLE chain.deployments (
-    chain_id bigint NOT NULL REFERENCES chain.networks (chain_id),
-    fwss_address evm_address NOT NULL,
-    PRIMARY KEY (chain_id, fwss_address)
-);
-
-CREATE TABLE storage.backend_binding (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    chain_id bigint NOT NULL,
-    fwss_address evm_address NOT NULL,
-    FOREIGN KEY (chain_id, fwss_address) REFERENCES chain.deployments (chain_id, fwss_address)
-);
-
-CREATE TABLE client.admissions (
-    id uuid PRIMARY KEY,
-    chain_id bigint NOT NULL,
-    fwss_address evm_address NOT NULL,
-    FOREIGN KEY (chain_id, fwss_address) REFERENCES chain.deployments (chain_id, fwss_address),
-    payer evm_address NOT NULL,
-    add_nonce uint256 NOT NULL,
-    create_nonce uint256,
-    client_data_set_id uint256 NOT NULL,
-    routed_data_set_id uint256,
-    request_kind text NOT NULL CHECK (request_kind IN ('add', 'create_add')),
-    format_version integer NOT NULL CHECK (format_version > 0),
-    bound_request jsonb NOT NULL CHECK (jsonb_typeof(bound_request) = 'object'),
-    admission_evidence jsonb NOT NULL
-        CHECK (jsonb_typeof(admission_evidence) = 'object'),
-    add_authorization bytea NOT NULL,
-    create_authorization bytea,
-    transaction_request_id uuid NOT NULL UNIQUE,
-    applied_outcome_revision bigint NOT NULL DEFAULT 0
-        CHECK (applied_outcome_revision >= 0),
-    current_inclusion_revision bigint CHECK (current_inclusion_revision > 0),
-    accepted_at timestamptz NOT NULL DEFAULT now(),
-    CHECK (
-      (request_kind = 'add' AND routed_data_set_id IS NOT NULL
-       AND create_nonce IS NULL AND create_authorization IS NULL)
-      OR
-      (request_kind = 'create_add' AND routed_data_set_id IS NULL
-       AND create_nonce = client_data_set_id AND create_nonce IS NOT NULL
-       AND create_authorization IS NOT NULL)
-    ),
-    CHECK (create_nonce IS NULL OR create_nonce <> add_nonce)
-);
-
-CREATE TABLE tx.fwss_nonce_claims (
-    chain_id bigint NOT NULL,
-    fwss_address evm_address NOT NULL,
-    FOREIGN KEY (chain_id, fwss_address) REFERENCES chain.deployments (chain_id, fwss_address),
-    payer evm_address NOT NULL,
-    nonce uint256 NOT NULL,
-    owner_module text NOT NULL,
-    operation_id uuid NOT NULL,
-    role text NOT NULL CHECK (role IN ('create', 'add')),
-    authorization_digest evm_hash NOT NULL,
-    PRIMARY KEY (chain_id, fwss_address, payer, nonce),
-    UNIQUE (owner_module, operation_id, role)
-);
-
-CREATE TABLE client.entries (
-    admission_id uuid NOT NULL REFERENCES client.admissions(id),
-    entry_index integer NOT NULL CHECK (entry_index >= 0),
-    piece_cid bytea NOT NULL CHECK (octet_length(piece_cid) > 0),
-    source_sp uuid NOT NULL,
-    service_requested boolean NOT NULL DEFAULT true,
-    PRIMARY KEY (admission_id, entry_index)
-);
-
-CREATE TABLE client.admission_work (
-    admission_id uuid PRIMARY KEY REFERENCES client.admissions(id),
-    due_at timestamptz
-);
-CREATE INDEX client_admission_due ON client.admission_work (due_at, admission_id)
-    WHERE due_at IS NOT NULL;
-```
-
-`bound_request` preserves the complete typed envelope: EIP-712 domain, authorization digests, signed fields and metadata representation, dataset route or creation variant/terms, and call semantics. Preserve signed array order and use consistent scalar/binary encodings. Equivalent transport encodings and separately valid equivalent signatures compare equal on replay; execution retains the first accepted authorization and call.
-
-Entries retain their PieceCID and selected SP. `admission_evidence` associates each ordered entry with its MSP upload ID for routing and retains [parked-source evidence](execution-and-integrations.md#parked-source-evidence) by `(source_sp, piece_cid)`, including trusted endpoint/version, observation time, and guaranteed deadline. Share evidence for the same source and PieceCID. Decode raw size from the signed v2 CID. Transport upload IDs do not prove provenance or change the signed authorization or accepted admission identity.
-
-`service_requested` records the client's continuing service intent, not its current retention requirement. Acceptance sets it true; explicit withdrawal clears it. A chain-derived admission failure can release Storage demand while preserving service intent for reorg recovery. An on-chain removal follows the [deletion rules](#client-piece-deletion), not the explicit-withdrawal path. Request cancellation preserves accepted intent.
+An entry's continuing service intent is distinct from its current retention requirement. Acceptance establishes both; explicit withdrawal ends service intent. A chain-derived failure can release demand without cancelling service intent, so reorg reconciliation can restore it. On-chain removal follows the [deletion rules](#client-piece-deletion). Request cancellation preserves accepted intent.
 
 ### Execution and inclusion records
 
-Record keys and fields follow. Use foreign keys within a module and to the shared chain and deployment tables; use owner APIs for other cross-module references.
-
-| Record / owner | Required fields and constraints |
+| Owner | Durable facts and invariants |
 | --- | --- |
-| `tx.requests` / Transaction management | `id` PK; `UNIQUE(caller_module, caller_operation_id)`; exact call/sender/chain, caller wake key, format version, **one current outcome**, its revision/nullable inclusion revision, validated branch token and retry due time. Resolved outcomes become due when their branch token is stale; unresolved work retains timed retries. |
-| `tx.sender_accounts` / Transaction management | PK `(chain_id, sender)`; attributed chain nonce evidence. Lock the row to allocate against live local reservations. |
-| `tx.nonce_assignments` / Transaction management | `id` PK; request FK, chain/sender/transport nonce, ownership generation/expiry and resolution reference. Partial unique indexes reserve each live nonce and one live assignment per request. Replacements share it; expiry cannot release the reservation. |
-| `tx.attempts` / Transaction management | PK `(request_id, attempt_number)`; request-scoped assignment FK, `UNIQUE(chain_id, tx_hash)`, signed bytes and broadcast/reconciliation state. Number persisted signed transactions from 1; the first hash is the original response alias, and every retained hash resolves to its request. |
-| `tx.receipts` / Transaction management | Key `(chain_id, tx_hash, immutable_block_ref)`; correlated receipt/log evidence and optional local-attempt link. Supports MSP submissions, externally recovered execution and conflicting nonce consumption. Retain evidence needed by replay or effects. |
-| `chain.reconciliation_basis` / Shared chain access | PK `chain_id`; observed branch token. It changes on a known fork and remains stable through ordinary head advances. Publication and outcome reads hold a shared row lock while validating it. Retain the shared confirmation anchor and cache reset state for [proving activation caching](proving-and-assessment.md#chain-schedule-and-round-identity). |
-| `client.admission_work` / Client service | PK/FK by admission ID; indexed `due_at` only. Register it with the admission so Transaction management can wake it without taking the admission lock. See [lease-free outcome application](storage-workflows.md#durable-discovery). |
-| `client.inclusions` / Client service | PK `(admission_id, inclusion_revision)`; dataset ID, first assigned piece ID, entry count and receipt reference. Resolve the chain and expected verifier through the admission's deployment. Admission-scoped FK from `admissions.current_inclusion_revision`. |
-| `client.memberships` / Client service | Current reverse lookup: PK `(chain_id, data_set_id, piece_id)`; `UNIQUE(admission_id, entry_index)`; chain, entry and inclusion FKs. Require the key's chain to match the admission's deployment. Retire invalidated mappings before installing replacements. Derive historical ordered IDs from validated first-ID/count and immutable entries. |
-| `client.removals` / Client service | Resolved `(admission_id, entry_index, inclusion_revision)`, exact chain/verifier/dataset/piece target, and immutable authorization/observation reference. Persist before handoff or issue; apply scheduling and processing outcomes to that binding. Retain the evidence used to release demand. |
-| `payments.reconcile_due` / Payments | PK `(chain_id, fwss_address, payer, client_data_set_id)`; coalesced wake for FWSS dataset discovery. Payments resolves the Filecoin Pay v1 account and rail separately in their chain-wide namespaces. |
+| Transaction management | One logical request per caller operation with its exact call and caller wake key. Reserve the transport nonce on the sending account. Preserve exact signed attempts and hashes; the original hash remains the SDK's status alias. Store applicable receipt evidence and revisable outcomes; wake the caller with changes. |
+| Chain access | A branch token per chain changes on a known fork, not on ordinary head advance. Validate applicability under the shared basis lock before publishing or consuming a chain-dependent outcome. |
+| Client service | A coalesced wake per admission, exact applicable inclusion evidence, and membership resolution to ordered entries. Keep the inclusion binding when another operation names it. Resolution must reject an inapplicable inclusion. |
+| Client service (planned removal) | Keep the exact entry, inclusion, and external removal target and the evidence authorizing release. |
+| Payments (planned rail reconciliation) | Keep a coalesced key for dataset discovery; resolve account and rail identities in their chain-wide Filecoin Pay namespaces. |
+
+`client_inclusions` stores one validated `(dataset, first assigned piece ID, count)` per successful inclusion revision. Entry `i` maps to `first + i`; validate the exact count and contiguous order without `uint64` overflow before storing the range. Membership lookup uses the range only when the admission and its transaction outcome name the same inclusion revision and that outcome is validated on the current chain branch. Retain historical assignments while durable actions reference them, but do not use them to resolve current witnesses or authorize new removal work.
 
 The **inclusion revision** is the outcome revision that established the current successful inclusion. Carry it through subsequent evidence updates. Invalidation clears it; restoration or a changed binding uses the new outcome revision. Revalidate inclusions against the current branch token before applying their mappings.
 
-Use [transaction outcome publication](execution-and-integrations.md#transaction-outcome-publication). Callers record applied revisions with their own domain writes. Retirement leaves the admission due until the replacement or current non-inclusion outcome is applied.
+Use [transaction outcome publication](execution-and-integrations.md#transaction-outcome-publication). Callers record applied revisions in the same commit as their domain writes.
 
-The SDK derives success and ordered IDs from transaction inclusion. Client service applies the corresponding inclusion, entry and membership records independently. Retain receipt evidence and removal targets needed by unresolved work and supported replay.
+The SDK derives success and ordered IDs from transaction inclusion. Client service applies the corresponding inclusion and resolves it to ordered entries independently. Retain receipt evidence and removal targets needed by unresolved work and supported replay.
 
 Transport allocation locks the sending account, checks attributed chain evidence and reservations, and reserves an available nonce. Sign outside the transaction and persist signed bytes under that assignment's live ownership generation. Resolve the old assignment and current operation intent before allocating a replacement transport nonce.
 
@@ -284,23 +188,11 @@ Apply the [recovery principles](../engineering/principles.md#failure-must-not-cr
 
 Client service owns admission entries and client-facing membership bindings. Apply initial demand and later retention changes through Storage's API in the transaction that records the corresponding Client decision. The caller holds the admission lock and validates the current outcome or exact removal evidence; Storage writes only its own interest records under the piece locks. There is no intermediate interest inbox or delivery revision.
 
-`storage.interests` is keyed by `(admission_id, entry_index)` and indexed by piece. Retain immutable PieceCID and initial source attribution. Record only the retention requirement: `protect` for normal protection before or after confirmation; `retain_for_proving` for a deleting membership under the [deletion rules](#client-piece-deletion); or `released` for no demand. Retain applicable release evidence and its exact membership binding when release depends on on-chain deletion. Client service owns the membership lookup; routine confirmation does not update Storage.
+Key an interest by the ordered admission entry and index it by canonical PieceCID. Keep only the retention requirement: normal protection, retention for proving during deletion, or no demand. Retain applicable release evidence and the exact membership it names when release depends on on-chain deletion. Source availability and retention guarantees belong to the staged source; Client service owns membership lookup. Routine client confirmation does not rewrite the interest.
 
 If retention or the evidence Storage needs changes, make the piece due in the same transaction. Applying the same decision again leaves the interest unchanged. A stale outcome cannot change demand: check the current branch and outcome or exact removal binding before calling Storage, rather than ordering forwarded snapshots.
 
-`storage.pieces.plan_after` schedules per-piece reconciliation:
-
-```sql
-CREATE TABLE storage.pieces (
-    piece_cid bytea PRIMARY KEY,
-    plan_after timestamptz
-);
-CREATE INDEX pieces_due ON storage.pieces
-    (plan_after, piece_cid)
-    WHERE plan_after IS NOT NULL;
-```
-
-Under the piece lock, a planning-fact change makes `plan_after` due, preserving any earlier due time. A worker claims the due piece by taking that row lock, for example with `FOR UPDATE SKIP LOCKED`. After acquiring it, read current facts, publish only the remaining deficit, and clear or reschedule `plan_after` in the same transaction. There is no separate job or lease. A later writer takes the same lock and makes the piece due again.
+Under the piece lock, a planning-fact change makes the piece's indexed due marker ready, preserving any earlier time. A worker claims a due piece by taking that row lock, for example with `FOR UPDATE SKIP LOCKED`. It reads current facts, publishes only the remaining deficit, and clears or reschedules the marker in the same transaction. There is no separate job or lease. A later writer takes the same lock and makes the piece due again.
 
 ### Initial protection records
 
@@ -308,14 +200,13 @@ Storage management records placement work, transfers, fixed commitment batches a
 
 | Storage-management record | Required fields and constraints |
 | --- | --- |
-| `dataset_slots` and `datasets` | Slot PK `sp_id` selects the open dataset on the pinned backend. Persist standalone creation intent and its nonce claim before signing. A dataset accepts batches only once its on-chain ID and creation meet the required finality. |
-| `placements` | `id` PK; original PieceCID FK, destination SP/dataset, lifecycle and current backend membership. Derive typed direct representation from the stored key. Index by piece/destination; allow multiple placements of a piece at one SP. Each frozen authorization has its own placement IDs. |
-| `transfers` | `id` PK; one piece via its placement FK, source/endpoint, destination, exact versioned pull parameters, provider replay scope/correlation, issue/outcome and due fields. Persist before issue. JWT renewal changes credentials, not transfer identity. Success supplies the exact staged source and retention deadline. |
-| `batches` | `id` PK; destination/dataset, immutable unsigned ordered payload/digests and FWSS nonce claims, `frozen_at`, nullable signed authorization/exact provider request, observation and due fields. Persist signed bytes plus submission work before issue; once populated they are immutable. Each placement's first commitment deadline is retained across discovery/failover. |
-| `batch_entries` | PK `(batch_id, entry_index)`; placement FK and CID; `UNIQUE(placement_id)` and `UNIQUE(batch_id, piece_cid)`. Entries assign placements to frozen batches. Retry the same batch/authorization; alternatives use new placements and can reuse parked bytes. |
-| `staged_sources` | Source bound to PieceCID: the selected provider and PieceCID from admission, or the exact provider staging reference from a successful pull. Retain the known retention deadline, refresh due time, and requested deadline for an unresolved refresh. Publish renewed deadlines under the piece lock; provider calls run outside it. |
-| `placement_memberships` | Current reverse lookup by backend dataset ID and piece ID binds exact placements. Transfer/batch records hold current outcomes/revisions and required receipt/first-ID/count evidence. Retire invalidated mappings before replacement. Keep the operation due until its membership mapping and outcome application commit; retry from saved evidence. |
-| `removals` | Immutable external target, resolved placement and membership inclusion. Persist before issue, revalidate before retry and apply results to the recorded binding. |
+| Destination dataset | A provider's open destination on the pinned backend. Persist standalone creation intent and nonce claim before signing. Open only on correlated Curio success and the configured canonical creation depth. |
+| Placement | Stable identity scoped to piece and destination, independent of any assigned membership. Allow multiple placements at one SP; each frozen authorization names its own placements. |
+| Transfer | One piece, exact destination/parameters and source, stable replay identity and due work. A renewed JWT does not change the request identity. Successful transfer publishes the staging reference and guarantee on the staged source. |
+| Commitment batch | Fixed destination and exact ordered entries, nonce claim and signed request. Each entry assigns one placement; no repeated PieceCID in the same batch or multiple frozen assignments to one placement. Retain immutable issue evidence and the applicable result, not a submission ladder or raw response history. |
+| Staged source | Provider and PieceCID for a direct upload or the exact provider staging reference for a pull. The source owns its current guarantee. Retain the requested deadline for a still-unresolved refresh; only a validated result can extend the guarantee. Do not retain a second effective deadline on the finished refresh. |
+| Backend membership | A batch pins its exact destination and stores the validated first piece ID and count. Derive each piece ID from that range and its frozen entry index. Publish or clear the assignment and its confirmation together under the affected piece locks. Count only applicable confirmations for the exact parent creation, independent of which dataset is currently selected for new batches. Resolve new reads via the provider's configured origin; the batch stores no retrieval URL. Preserve exact historical bindings named by durable actions. |
+| Backend removal (planned) | Keep the immutable target, exact placement, and applicable membership evidence. Revalidate before issue and apply outcomes to that binding even if demand has since changed. |
 
-Retry unresolved effects and unapplied outcomes when due. After known forks, discover resolved success/revert/conflict through stale branch tokens. Lifecycle and funding observations follow their freshness schedules. Reorg correction restores the service intent retained for the original authorization.
+Direct transaction effects and replayable pulls and refreshes follow their own recovery rules. For create and append, use the [Curio status contract](execution-and-integrations.md#curio-backend-commitments); a lost handle is not an invitation to replay or start discovery. Lifecycle and funding observations follow their own freshness schedules.
 

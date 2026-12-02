@@ -8,20 +8,18 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
 )
 
 func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 	eligible := w.eligibleIDs()
-	var cid, encoded []byte
-	var placement string
-	if err := w.store.pool.QueryRow(ctx, `SELECT p.piece_cid, p.id::text, t.intent
-		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
-		WHERE t.id = $1::text::uuid`, c.id).Scan(&cid, &placement, &encoded); err != nil {
+	pull, err := w.store.q.ReadPull(ctx, c.id)
+	if err != nil {
 		return err
 	}
 	var req PullRequest
-	if err := json.Unmarshal(encoded, &req); err != nil {
+	if err := json.Unmarshal(pull.Intent, &req); err != nil {
 		return err
 	}
 	provider, err := w.provider(req.DestinationProviderID)
@@ -31,39 +29,37 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 	if provider.Scope != req.DestinationScope {
 		return errors.New("pull's original destination scope is not configured")
 	}
+	cid, placement := pull.PieceCid, pull.PlacementID
+	base := w.providers[req.SourceProviderID].RetrievalURL
+	routeCurrent := base != "" && base+"/"+req.PieceCID == req.SourceURL
 	var issuedAt time.Time
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
 			return err
 		}
-		var prior *time.Time
-		var canIssue bool
-		if err := tx.QueryRow(ctx, `SELECT t.issued_at, p.state = 'waiting' AND
-			p.provider_id = ANY($2::text[]) AND (CASE WHEN t.source_id IS NOT NULL THEN
-			s.unavailable_at IS NULL AND s.retained_until > clock_timestamp() AND s.retrieval_url = $3
-			ELSE committed.state = 'committed' AND committed.retrieval_url = $3 END) AND
-			EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = p.piece_cid AND i.protect)
-			FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
-			LEFT JOIN storage_staged_sources s ON s.id = t.source_id
-			LEFT JOIN storage_placements committed ON committed.id = t.source_placement_id
-			WHERE t.id = $1::text::uuid`, c.id, eligible, req.SourceURL).
-			Scan(&prior, &canIssue); err != nil {
+		q := storagesql.New(tx)
+		state, err := q.PullIssueState(ctx, storagesql.PullIssueStateParams{
+			ID: c.id, EligibleProviders: eligible, SourceUrl: req.SourceURL,
+			RouteCurrent: routeCurrent, SourceProvider: req.SourceProviderID,
+		})
+		if err != nil {
 			return err
 		}
-		if prior != nil {
-			issuedAt = *prior
+		if state.IssuedAt.Valid {
+			issuedAt = state.IssuedAt.Time
 			return fenceIO(ctx, tx, c)
 		}
-		if !canIssue {
-			if err := finishTransfer(ctx, tx, c.id, placement, cid, "", time.Time{}, nil); err != nil {
+		if !state.CanIssue {
+			if err := finishTransfer(ctx, tx, c.id, placement, cid, "", time.Time{}, false); err != nil {
 				return err
 			}
 			return finishIO(ctx, tx, c, -1)
 		}
-		if err := tx.QueryRow(ctx, `UPDATE storage_transfers SET issued_at = clock_timestamp() WHERE id = $1::text::uuid
-			RETURNING issued_at`, c.id).Scan(&issuedAt); err != nil {
+		issued, err := q.MarkPullIssued(ctx, c.id)
+		if err != nil {
 			return err
 		}
+		issuedAt = issued.Time
 		return fenceIO(ctx, tx, c)
 	}); err != nil || issuedAt.IsZero() {
 		return err
@@ -88,57 +84,52 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 		var source string
 		var deadline time.Time
 		if !result.DefinitiveFailure {
-			var established int
-			var now time.Time
-			if err := tx.QueryRow(ctx, `SELECT clock_timestamp(), count(DISTINCT provider_id)
-				FROM storage_placements WHERE piece_cid = $1 AND state = 'committed' AND provider_id = ANY($2::text[])`,
-				cid, eligible).Scan(&now, &established); err != nil {
+			// A recovered response is the exact result of the original request,
+			// not proof that the source was re-observed at recovery time.
+			if _, err := saveSource(ctx, tx, cid, req.DestinationProviderID, result.StagingReference, result.RetrievalURL, issuedAt, result.RetainedUntil); err != nil {
 				return err
 			}
-			deadline = commitDeadline(now, result.RetainedUntil, established)
-			observed := now
-			if !result.RetainedUntil.After(now) {
-				// An old recovered success is still an exact source reference,
-				// never evidence that its retention is current.
-				observed = issuedAt
-			}
-			var err error
-			source, err = saveSource(ctx, tx, cid, req.DestinationProviderID, result.StagingReference, result.RetrievalURL, observed, result.RetainedUntil)
+			pulled, err := storagesql.New(tx).PulledSource(ctx, storagesql.PulledSourceParams{
+				PieceCid: cid, ProviderID: req.DestinationProviderID, Reference: result.StagingReference,
+				EligibleProviders: eligible,
+			})
 			if err != nil {
 				return err
 			}
+			source = pulled.SourceID
+			now, retained := pulled.CheckedAt.Time, pulled.RetainedUntil.Time
+			if pulled.Available && retained.After(now) {
+				deadline = commitDeadline(now, retained, int(pulled.Established))
+			}
 		}
-		if err := finishTransfer(ctx, tx, c.id, placement, cid, source, deadline, &result); err != nil {
+		if err := finishTransfer(ctx, tx, c.id, placement, cid, source, deadline, result.DefinitiveFailure); err != nil {
 			return err
 		}
 		return finishIO(ctx, tx, c, -1)
 	})
 }
 
-func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []byte, source string, deadline time.Time, result *PullResult) error {
-	var evidence []byte
-	failed := result != nil && result.DefinitiveFailure
-	if result != nil {
-		var err error
-		evidence, err = json.Marshal(result)
+func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []byte, source string, deadline time.Time, failed bool) error {
+	q := storagesql.New(tx)
+	if err := q.FinishPull(ctx, storagesql.FinishPullParams{ID: id, Failed: failed, SourceID: source}); err != nil {
+		return err
+	}
+	if !deadline.IsZero() {
+		rows, err := q.SetPlacementReady(ctx, storagesql.SetPlacementReadyParams{
+			ID: placement, SourceID: source, CommitBy: timestamp(deadline),
+		})
 		if err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(ctx, `UPDATE storage_transfers SET finished_at = clock_timestamp(), failed = $2,
-		result_source_id = NULLIF($3, '')::uuid, result = $4::jsonb WHERE id = $1::text::uuid`, id, failed, source, evidence); err != nil {
-		return err
-	}
-	if source == "" {
-		state := "canceled"
-		if failed {
-			state = "failed"
+		if rows != 0 {
+			return duePiece(ctx, tx, cid)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_placements SET state = $2 WHERE id = $1::text::uuid AND state = 'waiting'`, placement, state); err != nil {
-			return err
-		}
-	} else if _, err := tx.Exec(ctx, `UPDATE storage_placements SET state = 'ready', source_id = $2::text::uuid, commit_by = $3
-		WHERE id = $1::text::uuid AND state = 'waiting'`, placement, source, deadline); err != nil {
+	}
+	state := "canceled"
+	if failed {
+		state = "failed"
+	}
+	if err := q.CloseWaitingPlacement(ctx, storagesql.CloseWaitingPlacementParams{ID: placement, State: state}); err != nil {
 		return err
 	}
 	return duePiece(ctx, tx, cid)
@@ -146,13 +137,14 @@ func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []
 
 func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 	eligible := w.eligibleIDs()
-	var cid []byte
-	var source string
-	req := RefreshRequest{ID: c.id}
-	if err := w.store.pool.QueryRow(ctx, `SELECT s.piece_cid, s.id::text, s.provider_id, s.reference, r.retain_until
-		FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $1::text::uuid`, c.id).
-		Scan(&cid, &source, &req.ProviderID, &req.StagingReference, &req.RetainUntil); err != nil {
+	refresh, err := w.store.q.ReadRefresh(ctx, c.id)
+	if err != nil {
 		return err
+	}
+	cid, source := refresh.PieceCid, refresh.SourceID
+	req := RefreshRequest{
+		ID: c.id, ProviderID: refresh.ProviderID, StagingReference: refresh.Reference,
+		RetainUntil: refresh.RetainUntil.Time,
 	}
 	piece, err := piececid.ParseBinary(cid)
 	if err != nil {
@@ -168,34 +160,31 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
 			return err
 		}
-		var prior *time.Time
-		var scope *string
-		var needed bool
-		if err := tx.QueryRow(ctx, `SELECT r.issued_at, r.provider_scope, s.unavailable_at IS NULL AND s.retained_until < r.retain_until AND
-			EXISTS (SELECT 1 FROM storage_interests i WHERE i.piece_cid = s.piece_cid AND i.protect) AND
-			(SELECT count(DISTINCT p.provider_id) FROM storage_placements p WHERE p.piece_cid = s.piece_cid
-			 AND p.state = 'committed' AND p.provider_id = ANY($2::text[])) < $3
-			FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $1::text::uuid`,
-			c.id, eligible, protectionTarget).Scan(&prior, &scope, &needed); err != nil {
+		q := storagesql.New(tx)
+		state, err := q.RefreshIssueState(ctx, storagesql.RefreshIssueStateParams{
+			ID: c.id, EligibleProviders: eligible, ProtectionTarget: protectionTarget,
+		})
+		if err != nil {
 			return err
 		}
-		if prior != nil {
-			if scope == nil || *scope != provider.Scope {
+		if state.IssuedAt.Valid {
+			if !state.ProviderScope.Valid || state.ProviderScope.String != provider.Scope {
 				return errors.New("refresh's original provider scope is not configured")
 			}
-			issuedAt = *prior
+			issuedAt = state.IssuedAt.Time
 			return fenceIO(ctx, tx, c)
 		}
-		if !needed {
-			if _, err := tx.Exec(ctx, `UPDATE storage_refreshes SET finished_at = clock_timestamp() WHERE id = $1::text::uuid`, c.id); err != nil {
+		if !state.Needed {
+			if err := q.FinishRefresh(ctx, storagesql.FinishRefreshParams{ID: c.id}); err != nil {
 				return err
 			}
 			return finishIO(ctx, tx, c, -1)
 		}
-		if err := tx.QueryRow(ctx, `UPDATE storage_refreshes SET issued_at = clock_timestamp(), provider_scope = $2
-			WHERE id = $1::text::uuid RETURNING issued_at`, c.id, provider.Scope).Scan(&issuedAt); err != nil {
+		issued, err := q.MarkRefreshIssued(ctx, storagesql.MarkRefreshIssuedParams{ID: c.id, ProviderScope: provider.Scope})
+		if err != nil {
 			return err
 		}
+		issuedAt = issued.Time
 		return fenceIO(ctx, tx, c)
 	}); err != nil || issuedAt.IsZero() {
 		return err
@@ -214,21 +203,19 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
 			return err
 		}
+		q := storagesql.New(tx)
 		if result.DefinitiveFailure {
-			if _, err := tx.Exec(ctx, `UPDATE storage_staged_sources SET unavailable_at = clock_timestamp()
-				WHERE id = $1::text::uuid AND observed_at <= $2`, source, issuedAt); err != nil {
+			// Order loss against concurrent observations by when the refresh
+			// was first issued, not by when its response was recovered.
+			if err := q.MarkSourceUnavailable(ctx, storagesql.MarkSourceUnavailableParams{ID: source, IssuedAt: timestamp(issuedAt)}); err != nil {
 				return err
 			}
-		} else if _, err := tx.Exec(ctx, `UPDATE storage_staged_sources SET retained_until = GREATEST(retained_until, $2),
-			observed_at = GREATEST(observed_at, $3) WHERE id = $1::text::uuid AND unavailable_at IS NULL`, source, result.RetainedUntil, issuedAt); err != nil {
+		} else if err := q.ExtendSourceGuarantee(ctx, storagesql.ExtendSourceGuaranteeParams{
+			ID: source, RetainedUntil: timestamp(result.RetainedUntil), IssuedAt: timestamp(issuedAt),
+		}); err != nil {
 			return err
 		}
-		var effective *time.Time
-		if !result.DefinitiveFailure {
-			effective = &result.RetainedUntil
-		}
-		if _, err := tx.Exec(ctx, `UPDATE storage_refreshes SET finished_at = clock_timestamp(), failed = $2, effective_deadline = $3
-			WHERE id = $1::text::uuid`, c.id, result.DefinitiveFailure, effective); err != nil {
+		if err := q.FinishRefresh(ctx, storagesql.FinishRefreshParams{ID: c.id, Failed: result.DefinitiveFailure}); err != nil {
 			return err
 		}
 		if err := duePiece(ctx, tx, cid); err != nil {

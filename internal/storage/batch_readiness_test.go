@@ -45,13 +45,18 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	pieces := []string{withdrawn, want.String(), later.String()}
 	const admission = "00000000-0000-4000-8000-000000000001"
 	now := time.Now()
+	sources := make([]StagedSource, len(pieces))
 	interests := make([]Interest, len(pieces))
 	for i, piece := range pieces {
-		interests[i] = Interest{AdmissionID: admission, EntryIndex: i, PieceCID: piece, ProviderID: "A", Protect: true,
+		interests[i] = Interest{AdmissionID: admission, EntryIndex: i, PieceCID: piece, Protect: true}
+		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A",
 			RetrievalURL: "https://a.test/piece/" + piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour)}
 	}
 	if err := writer.begin(ctx, func(tx pgx.Tx) error {
 		if err := writer.LockPieces(ctx, tx, pieces); err != nil {
+			return err
+		}
+		if err := writer.RecordStagedSources(ctx, tx, sources); err != nil {
 			return err
 		}
 		return writer.ApplyInterests(ctx, tx, interests)
@@ -79,7 +84,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for range 4 { // Prepare, submit, observe inclusion, then observe provider tracking.
+	for range 4 { // Prepare, submit, observe inclusion, then observe finality.
 		advanceCreation()
 	}
 	if _, err := writer.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = statement_timestamp() -

@@ -91,9 +91,13 @@ type providerConfig struct {
 
 // Scope fences persisted work from being sent to a different provider
 // service after reconfiguration. Key and signer transport rotation are allowed.
-func (p providerConfig) scope() string {
-	fields, _ := json.Marshal([]string{"rhizome-provider:v1", p.Audience,
-		common.HexToAddress(p.Payee).Hex(), p.PDPURL, p.RetrievalURL, p.PullURL, p.PullStatusURL, p.RefreshURL})
+func (p providerConfig) scope(issuer string) string {
+	profile := "tus"
+	if p.NativeDevnet {
+		profile = "native-devnet"
+	}
+	fields, _ := json.Marshal([]string{"rhizome-provider:v2", profile, issuer, p.Audience,
+		common.HexToAddress(p.Payee).Hex(), p.PDPURL, p.CreationURL, p.RetrievalURL, p.PullURL, p.PullStatusURL, p.RefreshURL})
 	digest := sha256.Sum256(fields)
 	return hex.EncodeToString(digest[:])
 }

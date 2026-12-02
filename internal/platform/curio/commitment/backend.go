@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +17,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
@@ -91,54 +89,41 @@ const (
 	Add    Kind = "add"
 )
 
-// Operation freezes both the exact Curio request and the expected on-chain
-// effects. Persist the entire value before the first Submit, and reuse it as-is
-// on any bounded retry.
-// CreationBlockHash/Number are the append's canonicality anchor, not signed
-// fields; refresh them only from a finalized, provider-tracked re-inclusion
-// of the same dataset and client dataset IDs.
+// Operation freezes the exact provider request and its expected status
+// identity. Persist it before allowing the request to escape.
 type Operation struct {
 	Kind                              Kind
 	DataSetID, ClientDataSetID, Nonce uint64
-	PieceCIDs                         []string
-	Body, Calldata                    []byte
-	Value                             *big.Int
-	StartBlock                        uint64
-	CreationBlockHash                 common.Hash
-	CreationBlockNumber               uint64
+	PieceCount                        int
+	Body                              []byte
 }
 
-// Inclusion is canonical evidence as observed at a particular head. A
-// successful receipt does not imply that Curio persisted the operation.
+// Inclusion is a successful Curio outcome with a canonical block reference.
+// Only dataset creation requires additional confirmation depth.
 type Inclusion struct {
-	TxHash, BlockHash                   common.Hash
-	BlockNumber                         uint64
-	DataSetID, ClientDataSetID          uint64
-	PieceIDs                            []uint64
-	Success, Finalized, ProviderTracked bool
+	TxHash, BlockHash          common.Hash
+	BlockNumber                uint64
+	DataSetID, ClientDataSetID uint64
+	PieceIDs                   []uint64
+	Success, Finalized         bool
 }
 
-func (i *Inclusion) trackedCreation() bool {
-	return i != nil && i.Success && i.ProviderTracked && i.DataSetID != 0 && i.ClientDataSetID != 0 && len(i.PieceIDs) == 0
+type Observation struct {
+	Inclusion *Inclusion
+	Failed    bool // This local attempt ended without usable confirmation.
+	Orphaned  bool // The previously accepted outcome is no longer valid.
 }
 
-var (
-	ErrNonceConsumed   = errors.New("backend FWSS payer nonce is already consumed")
-	ErrDatasetNotReady = errors.New("backend dataset creation is not canonical, finalized, and provider-tracked")
-)
+func (i *Inclusion) isCreation() bool {
+	return i != nil && i.Success && i.DataSetID != 0 && i.ClientDataSetID != 0 &&
+		len(i.PieceIDs) == 0 && i.BlockHash != (common.Hash{})
+}
+
+var ErrDatasetNotReady = errors.New("backend dataset creation is not confirmed, canonical, and finalized")
 
 func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, error) {
 	if nonce == 0 {
 		return Operation{}, errors.New("backend create nonce must not be zero")
-	}
-	view, err := c.unusedNonce(ctx, nonce)
-	if err != nil {
-		return Operation{}, err
-	}
-	value, err := chainevidence.ReadContract(ctx, c.chain, view.Hash,
-		chainevidence.ReadCall{To: c.cfg.Verifier, Data: contractevents.PDP.PackFILCLEANUPDEPOSIT()}, contractevents.PDP.UnpackFILCLEANUPDEPOSIT)
-	if err != nil {
-		return Operation{}, err
 	}
 	id := uintBig(nonce)
 	sig, err := c.signer.SignCreateDataSet(ctx, signerwire.CreateDataSet{
@@ -151,7 +136,6 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 	if err != nil {
 		return Operation{}, err
 	}
-	calldata := contractevents.PDP.PackCreateDataSet(c.cfg.FWSS, extra)
 	body, err := json.Marshal(struct {
 		RecordKeeper string `json:"recordKeeper"`
 		ExtraData    string `json:"extraData"`
@@ -159,24 +143,17 @@ func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, er
 	if err != nil {
 		return Operation{}, err
 	}
-	return Operation{Kind: Create, ClientDataSetID: nonce, Nonce: nonce, Body: body, Calldata: calldata, Value: value, StartBlock: uint64(*view.Number)}, nil
+	return Operation{Kind: Create, ClientDataSetID: nonce, Nonce: nonce, Body: body}, nil
 }
 
 func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint64, pieceCIDs []string) (Operation, error) {
-	if !dataset.trackedCreation() {
+	if !dataset.isCreation() {
 		return Operation{}, ErrDatasetNotReady
 	}
 	if nonce == 0 || nonce == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {
 		return Operation{}, errors.New("backend append needs a distinct nonzero nonce and a bounded, nonempty piece list")
 	}
-	view, err := c.unusedNonce(ctx, nonce)
-	if err != nil {
-		return Operation{}, err
-	}
-	if err := c.checkCreation(ctx, view, dataset.BlockNumber, dataset.BlockHash); err != nil {
-		return Operation{}, err
-	}
-	if err := c.checkDataset(ctx, view, dataset.DataSetID, dataset.ClientDataSetID); err != nil {
+	if err := c.checkCreation(ctx, dataset); err != nil {
 		return Operation{}, err
 	}
 	pieces := make([]pdphttp.Piece, len(pieceCIDs))
@@ -220,8 +197,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 		return Operation{}, err
 	}
 	return Operation{Kind: Add, DataSetID: dataset.DataSetID, ClientDataSetID: dataset.ClientDataSetID, Nonce: nonce,
-		PieceCIDs: slices.Clone(pieceCIDs), Body: body, Calldata: calldata, Value: new(big.Int), StartBlock: uint64(*view.Number),
-		CreationBlockHash: dataset.BlockHash, CreationBlockNumber: dataset.BlockNumber}, nil
+		PieceCount: len(pieceCIDs), Body: body}, nil
 }
 
 func uintBig(n uint64) *big.Int { return new(big.Int).SetUint64(n) }

@@ -32,7 +32,7 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	core := a.core
 	cfg := core.cfg
 	if cfg.Assessment == nil || cfg.LookupUpload == nil || cfg.GrantSigner == nil || cfg.GrantTTL <= time.Second ||
-		cfg.Refresh == nil || cfg.MinimumRetention <= 0 {
+		cfg.MinimumRetention <= 0 {
 		return response, apiError(http.StatusServiceUnavailable, "direct upload is not configured")
 	}
 	id, eligible := cfg.Assessment.SelectUpload()
@@ -44,27 +44,26 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	if provider.NativeDevnet {
 		validURL = pdphttp.ValidLoopbackURL
 	}
-	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Audience == "" ||
-		!validURL(provider.CreationURL) || !validURL(provider.Route.RetrievalURL) || !validURL(provider.Route.ServiceURL) ||
+	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Scope == "" || provider.Audience == "" ||
+		provider.Refresh == nil || !validURL(provider.CreationURL) || !validURL(provider.RetrievalURL) || !validURL(provider.ServiceURL) ||
 		provider.MaxSize < 127 || provider.MaxSize > devnetwitness.MaxRawSize {
 		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
 	}
 	if constraints.Size != nil && *constraints.Size > provider.MaxSize {
 		return response, apiError(http.StatusBadRequest, "piece exceeds the provider upload size limit")
 	}
-	provider.Route.CreationURL = provider.CreationURL
 	constraints.MaxSize = provider.MaxSize
 	constraints.CreationDeadline = time.Now().UTC().Add(cfg.GrantTTL).Truncate(time.Second)
-	upload, err := core.db.CreateDeploymentUpload(ctx, core.deployment, core.client, provider.ID, provider.Route, constraints)
+	upload, err := core.db.CreateDeploymentUpload(ctx, core.deployment, core.client, provider.ID, provider.Scope, constraints)
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
 	response = pdphttp.PreflightResponse{
-		UploadID: upload.ID, CreationURL: upload.Route.CreationURL,
+		UploadID: upload.ID, CreationURL: provider.CreationURL,
 		MaxSize: upload.Constraints.MaxSize, CreationExpiresAt: upload.Constraints.CreationDeadline,
 	}
 	if provider.NativeDevnet {
-		response.UploadProtocol, response.ServiceURL = pdphttp.CurioPDPStreaming, upload.Route.ServiceURL
+		response.UploadProtocol, response.ServiceURL = pdphttp.CurioPDPStreaming, provider.ServiceURL
 		return response, nil
 	}
 	grant, err := cfg.GrantSigner.UploadCreationGrant(staging.CreationGrant{

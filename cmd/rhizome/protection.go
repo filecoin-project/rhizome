@@ -25,7 +25,7 @@ func runClaims(claims, drain context.Context, run func(context.Context) error, o
 	}
 }
 
-func protectionStatus(db *storage.Store) http.HandlerFunc {
+func protectionStatus(worker *storage.Worker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		piece, err := piececid.ParseText(r.PathValue("pieceCID"))
 		if err != nil {
@@ -34,7 +34,7 @@ func protectionStatus(db *storage.Store) http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		progress, err := db.Progress(ctx, piece.String())
+		progress, err := worker.Progress(ctx, piece.String())
 		if err != nil {
 			http.Error(w, "protection evidence unavailable", http.StatusServiceUnavailable)
 			return

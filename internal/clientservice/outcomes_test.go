@@ -49,15 +49,14 @@ func TestPostgresOutcomeRacePreservesReorgWakeAndSharedDemand(t *testing.T) {
 	resume := sync.OnceFunc(func() { close(blocking.resume) })
 	defer resume()
 
-	route := testUploadRoute
 	constraints := testUploadConstraints()
 	admit := func(client, nonce string, pieces ...string) Admission {
 		t.Helper()
-		u := must(writer.CreateDeploymentUpload(ctx, testDeployment, client, "provider-A", route, constraints))(t)
+		u := must(writer.CreateDeploymentUpload(ctx, testDeployment, client, "provider-A", testUploadScope, constraints))(t)
 		saved := must(reader.GetDeploymentUpload(ctx, testDeployment, client, u.ID))(t)
-		if saved.Route != route || saved.Constraints.MaxSize != constraints.MaxSize ||
+		if saved.ProviderID != "provider-A" || saved.ProviderScope != testUploadScope || saved.Constraints.MaxSize != constraints.MaxSize ||
 			!saved.Constraints.CreationDeadline.Equal(constraints.CreationDeadline) {
-			t.Fatalf("lost selected upload route or grant constraints: %+v", saved)
+			t.Fatalf("lost selected upload binding or grant constraints: %+v", saved)
 		}
 		return must(writer.Accept(ctx, acceptance(u, nonce, pieces...)))(t)
 	}
@@ -135,7 +134,7 @@ func TestPostgresOutcomeRacePreservesReorgWakeAndSharedDemand(t *testing.T) {
 
 func TestPostgresStaleInclusionWakesAfterBranchRevalidation(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadRoute, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadScope, testUploadConstraints()))(t)
 	tm := writer.transactions
 	settle := func(nonce, hash string, receipt txmanager.Receipt, delay time.Duration) Admission {
 		t.Helper()
