@@ -28,9 +28,12 @@ The initial release includes client addition, retrieval and deletion; batched pr
 
 Set numerical targets before making service guarantees: supported piece sizes and workload, AddPieces response latency, time exposed with one copy, time to detect and repair piece/dataset/SP loss, and proof completion under failover. Validate these against correlated SP failures and outage backlogs; three copies by itself does not quantify durability. Follow the [verification plan](design/README.md#remaining-work).
 
-### Simplification changes for review
+### Approved simplifications
 
-- **A client revert pauses new work for that admission while its receipt is applicable.** A fork restores demand in background reconciliation. A frozen backend batch may still finish; neither the revert nor the pause authorizes copy removal.
+- **A client AddPieces revert stops new backend replication for that request while the revert remains canonical.** If a reorg invalidates the revert, the request counts toward storage demand again. Existing batches may finish; the revert does not authorize copy removal or affect demand from other requests.
 - **Provider IDs in the operator protection endpoint are backend registry IDs, not configuration aliases.** Renaming an alias or moving a provider to an equivalent URL does not change protection or invalidate retained upload bindings.
 - **Backend registration accepts the full FWSS client dataset ID.** The operator supplies the verifier-assigned dataset ID and transaction hash; Rhizome reads the payer-chosen `uint256` ID from chain.
-- **Storage repair uses scheduled discovery.** New admissions are due immediately. Without a targeted wake, deficient keys are revisited after one minute and fully protected keys after five, plus backlog drain. Verify that this fits the release repair budget.
+- **Storage repair uses scheduled discovery.** Acceptance marks the affected keys due on commit; workers pick them up by polling, not by notification. Without a targeted reschedule, deficient keys are revisited after one minute and fully protected keys after five, plus time spent behind other due work. Validate this cadence against the release repair budget.
+- **Scheduled client deletion retains normal protection.** Release only the exact membership’s demand after removal clears the confidence gate. Repair may still restore three copies shortly before deletion.
+- **Curio confirms backend copies; background checks can invalidate them.** Rhizome counts the reported assignments immediately and checks each batch’s FWSS nonce outside the confirmation path. A stale report can count until the audit detects it; budget that delay as part of repair.
+- **Finalized client transactions stop consuming routine polling capacity.** Enable this only on deployments with a trustworthy EVM finality tag. This does not delay the SDK response, initial status, or proving.

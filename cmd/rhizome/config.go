@@ -33,11 +33,12 @@ type clientConfig struct {
 }
 
 type chainFile struct {
-	ID          yaml.Node `yaml:"id"`
-	RPCURL      string    `yaml:"rpc_url"`
-	PDP         string    `yaml:"pdp"`
-	FWSS        string    `yaml:"fwss"`
-	FilecoinPay string    `yaml:"filecoin_pay"`
+	ID                yaml.Node `yaml:"id"`
+	RPCURL            string    `yaml:"rpc_url"`
+	PDP               string    `yaml:"pdp"`
+	FWSS              string    `yaml:"fwss"`
+	FilecoinPay       string    `yaml:"filecoin_pay"`
+	TrustFinalizedTag bool      `yaml:"trust_finalized_tag"`
 }
 
 type configFile struct {
@@ -111,11 +112,12 @@ func loadConfigMode(serve, operator bool) (config, error) {
 		return c, err
 	}
 	type deployment struct {
-		id       int64
-		rpcURL   string
-		verifier common.Address
-		fwss     common.Address
-		pay      common.Address
+		id                int64
+		rpcURL            string
+		verifier          common.Address
+		fwss              common.Address
+		pay               common.Address
+		trustFinalizedTag bool
 	}
 	deployments := make(map[string]deployment, len(file.Deployments))
 	chainIDs := make(map[int64]string, len(file.Deployments))
@@ -134,7 +136,8 @@ func loadConfigMode(serve, operator bool) (config, error) {
 			return c, fmt.Errorf("deployments %q and %q configure the same chain ID %d", previous, name, id)
 		}
 		chainIDs[id] = name
-		deployments[name] = deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS), common.HexToAddress(ch.FilecoinPay)}
+		deployments[name] = deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS),
+			common.HexToAddress(ch.FilecoinPay), ch.TrustFinalizedTag}
 	}
 	bc, ok := deployments[file.Backend.Deployment]
 	if !ok {
@@ -163,7 +166,8 @@ func loadConfigMode(serve, operator bool) (config, error) {
 		c.clients = append(c.clients, clientConfig{
 			rpcURL: d.rpcURL, filecoinPay: d.pay, client: common.HexToAddress(entry.Client),
 			chain: evm.Config{ChainID: d.id, Verifier: d.verifier, FWSS: d.fwss,
-				Sender: common.HexToAddress(entry.Sender), Payee: common.HexToAddress(entry.Payee)},
+				Sender: common.HexToAddress(entry.Sender), Payee: common.HexToAddress(entry.Payee),
+				TrustFinalizedTag: d.trustFinalizedTag},
 		})
 	}
 	if !serve && !operator {

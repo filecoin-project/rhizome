@@ -11,6 +11,20 @@ import (
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
+const abandonUnissuedRegistrationBatches = `-- name: AbandonUnissuedRegistrationBatches :exec
+WITH closed AS (
+    UPDATE storage_batches SET abandoned_at = clock_timestamp()
+    WHERE dataset_id = $1::text::uuid AND issued_at IS NULL AND abandoned_at IS NULL
+    RETURNING id
+)
+UPDATE storage_io w SET due_at = NULL, lease_until = NULL FROM closed WHERE w.id = closed.id
+`
+
+func (q *Queries) AbandonUnissuedRegistrationBatches(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, abandonUnissuedRegistrationBatches, id)
+	return err
+}
+
 const eligibleDestinations = `-- name: EligibleDestinations :one
 SELECT count(DISTINCT d.provider_id) FROM storage_eligible_destinations d
 JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS cfg(id, payee)
@@ -32,18 +46,17 @@ func (q *Queries) EligibleDestinations(ctx context.Context, arg EligibleDestinat
 }
 
 const insertRegistration = `-- name: InsertRegistration :exec
-INSERT INTO storage_datasets (provider_id, profile, payer, payee,
+INSERT INTO storage_datasets (provider_id, profile, payee,
     assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number)
 VALUES ($1, $2,
-    $3, $4, $5::numeric, $6::"numeric",
-    $7, $8, $9::numeric)
+    $3, $4::numeric, $5::"numeric",
+    $6, $7, $8::numeric)
 ON CONFLICT (assigned_dataset_id, creation_tx_hash, creation_block_hash) DO NOTHING
 `
 
 type InsertRegistrationParams struct {
 	ProviderID          string
 	Profile             string
-	Payer               string
 	Payee               string
 	AssignedDatasetID   uint64
 	ClientDatasetID     uint256.Int
@@ -56,7 +69,6 @@ func (q *Queries) InsertRegistration(ctx context.Context, arg InsertRegistration
 	_, err := q.db.Exec(ctx, insertRegistration,
 		arg.ProviderID,
 		arg.Profile,
-		arg.Payer,
 		arg.Payee,
 		arg.AssignedDatasetID,
 		arg.ClientDatasetID,
@@ -82,15 +94,14 @@ func (q *Queries) MarkRegistrationLost(ctx context.Context, id string) (int64, e
 const registrationID = `-- name: RegistrationID :one
 SELECT id::text FROM storage_datasets WHERE provider_id = $1
     AND profile = $2
-    AND payer = $3 AND payee = $4 AND assigned_dataset_id = $5::numeric
-    AND client_dataset_id = $6::"numeric" AND creation_tx_hash = $7
-    AND creation_block_hash = $8 AND creation_block_number = $9::numeric
+    AND payee = $3 AND assigned_dataset_id = $4::numeric
+    AND client_dataset_id = $5::"numeric" AND creation_tx_hash = $6
+    AND creation_block_hash = $7 AND creation_block_number = $8::numeric
 `
 
 type RegistrationIDParams struct {
 	ProviderID          string
 	Profile             string
-	Payer               string
 	Payee               string
 	AssignedDatasetID   uint64
 	ClientDatasetID     uint256.Int
@@ -103,7 +114,6 @@ func (q *Queries) RegistrationID(ctx context.Context, arg RegistrationIDParams) 
 	row := q.db.QueryRow(ctx, registrationID,
 		arg.ProviderID,
 		arg.Profile,
-		arg.Payer,
 		arg.Payee,
 		arg.AssignedDatasetID,
 		arg.ClientDatasetID,
@@ -117,8 +127,7 @@ func (q *Queries) RegistrationID(ctx context.Context, arg RegistrationIDParams) 
 }
 
 const setRegistrationEligibility = `-- name: SetRegistrationEligibility :execrows
-UPDATE storage_datasets SET eligible = $1,
-    last_disabled_at = CASE WHEN NOT $1::boolean AND eligible THEN clock_timestamp() ELSE last_disabled_at END
+UPDATE storage_datasets SET eligible = $1
 WHERE id = $2::text::uuid AND lost_at IS NULL
 `
 
@@ -133,15 +142,4 @@ func (q *Queries) SetRegistrationEligibility(ctx context.Context, arg SetRegistr
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const wakeUnissuedRegistrationBatches = `-- name: WakeUnissuedRegistrationBatches :exec
-UPDATE storage_io w SET due_at = least(w.due_at, clock_timestamp()) FROM storage_batches b
-WHERE w.id = b.id AND b.dataset_id = $1::text::uuid
-    AND b.issued_at IS NULL AND b.abandoned_at IS NULL
-`
-
-func (q *Queries) WakeUnissuedRegistrationBatches(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, wakeUnissuedRegistrationBatches, id)
-	return err
 }

@@ -68,7 +68,6 @@ SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id =
 WHERE d.provider_id = $1
 AND d.profile = $2 AND d.lost_at IS NULL
 AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp()
-AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
 `
 
 type CountPendingBatchesParams struct {
@@ -95,7 +94,6 @@ HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment
 AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
     WHERE (d.provider_id, d.profile) = (p.provider_id, p.required_profile)
     AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
-    AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
     AND b.plan_until > statement_timestamp()) < $6::bigint
 ORDER BY min(p.commit_by), p.provider_id, p.required_profile LIMIT 1
 `
@@ -130,27 +128,22 @@ func (q *Queries) DueBatchDestination(ctx context.Context, arg DueBatchDestinati
 }
 
 const freezeBatch = `-- name: FreezeBatch :exec
-INSERT INTO storage_batches (id, dataset_id, target_dataset_id, required_profile, nonce, plan_until)
-VALUES ($1::text::uuid, $2::text::uuid, $3::numeric, $4,
-    $5::numeric,
-    clock_timestamp() + $6::bigint * interval '1 millisecond')
+INSERT INTO storage_batches (id, dataset_id, nonce, plan_until)
+VALUES ($1::text::uuid, $2::text::uuid, $3::numeric,
+    clock_timestamp() + $4::bigint * interval '1 millisecond')
 `
 
 type FreezeBatchParams struct {
-	ID              string
-	DatasetID       string
-	TargetDatasetID uint64
-	RequiredProfile string
-	Nonce           uint64
-	PlanBudgetMs    int64
+	ID           string
+	DatasetID    string
+	Nonce        uint64
+	PlanBudgetMs int64
 }
 
 func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error {
 	_, err := q.db.Exec(ctx, freezeBatch,
 		arg.ID,
 		arg.DatasetID,
-		arg.TargetDatasetID,
-		arg.RequiredProfile,
 		arg.Nonce,
 		arg.PlanBudgetMs,
 	)
@@ -205,7 +198,7 @@ const lockNextDataset = `-- name: LockNextDataset :one
 SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
 FROM storage_datasets
 WHERE provider_id = $1
-AND profile = $2 AND new_work_after IS NOT NULL
+AND profile = $2 AND accepts_additions
 AND payee = $3
 ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE
 `

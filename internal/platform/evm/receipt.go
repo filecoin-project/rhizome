@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -53,6 +54,55 @@ func (a *Adapter) canonicalBlock(ctx context.Context, number uint64, hash common
 func (a *Adapter) Canonical(ctx context.Context, blockNumber uint64, blockHash common.Hash) (bool, error) {
 	block, err := a.canonicalBlock(ctx, blockNumber, blockHash)
 	return block != nil, err
+}
+
+// RecheckReceiptBlock checks the exact block containing a previously verified
+// receipt. Finality is optional; only a positive competing block proves an
+// orphan. A missing height could be a lagging backend rather than a fork.
+func (a *Adapter) RecheckReceiptBlock(ctx context.Context, number uint64, hash common.Hash) (canonical, finalized bool, err error) {
+	client := a.client.Client()
+	var final *chainevidence.Block
+	var finalNumber uint64
+	var anchorErr error
+	if a.cfg.TrustFinalizedTag {
+		finalityCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		final, _ = chainevidence.ReadBlock(finalityCtx, client, "finalized")
+		if final != nil {
+			finalNumber = uint64(*final.Number)
+		}
+		if finalNumber > number {
+			anchor, err := chainevidence.CanonicalBlock(finalityCtx, client, finalNumber, final.Hash)
+			switch {
+			case err != nil:
+				anchorErr = fmt.Errorf("verify finalized anchor: %w", err)
+			case anchor == nil:
+				return false, false, errors.New("finalized tag disagrees with canonical block index")
+			}
+		}
+	}
+
+	// Look up the receipt height after establishing the finalized boundary,
+	// not on a potentially different branch before it was observed.
+	block, err := chainevidence.ReadBlock(ctx, client, hexutil.Uint64(number))
+	if err != nil {
+		return false, false, fmt.Errorf("read receipt block %d: %w", number, err)
+	}
+	if block == nil || uint64(*block.Number) != number {
+		return false, false, fmt.Errorf("canonical receipt block %d unavailable", number)
+	}
+	if final != nil {
+		if finalNumber == number && final.Hash != block.Hash {
+			return false, false, errors.New("finalized tag disagrees with canonical receipt block")
+		}
+		if finalNumber > number && finalNumber-number == 1 && final.ParentHash != (common.Hash{}) && final.ParentHash != block.Hash {
+			return false, false, errors.New("finalized parent disagrees with canonical receipt block")
+		}
+	}
+	if block.Hash != hash {
+		return false, false, anchorErr
+	}
+	return true, anchorErr == nil && final != nil && finalNumber >= number, nil
 }
 
 // Receipt verifies this exact signed attempt and its canonical, ordered

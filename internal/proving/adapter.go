@@ -57,12 +57,6 @@ const (
 // pieceID is the on-chain dataset member, not a storage provider's local ID.
 type Source func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]devnetwitness.Proof, error)
 
-type Plan struct {
-	Action    *Action
-	View      evm.View
-	WakeEpoch uint64 // zero means there is no known future readiness epoch
-}
-
 // Call is the exact verifier call retained alongside the action preconditions.
 // Its data is borrowed and must not be modified.
 type Call struct {
@@ -239,56 +233,48 @@ func (a *Adapter) creationApplies(ctx context.Context, view evm.View, creation c
 	return chainevidence.IsAncestor(ctx, a.client, view, ancestor)
 }
 
-func (a *Adapter) Plan(ctx context.Context, incarnation clientservice.DatasetIncarnation, source Source) (Plan, error) {
+func (a *Adapter) Plan(ctx context.Context, incarnation clientservice.DatasetIncarnation, source Source) (*Action, error) {
 	dataset := incarnation.VerifierDatasetID
 	if dataset == 0 {
-		return Plan{}, errors.New("a verifier dataset ID is required")
+		return nil, errors.New("a verifier dataset ID is required")
 	}
 
 	view, err := a.latest(ctx)
 	if err != nil {
-		return Plan{}, err
+		return nil, err
 	}
-	plan := Plan{View: view}
 	applies, err := a.creationApplies(ctx, view, incarnation)
 	if err != nil || !applies {
-		return plan, err
+		return nil, err
 	}
 	s, err := a.state(ctx, view, dataset)
 	if err != nil {
-		return plan, err
+		return nil, err
 	}
 
-	kind, wake, err := s.nextAction(a.cfg.InclusionLead)
-	plan.WakeEpoch = wake
+	kind, err := s.nextAction(a.cfg.InclusionLead)
 	if err != nil || kind == "" {
-		return plan, err
+		return nil, err
 	}
 
 	e := expected{Dataset: dataset, Schedule: s.schedule, WasProven: s.proven}
 	if kind == Prove {
-		plan.Action, err = a.planProof(ctx, s, e, source)
-		return plan, err
+		return a.planProof(ctx, s, e, source)
 	}
 
 	finality, err := a.finality(ctx, view)
 	if err != nil {
-		return plan, err
+		return nil, err
 	}
 
-	challenge, deadline, wake, err := s.chooseTransition(finality, a.cfg.InclusionLead)
-	if err != nil || wake != 0 {
-		plan.WakeEpoch = wake
-		return plan, err
-	}
-	if challenge == 0 {
-		return plan, nil
+	challenge, deadline, err := s.chooseTransition(finality, a.cfg.InclusionLead)
+	if err != nil || challenge == 0 {
+		return nil, err
 	}
 
 	e.NextChallenge, e.NextDeadline = challenge, deadline
 	data := pdp.PackNextProvingPeriod(uintArg(dataset), uintArg(challenge), nil)
-	plan.Action, err = a.preflight(ctx, kind, e, view, data, uint256.Int{})
-	return plan, err
+	return a.preflight(ctx, kind, e, view, data, uint256.Int{})
 }
 
 func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm.View, calldata []byte, value uint256.Int) (*Action, error) {

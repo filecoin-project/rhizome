@@ -49,17 +49,20 @@ const clientAdmissionBound = `-- name: ClientAdmissionBound :one
 SELECT EXISTS (
     SELECT 1
     FROM client_admissions a
+    JOIN chain_networks n ON n.chain_id = a.chain_id
     WHERE a.id = $1
-        AND a.chain_id = $2::bigint AND a.fwss = $3
+        AND a.chain_id = $2::bigint AND n.fwss = $3::text
         AND a.client_dataset_ref = $4
+        AND (a.create_nonce IS NULL) = $5::boolean
 )::boolean
 `
 
 type ClientAdmissionBoundParams struct {
-	ID      pgtype.UUID
-	ChainID int64
-	Fwss    string
-	WakeKey pgtype.UUID
+	ID       pgtype.UUID
+	ChainID  int64
+	Fwss     string
+	WakeKey  pgtype.UUID
+	IsAppend bool
 }
 
 func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionBoundParams) (bool, error) {
@@ -68,6 +71,7 @@ func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionB
 		arg.ChainID,
 		arg.Fwss,
 		arg.WakeKey,
+		arg.IsAppend,
 	)
 	var column_1 bool
 	err := row.Scan(&column_1)
@@ -75,14 +79,13 @@ func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionB
 }
 
 const enqueue = `-- name: Enqueue :execrows
-INSERT INTO tx_requests (id, caller_module, wake_key, chain_id, fwss, sender, target,
+INSERT INTO tx_requests (id, caller_module, wake_key, chain_id, sender, target,
     value, gas_limit, calldata, expected_entry_count, expected_dataset_id,
-    append_creation_request_id, append_creation_block, append_creation_hash, append_client_dataset_id, append_payer, append_payee)
+    append_creation_request_id, append_creation_block, append_creation_hash)
 VALUES ($1, $2, $3,
-    $4::bigint, $5, $6, $7, $8::"numeric",
-    $9::numeric, $10, $11, $12::numeric,
-    $13::uuid, $14::numeric, $15::text,
-    $16::"numeric", $17::text, $18::text)
+    $4::bigint, $5, $6, $7::"numeric",
+    $8::numeric, $9, $10, $11::numeric,
+    $12::uuid, $13::numeric, $14::text)
 ON CONFLICT (id) DO NOTHING
 `
 
@@ -91,7 +94,6 @@ type EnqueueParams struct {
 	CallerModule            string
 	WakeKey                 pgtype.UUID
 	ChainID                 int64
-	Fwss                    string
 	Sender                  string
 	Target                  string
 	Value                   uint256.Int
@@ -102,9 +104,6 @@ type EnqueueParams struct {
 	AppendCreationRequestID pgtype.UUID
 	AppendCreationBlock     *uint64
 	AppendCreationHash      pgtype.Text
-	AppendClientDatasetID   *uint256.Int
-	AppendPayer             pgtype.Text
-	AppendPayee             pgtype.Text
 }
 
 func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (int64, error) {
@@ -113,7 +112,6 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (int64, error)
 		arg.CallerModule,
 		arg.WakeKey,
 		arg.ChainID,
-		arg.Fwss,
 		arg.Sender,
 		arg.Target,
 		arg.Value,
@@ -124,9 +122,6 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (int64, error)
 		arg.AppendCreationRequestID,
 		arg.AppendCreationBlock,
 		arg.AppendCreationHash,
-		arg.AppendClientDatasetID,
-		arg.AppendPayer,
-		arg.AppendPayee,
 	)
 	if err != nil {
 		return 0, err
@@ -167,10 +162,10 @@ func (q *Queries) FWSSOwner(ctx context.Context, arg FWSSOwnerParams) (FWSSOwner
 const proofActionBound = `-- name: ProofActionBound :one
 SELECT EXISTS (
     SELECT 1 FROM proof_actions a
-    JOIN proof_dataset_work w ON w.dataset_id = a.dataset_id
-    JOIN client_datasets d ON d.id = a.dataset_id
+    JOIN proof_dataset_work w ON (w.dataset_id, w.chain_id) = (a.dataset_id, a.chain_id)
+    JOIN chain_networks n ON n.chain_id = a.chain_id
     WHERE a.id = $1 AND a.dataset_id = $2
-        AND a.chain_id = $3::bigint AND d.fwss = $4::text
+        AND a.chain_id = $3::bigint AND n.fwss = $4::text
 )::boolean
 `
 
@@ -194,7 +189,8 @@ func (q *Queries) ProofActionBound(ctx context.Context, arg ProofActionBoundPara
 }
 
 const requiredScopes = `-- name: RequiredScopes :many
-SELECT DISTINCT chain_id, sender, target, fwss FROM tx_requests
+SELECT DISTINCT a.chain_id, a.sender, a.target, n.fwss
+FROM tx_requests a JOIN chain_networks n ON n.chain_id = a.chain_id
 `
 
 type RequiredScopesRow struct {

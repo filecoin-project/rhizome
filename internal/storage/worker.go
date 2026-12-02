@@ -17,12 +17,12 @@ import (
 
 const (
 	protectionTarget = 3
-	batchLimit       = 32
+	batchLimit       = 32 // Keep in sync with the storage_batches assignment constraint and overlap scan.
 	workLease        = 45 * time.Second
 	workDeadline     = 35 * time.Second
 	idlePoll         = 250 * time.Millisecond
 	retryDelay       = 15 * time.Second
-	checkInclusion   = 30 * time.Second
+	watchStatus      = 30 * time.Second
 	planRetry        = time.Minute
 	readyMargin      = 30 * time.Second
 	refreshMargin    = 10 * time.Minute
@@ -32,17 +32,15 @@ const (
 
 // Operations executes exact provider effects and observes their attributed
 // outcomes. Pull and Refresh may replay the same stable identity and exact
-// request. Prepare signs but does not issue the backend operation. Submit
-// sends the persisted request unchanged at most once; for an addition, its
-// separate anchor is current finalized creation for the same dataset. Observe
-// uses only the saved provider status handle and verifies the exact creation
-// before returning an inclusion. Unknown evidence never proves loss.
+// request. Prepare verifies the destination and signs without issuing. Submit
+// sends the persisted request unchanged at most once. Observe uses the saved
+// provider status handle, not the chain. Unknown does not prove loss.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
 	Refresh(context.Context, RefreshRequest) (RefreshResult, error)
 	Prepare(context.Context, Intent) ([]byte, error)
-	Submit(ctx context.Context, request []byte, creation *Inclusion) (string, error)
-	Observe(ctx context.Context, request []byte, originalHash string, creation, previous *Inclusion) (Observation, error)
+	Submit(ctx context.Context, request []byte) (string, error)
+	Observe(ctx context.Context, request []byte, originalHash string) (Observation, error)
 }
 
 type Provider struct {
@@ -56,6 +54,7 @@ type Config struct {
 	Binding    Binding
 	Providers  []Provider
 	Assessment *provider.Policy
+	AuditBatch func(context.Context, BatchAudit) (AuditResult, error)
 	Logger     *slog.Logger
 }
 
@@ -83,7 +82,6 @@ type RefreshResult struct {
 // Intent identifies the unsigned authorization for a frozen backend addition.
 type Intent struct {
 	ID, ProviderID string
-	Binding        Binding
 	Nonce          uint64
 	Creation       *Inclusion
 	PieceCIDs      []string
@@ -93,18 +91,32 @@ type Inclusion struct {
 	TxHash, BlockHash      string
 	BlockNumber, DataSetID uint64
 	ClientDataSetID        uint256.Int
-	PieceIDs               []uint64
 	Success, Finalized     bool
 }
 
 type Observation struct {
-	Inclusion *Inclusion
-	// Orphaned is positive evidence that the previous inclusion is noncanonical.
-	Orphaned bool
-	// Failed is a positively unsuccessful provider attempt, not proof that the
-	// authorization never escaped. It does not permit another POST of that intent.
-	Failed bool
+	TxHash  string // A correlated confirmation; empty if not confirmed.
+	FirstID uint64 // Consecutive IDs in the frozen entry order.
+	Failed  bool   // A negative provider status, not proof of no chain effect.
 }
+
+// BatchAudit identifies the exact reported assignment to check on the backend chain.
+type BatchAudit struct {
+	DatasetID, Nonce, FirstID uint64
+	Count                     int
+	NotBefore                 time.Time
+	CreationBlock             uint64
+	CreationHash              string
+}
+
+type AuditResult uint8
+
+const (
+	AuditUnknown AuditResult = iota
+	AuditMatch
+	AuditMismatch
+	AuditDatasetLost
+)
 
 var errLostClaim = errors.New("storage I/O lease lost")
 
@@ -116,6 +128,7 @@ type Worker struct {
 	routeBases     []string
 	eligible       []string
 	eligiblePayees []string
+	auditBatch     func(context.Context, BatchAudit) (AuditResult, error)
 	logger         *slog.Logger
 }
 
@@ -127,11 +140,14 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 	if cfg.Assessment == nil {
 		return nil, errors.New("storage provider assessment is required")
 	}
+	if cfg.AuditBatch == nil {
+		return nil, errors.New("backend batch audit reader is required")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	w := &Worker{store: s, binding: binding, logger: logger,
+	w := &Worker{store: s, binding: binding, logger: logger, auditBatch: cfg.AuditBatch,
 		providers:   make(map[string]Provider, len(cfg.Providers)),
 		providerIDs: make([]string, 0, len(cfg.Providers))}
 	for _, p := range cfg.Providers {

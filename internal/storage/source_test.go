@@ -191,9 +191,9 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 func TestPostgresRestrictedStageCannotSatisfyPublicDemand(t *testing.T) {
 	f := newBackendTest(t)
 	f.exec(`UPDATE storage_staged_sources SET access_mode = 'restricted', access_scope = 'tenant-a'`)
-	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+	registerTestDataset(t, f.ctx, f.first.store, "B", 22)
 	w, err := NewWorker(f.second.store, Config{
-		Binding: f.first.binding, Assessment: testAssessment("A", "B"),
+		Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit,
 		Providers: []Provider{
 			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
 			{ID: "B", Payee: testProviderPayee("B"), Operations: new(protectionSP)},
@@ -216,13 +216,13 @@ func TestPostgresRestrictedStageCannotSatisfyPublicDemand(t *testing.T) {
 
 func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
 	f := newBackendTest(t)
-	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+	registerTestDataset(t, f.ctx, f.first.store, "B", 22)
 	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
 		t.Errorf("issued pull against a lost source: %+v", req)
 		return PullResult{DefinitiveFailure: true}, nil
 	}}
 	w, err := NewWorker(f.second.store, Config{
-		Binding: f.first.binding, Assessment: testAssessment("A", "B"),
+		Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit,
 		Providers: []Provider{
 			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
 			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
@@ -318,6 +318,7 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	cfg := Config{
 		Binding:    binding,
 		Assessment: testAssessment("A"),
+		AuditBatch: matchBatchAudit,
 		Providers:  []Provider{{ID: "A", Payee: testProviderPayee("A"), Operations: operations}},
 	}
 	worker, err := NewWorker(first, cfg)

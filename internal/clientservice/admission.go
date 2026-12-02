@@ -92,6 +92,13 @@ func (s *Store) LookupAcceptance(ctx context.Context, a Acceptance) (Admission, 
 }
 
 func (s *Store) lookupAcceptance(ctx context.Context, a Acceptance) (Admission, error) {
+	bound, err := s.deploymentBound(ctx, Deployment{ChainID: a.AddNonce.ChainID, FWSS: a.FWSS})
+	if err != nil {
+		return Admission{}, err
+	}
+	if !bound {
+		return Admission{}, ErrConflict
+	}
 	saved, err := s.findByNonce(ctx, a.AddNonce)
 	if err != nil {
 		return Admission{}, err
@@ -174,11 +181,8 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			createNonce = &a.CreateNonce.Nonce
 		}
 		insert := admission.CreateAdmissionParams{
-			Client:  a.Client,
-			ChainID: a.AddNonce.ChainID, Fwss: a.FWSS, Payer: a.AddNonce.Payer,
-			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce,
-			ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID, ClientDatasetRef: datasetRef,
-			Binding: a.Binding, EntryCount: int32(len(a.Entries)), Payee: a.Payee,
+			Client: a.Client, ChainID: a.AddNonce.ChainID, ClientDatasetRef: datasetRef,
+			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce, Binding: a.Binding,
 		}
 		admissionID, err = q.CreateAdmission(ctx, insert)
 		if err != nil {
@@ -302,15 +306,12 @@ func (s *Store) statusByHash(ctx context.Context, deployment Deployment, hash st
 	if err != nil {
 		return AdmissionStatus{}, ErrNotFound
 	}
-	request, err := s.transactions.RequestByHash(ctx, deployment.ChainID, hash)
+	row, err := s.q.StatusAdmission(ctx, admission.StatusAdmissionParams{Hash: hash,
+		ChainID: deployment.ChainID, Fwss: deployment.FWSS})
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
 	}
-	if request.CallerModule != txmanager.CallerClient {
-		return AdmissionStatus{}, ErrNotFound
-	}
-	row, err := s.q.StatusAdmission(ctx, admission.StatusAdmissionParams{ID: request.ID,
-		ChainID: deployment.ChainID, Fwss: deployment.FWSS})
+	request, err := s.transactions.GetRequest(ctx, row.ID)
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
 	}

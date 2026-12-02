@@ -1,6 +1,14 @@
+-- name: SaveBackendBinding :exec
+INSERT INTO storage_backend_binding (chain_id, payer)
+SELECT n.chain_id, sqlc.arg(payer)::text FROM chain_networks n
+WHERE n.chain_id = sqlc.arg(chain_id)::bigint AND n.fwss = sqlc.arg(fwss)::text
+    AND n.verifier = sqlc.arg(verifier)::text AND n.filecoin_pay = sqlc.arg(filecoin_pay)::text
+ON CONFLICT DO NOTHING;
+
 -- name: VerifyBinding :one
-SELECT chain_id, fwss, verifier, filecoin_pay, payer
-FROM storage_backend_binding WHERE singleton;
+SELECT n.chain_id, n.fwss, n.verifier, n.filecoin_pay, pin.payer
+FROM storage_backend_binding pin JOIN chain_networks n USING (chain_id)
+WHERE pin.singleton;
 
 -- name: ScheduleProtectionWork :exec
 INSERT INTO piece_work (piece_cid, required_profile, plan_after)

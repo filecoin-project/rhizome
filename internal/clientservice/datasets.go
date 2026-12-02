@@ -45,7 +45,11 @@ func currentDataset(ctx context.Context, q *admission.Queries, chainID int64, id
 // evidence for it, including an observation made before outcome publication.
 func (s *Store) TrackedCreation(ctx context.Context, deployment Deployment, client, payer string, clientID uint256.Int,
 	view evm.View, chain admissionChain) (pgtype.UUID, *evm.Inclusion, string, error) {
-	payer, err := hexWord(payer, 40)
+	deployment, err := deployment.normalize()
+	if err != nil {
+		return pgtype.UUID{}, nil, "", err
+	}
+	payer, err = hexWord(payer, 40)
 	if err != nil {
 		return pgtype.UUID{}, nil, "", err
 	}

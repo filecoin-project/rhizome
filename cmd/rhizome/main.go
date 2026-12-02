@@ -109,9 +109,6 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err := storageDB.VerifyBinding(startup, backendBinding); err != nil {
 		return diagnostic("backend binding does not match the database", err)
 	}
-	if err := chainevidence.VerifyDeployment(startup, pool, backendDeployment); err != nil {
-		return diagnostic("deployment does not match the database", err)
-	}
 	if operator {
 		return runDatasetOperator(startup, pool, storageDB, cfg, command, args)
 	}

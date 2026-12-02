@@ -253,9 +253,9 @@ func TestProofReceiptConsumesNonceWithoutSuccessOnReplacementCreation(t *testing
 				t.Fatalf("receipt did not preserve inclusion separately from effect: %+v, %v", got, err)
 			}
 			if !tt.wantEffect {
-				plan, err := a.Plan(t.Context(), creation, nil)
-				if err != nil || plan.Action != nil {
-					t.Fatalf("planned on unrelated creation: %+v, %v", plan, err)
+				action, err := a.Plan(t.Context(), creation, nil)
+				if err != nil || action != nil {
+					t.Fatalf("planned on unrelated creation: %+v, %v", action, err)
 				}
 			}
 		})

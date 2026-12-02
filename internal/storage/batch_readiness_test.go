@@ -26,10 +26,10 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	if err := writer.begin(ctx, func(tx pgx.Tx) error { return writer.InstallBinding(ctx, tx, binding) }); err != nil {
 		t.Fatal(err)
 	}
-	registerTestDataset(t, ctx, writer, binding, "A", 21)
+	registerTestDataset(t, ctx, writer, "A", 21)
 	sp := &protectionSP{id: "A", dataset: 21}
 	w, err := NewWorker(freezer, Config{
-		Binding: binding, Assessment: testAssessment("A"),
+		Binding: binding, Assessment: testAssessment("A"), AuditBatch: matchBatchAudit,
 		Providers: []Provider{{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp}},
 	})
 	if err != nil {
@@ -151,7 +151,6 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.advance(w, batch)
-	f.advance(w, batch)
 	if len(sp.adds) != 1 || sp.adds[0].ID != batch || len(sp.adds[0].PieceCIDs) != 1 || sp.adds[0].PieceCIDs[0] != want.String() {
 		t.Fatalf("withdrawal after freeze changed the submitted batch: %+v", sp.adds)
 	}
@@ -172,7 +171,6 @@ func TestPostgresBackendRechecksStagedSourceAfterLock(t *testing.T) {
 			var batch string
 			if phase == "first issue" {
 				batch = f.newBatch()
-				f.advance(f.first, batch) // Persist the signed request without issue.
 				claim := f.claim(batch)
 				run = func() error { return f.first.advanceBackend(ctx, claim) }
 			}

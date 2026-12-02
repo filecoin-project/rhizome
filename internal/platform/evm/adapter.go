@@ -25,11 +25,12 @@ var (
 )
 
 type Config struct {
-	ChainID  int64
-	Verifier common.Address
-	FWSS     common.Address
-	Sender   common.Address
-	Payee    common.Address
+	ChainID           int64
+	Verifier          common.Address
+	FWSS              common.Address
+	Sender            common.Address
+	Payee             common.Address
+	TrustFinalizedTag bool // Enable only for RPCs that expose consensus finality.
 }
 
 // RPC is the ethclient subset used by the adapter. Client exposes the RPC block

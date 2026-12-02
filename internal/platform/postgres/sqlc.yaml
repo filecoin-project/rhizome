@@ -31,7 +31,7 @@ overrides:
         go_type: *nullable_uint256
 sql:
   - engine: postgresql
-    schema: schema.sql
+    schema: [networks.sql, schema.sql]
     queries: ../../clientservice/internal/admission
     gen:
       go:
@@ -40,7 +40,7 @@ sql:
         sql_package: pgx/v5
         omit_unused_structs: true
   - engine: postgresql
-    schema: schema.sql
+    schema: [networks.sql, schema.sql]
     queries: ../../txmanager/internal/transactions
     gen:
       go:
@@ -49,7 +49,7 @@ sql:
         sql_package: pgx/v5
         omit_unused_structs: true
   - engine: postgresql
-    schema: schema.sql
+    schema: [networks.sql, schema.sql]
     queries: ../../proving/internal/proofsql
     gen:
       go:
@@ -58,7 +58,7 @@ sql:
         sql_package: pgx/v5
         omit_unused_structs: true
   - engine: postgresql
-    schema: schema.sql
+    schema: [networks.sql, schema.sql]
     queries: ../../txmanager/internal/sender
     gen:
       go:
@@ -68,8 +68,8 @@ sql:
         omit_unused_structs: true
   - engine: postgresql
     schema:
-      - schema.sql
       - networks.sql
+      - schema.sql
       - storage.sql
     queries: ../../storage/internal/storagesql
     gen:
@@ -79,9 +79,7 @@ sql:
         sql_package: pgx/v5
         omit_unused_structs: true
   - engine: postgresql
-    schema:
-      - schema.sql
-      - networks.sql
+    schema: networks.sql
     queries: ../evm/chainevidence/internal/chainsql
     gen:
       go:

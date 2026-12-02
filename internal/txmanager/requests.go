@@ -65,7 +65,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	}
 	if caller == CallerClient {
 		bound, err := q.ClientAdmissionBound(ctx, transactions.ClientAdmissionBoundParams{
-			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake,
+			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, IsAppend: appendPin != nil,
 		})
 		if err != nil {
 			return err
@@ -89,11 +89,12 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 		return err
 	}
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, WakeKey: wake,
-		ChainID: call.ChainID, Fwss: fwss, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
+		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	if appendPin != nil {
 		signed, err := q.TrackedCreationSigned(ctx, transactions.TrackedCreationSignedParams{
 			ID: appendPin.Creation.RequestID, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, Sender: call.Sender, Target: call.Target,
+			ClientDatasetID: appendPin.ClientDatasetID, Payer: strings.ToLower(appendPin.Payer.Hex()), Payee: strings.ToLower(appendPin.Payee.Hex()),
 		})
 		if err != nil {
 			return err
@@ -104,9 +105,6 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 		args.AppendCreationRequestID = appendPin.Creation.RequestID
 		args.AppendCreationBlock = &appendPin.Creation.Block.BlockNumber
 		args.AppendCreationHash = pgtype.Text{String: appendPin.Creation.Block.BlockHash.Hex(), Valid: true}
-		args.AppendClientDatasetID = &appendPin.ClientDatasetID
-		args.AppendPayer = pgtype.Text{String: strings.ToLower(appendPin.Payer.Hex()), Valid: true}
-		args.AppendPayee = pgtype.Text{String: strings.ToLower(appendPin.Payee.Hex()), Valid: true}
 	}
 	count, err := q.Enqueue(ctx, args)
 	if err == nil && count == 0 {
@@ -223,8 +221,12 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
+	creation, err := readAppendCreation(&row)
+	if err != nil {
+		return Request{}, err
+	}
 	req := Request{CallerModule: row.CallerModule, ID: row.ID, Outcome: readOutcome(row),
-		Call: readCall(row), AppendCreation: readAppendCreation(&row)}
+		Call: readCall(row), AppendCreation: creation}
 	if row.SignedHash.Valid {
 		req.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
@@ -249,7 +251,7 @@ func readOutcome(row transactions.ReadRequestRow) Outcome {
 	if !row.BlockHash.Valid {
 		return o
 	}
-	if row.ValidatedBranch.Int64 != row.Branch {
+	if !row.ReceiptFinalized && row.ValidatedBranch.Int64 != row.Branch {
 		return Outcome{RevalidationRequired: true}
 	}
 	o.Canceled = row.State == "canceled"

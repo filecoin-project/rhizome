@@ -3,6 +3,7 @@ package txmanager
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -70,22 +71,23 @@ func (s *Store) ResolveCreation(ctx context.Context, id pgtype.UUID, view evm.Vi
 	return inclusion, nil
 }
 
-func readAppendBlock(row *transactions.ReadRequestRow) evm.View {
-	return evm.View{BlockHash: common.HexToHash(row.AppendCreationHash.String), BlockNumber: *row.AppendCreationBlock}
+func readAppendCreation(row *transactions.ReadRequestRow) (*AppendCreation, error) {
+	if row.CallerModule != CallerClient || row.ExpectedDatasetID == nil {
+		return nil, nil
+	}
+	if !row.AppendCreationRequestID.Valid || row.AppendCreationBlock == nil ||
+		!row.AppendCreationHash.Valid || !row.AppendDatasetBound {
+		return nil, fmt.Errorf("%w: append request %s lacks its original creation or dataset binding", ErrInvalid, row.ID.String())
+	}
+	return &AppendCreation{RequestID: row.AppendCreationRequestID,
+		Block: evm.View{BlockHash: common.HexToHash(row.AppendCreationHash.String), BlockNumber: *row.AppendCreationBlock}}, nil
 }
 
-func readAppendCreation(row *transactions.ReadRequestRow) *AppendCreation {
-	if !row.AppendCreationRequestID.Valid {
-		return nil
+func appendBinding(row *transactions.ReadRequestRow) (*evm.AppendBinding, error) {
+	creation, err := readAppendCreation(row)
+	if err != nil || creation == nil {
+		return nil, err
 	}
-	return &AppendCreation{RequestID: row.AppendCreationRequestID, Block: readAppendBlock(row)}
-}
-
-func appendBinding(row *transactions.ReadRequestRow) *evm.AppendBinding {
-	if !row.AppendCreationRequestID.Valid {
-		return nil
-	}
-	return &evm.AppendBinding{DatasetID: *row.ExpectedDatasetID, ClientDatasetID: *row.AppendClientDatasetID,
-		Payer: common.HexToAddress(row.AppendPayer.String), Payee: common.HexToAddress(row.AppendPayee.String),
-		Creation: readAppendBlock(row)}
+	return &evm.AppendBinding{DatasetID: *row.ExpectedDatasetID, ClientDatasetID: row.AppendClientDatasetID,
+		Payer: common.HexToAddress(row.AppendPayer), Payee: common.HexToAddress(row.AppendPayee), Creation: creation.Block}, nil
 }

@@ -26,32 +26,28 @@ func NewOperations(commit *commitment.Client, staging *staging.Client, retrieval
 
 func (p Operations) Prepare(ctx context.Context, intent storage.Intent) ([]byte, error) {
 	op, err := p.commit.PrepareAdd(ctx, backendInclusion(intent.Creation), intent.Nonce, intent.PieceCIDs)
+	if errors.Is(err, commitment.ErrDatasetCreationLost) {
+		return nil, storage.ErrDatasetCreationLost
+	}
 	if err != nil {
-		return nil, commitmentError(err)
+		return nil, err
 	}
 	return json.Marshal(op)
 }
 
-func (p Operations) Submit(ctx context.Context, request []byte, creation *storage.Inclusion) (string, error) {
+func (p Operations) Submit(ctx context.Context, request []byte) (string, error) {
 	var op commitment.Operation
 	if err := json.Unmarshal(request, &op); err != nil {
 		return "", err
 	}
-	hash, err := p.commit.Submit(ctx, op, backendInclusion(creation))
+	hash, err := p.commit.Submit(ctx, op)
 	if err != nil {
-		return "", commitmentError(err)
+		return "", err
 	}
 	return hash.Hex(), nil
 }
 
-func commitmentError(err error) error {
-	if errors.Is(err, commitment.ErrDatasetCreationLost) {
-		return storage.ErrDatasetCreationLost
-	}
-	return err
-}
-
-func (p Operations) Observe(ctx context.Context, request []byte, originalHash string, creation, previous *storage.Inclusion) (storage.Observation, error) {
+func (p Operations) Observe(ctx context.Context, request []byte, originalHash string) (storage.Observation, error) {
 	if originalHash == "" {
 		return storage.Observation{}, nil
 	}
@@ -66,19 +62,12 @@ func (p Operations) Observe(ctx context.Context, request []byte, originalHash st
 	if err := json.Unmarshal(request, &op); err != nil {
 		return storage.Observation{}, err
 	}
-	result, err := p.commit.Observe(ctx, op, hash, backendInclusion(creation), backendInclusion(previous))
-	observed := storage.Observation{Failed: result.Failed, Orphaned: result.Orphaned}
-	if inclusion := result.Inclusion; inclusion != nil {
-		observed.Inclusion = &storage.Inclusion{
-			TxHash: inclusion.TxHash.Hex(), BlockNumber: inclusion.BlockNumber,
-			DataSetID: inclusion.DataSetID, ClientDataSetID: inclusion.ClientDataSetID,
-			PieceIDs: inclusion.PieceIDs, Success: inclusion.Success, Finalized: inclusion.Finalized,
-		}
-		if inclusion.BlockHash != (common.Hash{}) {
-			observed.Inclusion.BlockHash = inclusion.BlockHash.Hex()
-		}
+	result, err := p.commit.Observe(ctx, op, hash)
+	observed := storage.Observation{Failed: result.Failed, FirstID: result.FirstID}
+	if result.TxHash != (common.Hash{}) {
+		observed.TxHash = result.TxHash.Hex()
 	}
-	return observed, commitmentError(err)
+	return observed, err
 }
 
 func backendInclusion(i *storage.Inclusion) *commitment.Inclusion {
@@ -87,7 +76,7 @@ func backendInclusion(i *storage.Inclusion) *commitment.Inclusion {
 	}
 	return &commitment.Inclusion{
 		TxHash: common.HexToHash(i.TxHash), BlockHash: common.HexToHash(i.BlockHash), BlockNumber: i.BlockNumber,
-		DataSetID: i.DataSetID, ClientDataSetID: i.ClientDataSetID, PieceIDs: i.PieceIDs,
+		DataSetID: i.DataSetID, ClientDataSetID: i.ClientDataSetID,
 		Success: i.Success, Finalized: i.Finalized,
 	}
 }

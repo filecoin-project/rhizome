@@ -85,31 +85,28 @@ func (c *Client) Close() {
 // Operation freezes the exact AddPieces request and its expected status
 // identity. Persist it before allowing the request to escape.
 type Operation struct {
-	DataSetID, Nonce uint64
-	ClientDataSetID uint256.Int
-	PieceCount      int
-	Body            []byte
+	DataSetID  uint64
+	PieceCount int
+	Body       []byte
 }
 
-// Inclusion is a successful Curio outcome with a canonical block reference.
-// A registered dataset's creation also has the required confirmation depth.
+// Inclusion describes a registered dataset creation.
 type Inclusion struct {
 	TxHash, BlockHash      common.Hash
 	BlockNumber, DataSetID uint64
-	ClientDataSetID       uint256.Int
-	PieceIDs              []uint64
-	Success, Finalized    bool
+	ClientDataSetID        uint256.Int
+	Success, Finalized     bool
 }
 
 type Observation struct {
-	Inclusion *Inclusion
-	Failed    bool // This local attempt ended without usable confirmation.
-	Orphaned  bool // The previously accepted outcome is no longer valid.
+	TxHash  common.Hash
+	FirstID uint64
+	Failed  bool
 }
 
 func (i *Inclusion) isRegisteredCreation() bool {
 	return i != nil && i.Success && i.Finalized && i.DataSetID != 0 &&
-		len(i.PieceIDs) == 0 && i.TxHash != (common.Hash{}) && i.BlockHash != (common.Hash{})
+		i.TxHash != (common.Hash{}) && i.BlockHash != (common.Hash{})
 }
 
 var ErrDatasetNotReady = errors.New("backend dataset creation is not confirmed, canonical, and finalized")
@@ -168,8 +165,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	if err != nil {
 		return Operation{}, err
 	}
-	return Operation{DataSetID: dataset.DataSetID, ClientDataSetID: dataset.ClientDataSetID, Nonce: nonce,
-		PieceCount: len(pieceCIDs), Body: body}, nil
+	return Operation{DataSetID: dataset.DataSetID, PieceCount: len(pieceCIDs), Body: body}, nil
 }
 
 func uintBig(n uint64) *big.Int { return new(big.Int).SetUint64(n) }

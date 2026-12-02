@@ -227,6 +227,11 @@ def restore_chain(stack, work, rpc, node_argv, archive, genesis):
     proc = start_node(stack, work, rpc, node_argv, 'fvm-anvil', config,
                       '--state', archive, '--block-time', '1', '--accounts', len(accounts),
                       '--mnemonic', wallet['mnemonic'], '--derivation-path', wallet['derivation_path'])
+    # Restoring an older archive also restores its simulated clock.
+    latest = rpc(RPC, 'eth_getBlockByNumber', ['latest', False])
+    now = int(time.time())
+    if int(latest['timestamp'], 16) < now - 2:
+        rpc(RPC, 'evm_mine', [{'timestamp': now}])
     restored = json.loads(config.read_text())
     keys = restored['private_keys']
     if len(keys) != len(accounts) or [a.lower() for a in restored['available_accounts']] != [a.lower() for a in accounts]:

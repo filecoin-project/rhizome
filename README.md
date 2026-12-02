@@ -70,6 +70,8 @@ The database URL file contains the PostgreSQL connection URL. The grant seed fil
 
 Keep the same client deployment configuration on every instance sharing the database. Retain old deployments and their account bindings while uploads, admissions, proving or transactions still refer to them; configuration changes must not strand their recovery.
 
+Enable `trust_finalized_tag: true` on a client deployment only if its EVM RPC implements consensus finality for `eth_getBlockByNumber("finalized")`. Otherwise Rhizome keeps rechecking receipts. Leave it off for the pinned fvm-anvil, which treats `finalized` as `latest`.
+
 Use SDK create-and-add to create a Client dataset through Rhizome, then append through the same deployment route. Rhizome does not adopt datasets created outside the service.
 
 Provider `base_url` must be an HTTPS origin. Rhizome derives PDP at the origin, retrieval at `/public/`, upload at `/tus`, refresh at `/pdp/staging/refresh`, pull at `/pdp/pulls`, and pull status at `/pdp/pulls/status`. These integration paths are a proposed contract, **not verified upstream Curio behavior**; the pinned Curio does not implement the required integration. The service does not use a HEAD-only acceptance fallback. Set `registry_id` to the provider's numeric ID in the backend chain's Service Provider Registry; `id` is Rhizome's local provider name. Enable `approved` or `endorsed` for placement eligibility; every provider requires `max_size` between 127 and 65536 bytes, and approved upload requires explicit `allow_approved_upload`.
@@ -113,7 +115,7 @@ bash dev/smoke.sh "$HOME/rhizome-smoke"
 
 `--chain-only` deploys the contracts, registers and funds the test accounts, and exports the resulting fvm-anvil state. Each `--state-dir` run restores that baseline into a new stack with fresh databases and piece storage, provisions two datasets through each running Skiff provider, and registers them before starting Rhizome. Recreate a checkpoint from the old three-provider harness with `--chain-only`.
 
-The normal smoke checks three distinct providers per piece, registered-dataset rotation on shared providers, direct retrieval, and proofs. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
+The normal smoke checks three distinct providers per piece, registered-dataset rotation on shared providers, backend FWSS nonce audits, direct retrieval, and proofs. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
 
 Use a filesystem with at least 64 GiB free for the run directory: Skiff's allocator checks capacity for a full sector even though the fixture writes only small pieces.
 
@@ -135,7 +137,7 @@ After changing the schema or named SQL queries (which live with their owners), r
 
 The existing client-facing prover still derives proof witnesses locally from public test pieces of at most 64 KiB. It is not the production witness client. Full-size proving and measured deadline behavior remain separate deployment gates. Transaction management sends both client AddPieces and proof transactions; Proving still owns proof validity and deadlines. The private `/devnet/fulfillment` endpoint reports the prover's receipts only.
 
-Use a dedicated MSP sender for each transaction lane. A backend receipt and Curio tracking are separate evidence: Rhizome reconciles the saved authorization and does not recreate provider-local tracking. Ordinary client AddPieces transactions do not yet have fee replacement.
+Use a dedicated MSP sender for each transaction lane. Curio reports backend assignments; Rhizome checks their FWSS nonces separately and never reconstructs a missing provider status handle. Ordinary client AddPieces transactions do not yet have fee replacement.
 
 ## Refresh Ethereum bindings
 

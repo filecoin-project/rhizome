@@ -99,6 +99,9 @@ func TestPostgresRepeatedPreflightCreatesDistinctUploads(t *testing.T) {
 			t.Fatalf("upload visible outside its client and deployment scope %+v: %v", scope, err)
 		}
 	}
+	unregistered := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
+	_, err := one.CreateDeploymentUpload(ctx, unregistered, "alice", "provider-A", constraints)
+	requireError(t, err, ErrNotFound)
 }
 
 func acceptance(upload Upload, nonce string, pieces ...string) Acceptance {
@@ -317,6 +320,12 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	foreignChain := must(two.CreateDeploymentUpload(ctx, otherChain, "alice", "provider-A", constraints))(t)
 	wrongSource := withCreate(acceptance(upload, "13"), uint256.FromUint64(14))
 	for _, source := range []Upload{bob, foreignChain} {
+		_, err := one.pool.Exec(ctx, `UPDATE client_entries SET upload_id = $1::text::uuid WHERE admission_id = $2::text::uuid`,
+			source.ID, accepted.ID)
+		var violation *pgconn.PgError
+		if !errors.As(err, &violation) || violation.ConstraintName != "entries_upload_fk" {
+			t.Fatalf("out-of-scope upload %s did not violate the entry upload FK: %v", source.ID, err)
+		}
 		wrongSource.Entries[1].UploadID = source.ID
 		if _, err := one.Accept(ctx, wrongSource); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("accepted out-of-scope upload %s: %v", source.ID, err)
@@ -432,6 +441,9 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if _, err := reader.LookupAcceptance(ctx, changed); !errors.Is(err, ErrConflict) {
 			t.Fatalf("replay with changed FWSS address: got %v, want conflict", err)
 		}
+		if _, err := writer.Accept(ctx, changed); !errors.Is(err, ErrConflict) {
+			t.Fatalf("accepted replay with changed FWSS address: %v", err)
+		}
 		admissions[i] = op
 	}
 	if admissions[0].ID == admissions[1].ID {
@@ -450,6 +462,9 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t)
 	if _, err := reader.DeploymentStatusByHash(ctx, otherChain, hash); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("status visible through another chain: %v", err)
+	}
+	if _, err := reader.DeploymentStatusByHash(ctx, Deployment{ChainID: testDeployment.ChainID, FWSS: unregisteredFWSS}, hash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("status visible through another FWSS address: %v", err)
 	}
 	assertDemand := func(firstChainEntries int) {
 		t.Helper()
@@ -474,10 +489,6 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	}
 	requireError(t, writer.transactions.ClearReceipt(ctx, recheck, 0), nil)
 	assertDemand(2)
-	_, err = writer.pool.Exec(ctx, `UPDATE client_entries SET fwss = $1 WHERE admission_id = $2::uuid`, unregisteredFWSS, admissions[0].ID)
-	if err == nil {
-		t.Fatal("database allowed an entry to cross deployment bindings")
-	}
 	required := must(reader.RequiredDeployments(ctx))(t)
 	for _, d := range deployments {
 		if !slices.Contains(required, RequiredDeployment{Deployment: d, Client: "alice", Payee: "0x" + strings.Repeat("e", 40)}) {

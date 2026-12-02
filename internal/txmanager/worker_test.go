@@ -20,6 +20,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
@@ -248,7 +249,8 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	initialWork := newTxStore(pools[0])
 	reader := admissionsForTest(pools[0], initialWork)
-	input := acceptance(scopedUploads(t, ctx, reader), 81)
+	uploads := scopedUploads(t, ctx, reader)
+	input := acceptance(uploads, 81)
 	admission := must(reader.Accept(ctx, input))(t)
 	scope := evm.Config{
 		ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
@@ -365,6 +367,62 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	makeDue()
 	reconcile(recovery, "canonical")
 	assertCurrent(&reincluded, reincluded.PieceIDs)
+
+	// Finality changes only the recheck schedule, never the published
+	// outcome, original hash, or reserved nonce.
+	chain.finalizedBlock = reincluded.BlockHash
+	makeDue()
+	reconcile(recovery, "canonical")
+	requireError(t, recovery.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
+
+	// A later provisional receipt on the same sender forks away after the
+	// first receipt finalized. It must not reopen that settled prefix.
+	later := must(reader.Accept(ctx, acceptance(uploads, 82)))(t)
+	next := must(initialWork.ClaimDue(ctx, time.Hour))(t)
+	if assigned := must(initialWork.ReserveNonce(ctx, next, nonce))(t); next.ID != later.ID || assigned != nonce+1 {
+		t.Fatalf("unexpected next request or nonce: %s, %d", next.ID, assigned)
+	}
+	laterSigned := txmanager.SignedTx{Hash: common.HexToHash("0x82").Hex(), Raw: []byte{0xab}}
+	requireError(t, initialWork.SaveSigned(ctx, next, laterSigned), nil)
+	laterBlock := common.HexToHash("0x102")
+	requireError(t, initialWork.RecordReceipt(ctx, next, txmanager.Receipt{TxHash: laterSigned.Hash,
+		BlockHash: laterBlock.Hex(), BlockNumber: 102}, 0), nil)
+	chain.canonical = func(number uint64, hash common.Hash) bool {
+		if number != 102 || hash != laterBlock {
+			t.Fatalf("fork rechecked block %d (%s), want only provisional block 102 (%s)", number, hash, laterBlock)
+		}
+		return false
+	}
+	reconcile(recovery, "canonical")
+	assertCurrent(&reincluded, reincluded.PieceIDs)
+
+	incarnation := must(reader.CurrentDataset(ctx, deployment.ChainID, admission.DatasetRef))(t)
+	if incarnation.CreationHash != reincluded.BlockHash.Hex() || incarnation.CreationTx != signed.Hash.Hex() {
+		t.Fatalf("finalized creation changed across the fork: %+v", incarnation)
+	}
+	var requestID pgtype.UUID
+	requireError(t, requestID.Scan(admission.ID), nil)
+	chain.want = []string{"ancestor"}
+	creation := must(initialWork.ResolveCreation(ctx, requestID, evm.View{
+		BlockNumber: reincluded.BlockNumber, BlockHash: reincluded.BlockHash,
+	}, chain))(t)
+	chain.requireDone()
+	if creation == nil || creation.BlockHash != reincluded.BlockHash {
+		t.Fatalf("finalized tracked creation was not applicable: %+v", creation)
+	}
+	chain.receipt = func(_ context.Context, hash common.Hash, _ []byte, _ uint256.Int) *evm.Inclusion {
+		if hash.Hex() != laterSigned.Hash {
+			t.Fatalf("fork looked up %s, want only later original hash %s", hash, laterSigned.Hash)
+		}
+		return nil
+	}
+	chain.broadcast = func(_ context.Context, raw []byte) error {
+		if !bytes.Equal(raw, laterSigned.Raw) {
+			t.Fatalf("fork changed the later request's original bytes: %x", raw)
+		}
+		return nil
+	}
+	reconcile(recovery, "receipt", "broadcast")
 }
 
 type takeoverChain struct {
@@ -372,6 +430,7 @@ type takeoverChain struct {
 	want                 []string
 	nonce                uint64
 	canonical            func(uint64, common.Hash) bool
+	finalizedBlock       common.Hash
 	sign                 func(uint64, []byte, uint256.Int, uint64) evm.Signed
 	broadcast            func(context.Context, []byte) error
 	receipt              func(context.Context, common.Hash, []byte, uint256.Int) *evm.Inclusion
@@ -395,9 +454,15 @@ func (c *takeoverChain) requireDone() {
 	}
 }
 
-func (c *takeoverChain) Canonical(_ context.Context, number uint64, hash common.Hash) (bool, error) {
+func (c *takeoverChain) RecheckReceiptBlock(_ context.Context, number uint64, hash common.Hash) (bool, bool, error) {
 	c.step("canonical")
-	return c.canonical(number, hash), nil
+	canonical := c.canonical(number, hash)
+	return canonical, canonical && hash == c.finalizedBlock, nil
+}
+
+func (c *takeoverChain) IsAncestor(_ context.Context, view, ancestor evm.View) (bool, error) {
+	c.step("ancestor")
+	return view == ancestor, nil
 }
 
 func (c *takeoverChain) SenderNonce(context.Context) (uint64, error) {
@@ -517,6 +582,9 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	status := must(admissions.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 	if status.Success == nil || *status.Success || len(status.PieceIDs) != 0 {
 		t.Fatalf("reused verifier ID incorrectly produced accepted memberships: %+v", status)
+	}
+	if status.Create || status.DatasetID == nil || *status.DatasetID != *input.DatasetID || status.PieceCount != len(input.Entries) {
+		t.Fatalf("failed append lost its accepted target or ordered entry count: %+v", status)
 	}
 }
 

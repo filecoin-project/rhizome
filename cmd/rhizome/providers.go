@@ -10,6 +10,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/commitment"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/backendaudit"
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerrpc"
 	"github.com/filecoin-project/rhizome/internal/provider"
@@ -27,6 +28,13 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			closers[i]()
 		}
 	}
+	audit, err := backendaudit.Open(ctx, cfg.backend.RPCURL, binding.ChainID,
+		common.HexToAddress(binding.FWSS), common.HexToAddress(binding.Payer), common.HexToAddress(binding.Verifier), cfg.backend.CreationDepth)
+	if err != nil {
+		return back, client, closeAll, diagnostic("could not open backend nonce auditor", err)
+	}
+	closers = append(closers, audit.Close)
+	back.AuditBatch = audit.Read
 	grant, err := loadGrantSigner(cfg)
 	if err != nil {
 		return back, client, closeAll, err

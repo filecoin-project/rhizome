@@ -121,6 +121,24 @@ func TestDeploymentRegistryIsImmutable(t *testing.T) {
 	d := chainevidence.Deployment{ChainID: 314, Verifier: common.HexToAddress("0x1"),
 		FilecoinPay: common.HexToAddress("0x2"), FWSS: common.HexToAddress("0x3")}
 	testdb.Deployments(t, ctx, pool, d, d)
+	other := d
+	other.ChainID++
+	testdb.Deployments(t, ctx, pool, other)
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := chainevidence.LockBasis(ctx, tx, d.ChainID); err != nil {
+			return err
+		}
+		return chainevidence.AdvanceBasis(ctx, tx, d.ChainID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	testdb.Deployments(t, ctx, pool, d) // A repeat install preserves the current fork counter.
+	for _, scope := range []struct{ chain, branch int64 }{{d.ChainID, 2}, {other.ChainID, 1}} {
+		var branch int64
+		if err := pool.QueryRow(ctx, `SELECT branch FROM chain_networks WHERE chain_id = $1`, scope.chain).Scan(&branch); err != nil || branch != scope.branch {
+			t.Fatalf("chain %d branch = %d, %v; want %d", scope.chain, branch, err, scope.branch)
+		}
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -145,6 +163,7 @@ func TestDeploymentRegistryIsImmutable(t *testing.T) {
 	}
 	for _, query := range []string{
 		`UPDATE chain_networks SET fwss = 'changed' WHERE chain_id = 314`,
+		`UPDATE chain_networks SET branch = 3, verifier = 'changed' WHERE chain_id = 314`,
 		`DELETE FROM chain_networks WHERE chain_id = 314`,
 	} {
 		_, err := pool.Exec(ctx, query)
@@ -178,9 +197,11 @@ func TestBackendBindingIsPinned(t *testing.T) {
 
 	wrongContracts := binding
 	wrongContracts.FWSS = wrongContracts.Verifier
-	var fkErr *pgconn.PgError
-	if err := install(wrongContracts); !errors.As(err, &fkErr) || fkErr.Code != "23503" {
-		t.Fatalf("want foreign key violation for backend contracts outside the chain pin, got %v", err)
+	if err := install(wrongContracts); err == nil {
+		t.Fatal("installed a backend with contracts outside the chain pin")
+	}
+	if err := reader.VerifyBinding(ctx, binding); err == nil {
+		t.Fatal("failed installation left a backend pin")
 	}
 	if err := install(binding); err != nil {
 		t.Fatal(err)

@@ -44,30 +44,32 @@ func (q *Queries) CurrentDataset(ctx context.Context, arg CurrentDatasetParams) 
 }
 
 const insertDataset = `-- name: InsertDataset :one
-INSERT INTO client_datasets (chain_id, fwss, payer, payee, client_dataset_id, required_profile)
-VALUES ($1::bigint, $2::text, $3::text, $4::text,
-        $5::"numeric", $6::text)
+INSERT INTO client_datasets (chain_id, payer, payee, client_dataset_id, required_profile)
+SELECT n.chain_id, $1::text, $2::text,
+       $3::"numeric", $4::text
+FROM chain_networks n
+WHERE n.chain_id = $5::bigint AND n.fwss = $6::text
 ON CONFLICT (chain_id, payer, client_dataset_id) DO NOTHING
 RETURNING id
 `
 
 type InsertDatasetParams struct {
-	ChainID         int64
-	Fwss            string
 	Payer           string
 	Payee           string
 	ClientDatasetID uint256.Int
 	RequiredProfile string
+	ChainID         int64
+	Fwss            string
 }
 
 func (q *Queries) InsertDataset(ctx context.Context, arg InsertDatasetParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, insertDataset,
-		arg.ChainID,
-		arg.Fwss,
 		arg.Payer,
 		arg.Payee,
 		arg.ClientDatasetID,
 		arg.RequiredProfile,
+		arg.ChainID,
+		arg.Fwss,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
@@ -95,10 +97,11 @@ func (q *Queries) LockDataset(ctx context.Context, arg LockDatasetParams) (pgtyp
 const lockDatasetForAppend = `-- name: LockDatasetForAppend :one
 SELECT d.id
 FROM client_datasets d
-JOIN client_admissions a ON a.client_dataset_ref = d.id AND a.create_nonce IS NOT NULL
+JOIN chain_networks n ON n.chain_id = d.chain_id
+JOIN client_admissions a ON (a.client_dataset_ref, a.chain_id) = (d.id, d.chain_id) AND a.create_nonce IS NOT NULL
 WHERE d.chain_id = $1::bigint AND d.payer = $2::text
   AND d.client_dataset_id = $3::"numeric"
-  AND d.fwss = $4::text AND d.payee = $5::text
+  AND n.fwss = $4::text AND d.payee = $5::text
   AND d.required_profile = $6::text AND a.client = $7::text
   AND a.id = $8::uuid
 FOR NO KEY UPDATE OF d
@@ -134,10 +137,11 @@ func (q *Queries) LockDatasetForAppend(ctx context.Context, arg LockDatasetForAp
 const managedCreation = `-- name: ManagedCreation :one
 SELECT a.id AS creation_request_id, d.required_profile
 FROM client_datasets d
-JOIN client_admissions a ON a.client_dataset_ref = d.id AND a.create_nonce IS NOT NULL
+JOIN chain_networks n ON n.chain_id = d.chain_id
+JOIN client_admissions a ON (a.client_dataset_ref, a.chain_id) = (d.id, d.chain_id) AND a.create_nonce IS NOT NULL
 WHERE d.chain_id = $1::bigint AND d.payer = $2::text
   AND d.client_dataset_id = $3::"numeric"
-  AND d.fwss = $4::text AND a.client = $5::text
+  AND n.fwss = $4::text AND a.client = $5::text
 `
 
 type ManagedCreationParams struct {

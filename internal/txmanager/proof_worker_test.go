@@ -30,11 +30,14 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 	call := txmanager.Call{ChainID: deployment.ChainID, Sender: "0x0000000000000000000000000000000000000001",
 		Target: "0x" + strings.Repeat("d", 40), Value: uint256.FromUint64(9), GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `INSERT INTO client_datasets
-			(chain_id, fwss, payer, payee, client_dataset_id, required_profile)
-			VALUES ($1,$2,'test-payer','test-payee',21,'standard')
-			ON CONFLICT (chain_id,payer,client_dataset_id) DO UPDATE SET payee=excluded.payee RETURNING id`,
-			deployment.ChainID, deployment.FWSS).Scan(&wake); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO client_datasets
+			(chain_id, payer, payee, client_dataset_id, required_profile)
+			VALUES ($1,'test-payer','test-payee',21,'standard')
+			ON CONFLICT (chain_id,payer,client_dataset_id) DO NOTHING`, deployment.ChainID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT id FROM client_datasets
+			WHERE chain_id = $1 AND payer = 'test-payer' AND client_dataset_id = 21`, deployment.ChainID).Scan(&wake); err != nil {
 			return err
 		}
 		if err := proving.RegisterDataset(ctx, tx, wake, deployment.ChainID); err != nil {

@@ -7,11 +7,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// EnsureBasis registers the configured chain's shared fork token.
-func EnsureBasis(ctx context.Context, tx pgx.Tx, chainID int64) error {
-	return chainsql.New(tx).EnsureBasis(ctx, chainID)
-}
-
 // ShareBasis locks the observed branch token before a chain-derived domain update.
 func ShareBasis(ctx context.Context, tx pgx.Tx, chainID int64) (int64, error) {
 	return chainsql.New(tx).ShareBasis(ctx, chainID)

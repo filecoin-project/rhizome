@@ -19,7 +19,7 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBackendTest(t)
-			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+			registerTestDataset(t, f.ctx, f.first.store, "B", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -32,7 +32,7 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 			destination := &protectionSP{id: "B", pulls: make(map[string]PullRequest)}
 			worker := func(store *Store, base string) *Worker {
 				t.Helper()
-				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), Providers: []Provider{
+				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit, Providers: []Provider{
 					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
 					{ID: "B", Payee: testProviderPayee("B"), RetrievalURL: "https://b.test/piece", Operations: destination},
 				}})
@@ -102,7 +102,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := newBackendTest(t)
-			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+			registerTestDataset(t, f.ctx, f.first.store, "B", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -115,7 +115,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 				return f.first.store.RecordStagedSources(f.ctx, tx, []StagedSource{{
 					PieceCID: f.piece, ProviderID: "B", AccessMode: PublicSource,
 					RetrievalURL: "https://b.test/piece/" + f.piece,
-					ObservedAt: now.Add(-2 * time.Hour), RetainedUntil: now.Add(-time.Hour),
+					ObservedAt:   now.Add(-2 * time.Hour), RetainedUntil: now.Add(-time.Hour),
 				}})
 			}); err != nil {
 				t.Fatal(err)
@@ -124,7 +124,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			destination := &routeRecoverySP{protectionSP: protectionSP{id: "B", dataset: 22}}
 			worker := func(store *Store, base string) *Worker {
 				t.Helper()
-				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), Providers: []Provider{
+				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit, Providers: []Provider{
 					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
 					{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
 				}})

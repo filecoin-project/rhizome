@@ -44,7 +44,7 @@ func TestVerifyRegistration(t *testing.T) {
 			}
 			if got.DataSetID != registrationDataset || got.ClientDataSetID != tc.id || got.ProviderID != registrationProvider ||
 				got.TxHash != f.txHash || got.BlockHash != f.creationHash || got.BlockNumber != registrationHeight ||
-				!got.Success || !got.Finalized || len(got.PieceIDs) != 0 || got.Payer != f.cfg.Payer || got.Payee != f.cfg.Payee || got.Profile != "standard" {
+				!got.Success || !got.Finalized || got.Payer != f.cfg.Payer || got.Payee != f.cfg.Payee || got.Profile != "standard" {
 				t.Fatalf("incorrect registration: %+v", got)
 			}
 		})

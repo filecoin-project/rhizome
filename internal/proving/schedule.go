@@ -17,37 +17,31 @@ func add(a, b uint64) uint64 {
 
 // nextAction selects work for the current round without reading chain state.
 // Activate and Advance still need finality before choosing the next challenge.
-func (s datasetState) nextAction(lead uint64) (kind Kind, wake uint64, err error) {
+func (s datasetState) nextAction(lead uint64) (Kind, error) {
 	head := s.view.BlockNumber
 	if !s.live || s.leafCount == 0 || s.end != 0 && head >= s.end {
-		return "", 0, nil
+		return "", nil
 	}
 
 	if s.Deadline != 0 && !s.proven && s.Challenge != 0 && head <= s.Deadline {
 		if s.Range == 0 {
-			return "", 0, errors.New("scheduled challenge has no challenge range")
+			return "", errors.New("scheduled challenge has no challenge range")
 		}
 		start, end := s.proofWindow()
-		if head < start && start < end && lead <= end-start {
-			return "", start, nil
-		}
 		if head < start || head >= end || lead > end-head {
 			// Never replace an unproven, open period based on a prediction.
-			if s.end == 0 || s.end > s.Deadline {
-				return "", add(s.Deadline, 1), nil
-			}
-			return "", 0, nil
+			return "", nil
 		}
-		return Prove, 0, nil
+		return Prove, nil
 	}
 
 	if s.queued {
-		return "", 0, nil // A removal drain is required before further transitions.
+		return "", nil // A removal drain is required before further transitions.
 	}
 	if s.Deadline == 0 {
-		return Activate, 0, nil
+		return Activate, nil
 	}
-	return Advance, 0, nil
+	return Advance, nil
 }
 
 func (s datasetState) proofWindow() (start, end uint64) {
@@ -81,29 +75,19 @@ func (s schedule) deadlineAt(epoch uint64) uint64 {
 	return add(epoch, s.Period-1-(epoch-s.Deadline-1)%s.Period)
 }
 
-// deadlineChange is the next head at which simulating the same transition would
-// assign a different deadline, except on first activation (where it moves at
-// each epoch by design).
-func (s schedule) deadlineChange(deadline uint64) uint64 {
-	if s.Deadline == 0 {
-		return add(deadline-s.Period, 1) // reactivation alignment changes
-	}
-	return add(deadline, 1)
-}
-
-func (s datasetState) chooseTransition(finality, lead uint64) (challenge, deadline, wake uint64, err error) {
+func (s datasetState) chooseTransition(finality, lead uint64) (challenge, deadline uint64, err error) {
 	head := s.view.BlockNumber
 	latest := add(head, lead)
 	if s.end != 0 && latest > s.end {
-		return 0, 0, 0, nil
+		return 0, 0, nil
 	}
 	if s.Deadline != 0 && head <= s.Deadline-s.Period {
-		return 0, 0, add(s.Deadline-s.Period, 1), nil
+		return 0, 0, nil
 	}
 	base, last := s.deadlineAt(head), s.deadlineAt(latest)
 	first := s.Deadline == 0 && s.Activation == 0
 	if !first && base != last {
-		return 0, 0, s.deadlineChange(base), nil
+		return 0, 0, nil
 	}
 	// Pick an early challenge legal both at simulation and on inclusion. For
 	// first activation, use Curio's half-window buffer unless more lead is
@@ -121,26 +105,26 @@ func (s datasetState) chooseTransition(finality, lead uint64) (challenge, deadli
 	}
 	if s.end != 0 {
 		if s.end < 2 || lower > s.end-2 {
-			return 0, 0, 0, nil
+			return 0, 0, nil
 		}
 		upper = min(upper, s.end-2)
 	}
 	if lower > upper {
 		if first {
-			return 0, 0, 0, errors.New("first proving window cannot accommodate inclusion, finality and proof")
+			return 0, 0, errors.New("first proving window cannot accommodate inclusion, finality and proof")
 		}
-		return 0, 0, s.deadlineChange(base), nil
+		return 0, 0, nil
 	}
 	if lower-head > maxFinality {
 		if first {
-			return 0, 0, 0, errors.New("first proving challenge exceeds verifier maximum delay")
+			return 0, 0, errors.New("first proving challenge exceeds verifier maximum delay")
 		}
-		return 0, 0, min(lower-maxFinality, s.deadlineChange(base)), nil
+		return 0, 0, nil
 	}
 	if first {
-		return lower, 0, 0, nil
+		return lower, 0, nil
 	}
-	return lower, base, 0, nil
+	return lower, base, nil
 }
 
 func (s datasetState) checkTransition(e expected, finality uint64) (bool, error) {

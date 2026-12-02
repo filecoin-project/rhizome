@@ -30,7 +30,7 @@ WITH bindings AS (
     FROM storage_datasets d
     JOIN ROWS FROM (unnest(sqlc.arg(eligible_providers)::text[]), unnest(sqlc.arg(eligible_payees)::text[])) AS cfg(id, payee)
         ON (cfg.id, cfg.payee) = (d.provider_id, d.payee)
-    WHERE d.new_work_after IS NOT NULL AND d.profile = sqlc.arg(required_profile)
+    WHERE d.accepts_additions AND d.profile = sqlc.arg(required_profile)
         AND NOT EXISTS (SELECT 1 FROM storage_coverage c
             WHERE (c.piece_cid, c.required_profile, c.provider_id) = (sqlc.arg(piece_cid), d.profile, d.provider_id))
         AND NOT EXISTS (SELECT 1 FROM storage_batch_cooldowns b

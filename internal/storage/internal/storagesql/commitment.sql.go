@@ -103,7 +103,7 @@ func (q *Queries) BatchPieceCIDs(ctx context.Context, batchID string) ([][]byte,
 }
 
 const clearBackendEffect = `-- name: ClearBackendEffect :exec
-UPDATE storage_batches SET effect_tx_hash = NULL, effect_block_hash = NULL, effect_block_number = NULL,
+UPDATE storage_batches SET effect_tx_hash = NULL, audit_after = NULL, status_disagrees = false,
     assignment_first = NULL, assignment_count = NULL
 WHERE id = $1::text::uuid
 `
@@ -113,13 +113,22 @@ func (q *Queries) ClearBackendEffect(ctx context.Context, id string) error {
 	return err
 }
 
-const lockAssignmentDataset = `-- name: LockAssignmentDataset :exec
-SELECT pg_advisory_xact_lock(hashtextextended('storage backend assignment:' || $1::numeric::text, 0))
+const completeBackendAudit = `-- name: CompleteBackendAudit :execrows
+UPDATE storage_batches SET audit_after = NULL
+WHERE id = $1::text::uuid AND audit_after = $2::timestamptz
 `
 
-func (q *Queries) LockAssignmentDataset(ctx context.Context, datasetID uint64) error {
-	_, err := q.db.Exec(ctx, lockAssignmentDataset, datasetID)
-	return err
+type CompleteBackendAuditParams struct {
+	ID         string
+	AuditAfter pgtype.Timestamptz
+}
+
+func (q *Queries) CompleteBackendAudit(ctx context.Context, arg CompleteBackendAuditParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeBackendAudit, arg.ID, arg.AuditAfter)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const lockBatchSources = `-- name: LockBatchSources :exec
@@ -136,8 +145,7 @@ func (q *Queries) LockBatchSources(ctx context.Context, batchID string) error {
 }
 
 const lockBatchTarget = `-- name: LockBatchTarget :one
-SELECT (d.lost_at IS NULL)::boolean AS applies,
-    coalesce(b.frozen_at > d.new_work_after, false)::boolean AS accepts_additions
+SELECT (d.lost_at IS NULL)::boolean AS applies, d.accepts_additions
 FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
 WHERE b.id = $1::text::uuid FOR UPDATE OF d
 `
@@ -155,35 +163,44 @@ func (q *Queries) LockBatchTarget(ctx context.Context, id string) (LockBatchTarg
 }
 
 const markBackendIssued = `-- name: MarkBackendIssued :exec
-UPDATE storage_batches SET issued_at = clock_timestamp() WHERE id = $1::text::uuid
+UPDATE storage_batches SET issued_at = clock_timestamp(), prepared = $1::bytea
+WHERE id = $2::text::uuid
 `
 
-func (q *Queries) MarkBackendIssued(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, markBackendIssued, id)
+type MarkBackendIssuedParams struct {
+	Prepared []byte
+	ID       string
+}
+
+func (q *Queries) MarkBackendIssued(ctx context.Context, arg MarkBackendIssuedParams) error {
+	_, err := q.db.Exec(ctx, markBackendIssued, arg.Prepared, arg.ID)
 	return err
 }
 
 const overlappingAssignment = `-- name: OverlappingAssignment :one
-SELECT EXISTS (SELECT 1 FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
-    WHERE numrange(b.target_dataset_id, b.target_dataset_id, '[]') @> $1::numeric
-    AND d.lost_at IS NULL AND b.id <> $2::text::uuid AND b.assignment_first IS NOT NULL
-    AND numrange(b.assignment_first, b.assignment_first + b.assignment_count, '[)')
-        && numrange($3::numeric, $4::numeric, '[]'))
+SELECT EXISTS (SELECT 1 FROM storage_batches b
+    WHERE b.dataset_id = $1::text::uuid
+    AND b.id <> $2::text::uuid AND b.assignment_first IS NOT NULL
+    AND b.assignment_first >= $3::numeric - 31
+    AND b.assignment_first < $3::numeric + $4::integer
+    AND b.assignment_first + b.assignment_count > $3::numeric)
 `
 
 type OverlappingAssignmentParams struct {
-	DatasetID uint64
-	ID        string
-	FirstID   uint64
-	LastID    uint64
+	DatasetID       string
+	ID              string
+	FirstID         uint64
+	AssignmentCount int32
 }
 
+// The maximum stored assignment_count (32) gives the earliest possible overlapping start.
+// Do all range arithmetic in numeric, including the exclusive end past max uint64.
 func (q *Queries) OverlappingAssignment(ctx context.Context, arg OverlappingAssignmentParams) (bool, error) {
 	row := q.db.QueryRow(ctx, overlappingAssignment,
 		arg.DatasetID,
 		arg.ID,
 		arg.FirstID,
-		arg.LastID,
+		arg.AssignmentCount,
 	)
 	var exists bool
 	err := row.Scan(&exists)
@@ -191,19 +208,17 @@ func (q *Queries) OverlappingAssignment(ctx context.Context, arg OverlappingAssi
 }
 
 const readBackendWork = `-- name: ReadBackendWork :one
-SELECT d.provider_id, d.payee, b.nonce, b.prepared, pin.chain_id, pin.fwss, pin.verifier, pin.filecoin_pay, pin.payer,
+SELECT d.provider_id, d.payee, b.nonce, b.prepared,
     (b.issued_at IS NOT NULL)::boolean AS issued,
     coalesce(b.status_hash, '')::text AS status_hash, (b.abandoned_at IS NOT NULL)::boolean AS abandoned,
     b.plan_until, b.track_until, clock_timestamp()::timestamptz AS checked_at,
     (d.lost_at IS NULL)::boolean AS target_applies,
-    b.required_profile, d.client_dataset_id, b.dataset_id::text AS dataset,
+    d.profile AS required_profile, d.client_dataset_id, b.dataset_id::text AS dataset,
     d.creation_tx_hash, d.creation_block_hash, d.creation_block_number,
-    coalesce(b.effect_tx_hash, '')::text AS effect_tx_hash, coalesce(b.effect_block_hash, '')::text AS effect_block_hash,
-    coalesce(b.effect_block_number, 0)::uint64 AS effect_block_number,
-    b.target_dataset_id AS dataset_id,
+    coalesce(b.effect_tx_hash, '')::text AS effect_tx_hash, b.audit_after, b.status_disagrees,
+    d.assigned_dataset_id AS dataset_id,
     coalesce(b.assignment_first, 0)::uint64 AS assignment_first, coalesce(b.assignment_count, 0)::integer AS assignment_count
 FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
-CROSS JOIN storage_backend_binding pin
 WHERE b.id = $1::text::uuid
 `
 
@@ -212,11 +227,6 @@ type ReadBackendWorkRow struct {
 	Payee               string
 	Nonce               uint64
 	Prepared            []byte
-	ChainID             int64
-	Fwss                string
-	Verifier            string
-	FilecoinPay         string
-	Payer               string
 	Issued              bool
 	StatusHash          string
 	Abandoned           bool
@@ -231,8 +241,8 @@ type ReadBackendWorkRow struct {
 	CreationBlockHash   string
 	CreationBlockNumber uint64
 	EffectTxHash        string
-	EffectBlockHash     string
-	EffectBlockNumber   uint64
+	AuditAfter          pgtype.Timestamptz
+	StatusDisagrees     bool
 	DatasetID           uint64
 	AssignmentFirst     uint64
 	AssignmentCount     int32
@@ -246,11 +256,6 @@ func (q *Queries) ReadBackendWork(ctx context.Context, id string) (ReadBackendWo
 		&i.Payee,
 		&i.Nonce,
 		&i.Prepared,
-		&i.ChainID,
-		&i.Fwss,
-		&i.Verifier,
-		&i.FilecoinPay,
-		&i.Payer,
 		&i.Issued,
 		&i.StatusHash,
 		&i.Abandoned,
@@ -265,13 +270,27 @@ func (q *Queries) ReadBackendWork(ctx context.Context, id string) (ReadBackendWo
 		&i.CreationBlockHash,
 		&i.CreationBlockNumber,
 		&i.EffectTxHash,
-		&i.EffectBlockHash,
-		&i.EffectBlockNumber,
+		&i.AuditAfter,
+		&i.StatusDisagrees,
 		&i.DatasetID,
 		&i.AssignmentFirst,
 		&i.AssignmentCount,
 	)
 	return i, err
+}
+
+const requestBackendAudit = `-- name: RequestBackendAudit :exec
+WITH audit AS (
+    UPDATE storage_batches SET audit_after = clock_timestamp()
+    WHERE id = $1::text::uuid AND effect_tx_hash IS NOT NULL
+    RETURNING id
+)
+UPDATE storage_io w SET due_at = least(w.due_at, clock_timestamp()) FROM audit WHERE w.id = audit.id
+`
+
+func (q *Queries) RequestBackendAudit(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, requestBackendAudit, id)
+	return err
 }
 
 const saveBackendStatus = `-- name: SaveBackendStatus :exec
@@ -288,17 +307,34 @@ func (q *Queries) SaveBackendStatus(ctx context.Context, arg SaveBackendStatusPa
 	return err
 }
 
+const setBackendDisagreement = `-- name: SetBackendDisagreement :one
+UPDATE storage_batches SET status_disagrees = $1::boolean,
+    audit_after = CASE WHEN $1::boolean THEN clock_timestamp() ELSE audit_after END
+WHERE id = $2::text::uuid
+RETURNING (audit_after IS NOT NULL)::boolean AS audit_due
+`
+
+type SetBackendDisagreementParams struct {
+	Disagrees bool
+	ID        string
+}
+
+func (q *Queries) SetBackendDisagreement(ctx context.Context, arg SetBackendDisagreementParams) (bool, error) {
+	row := q.db.QueryRow(ctx, setBackendDisagreement, arg.Disagrees, arg.ID)
+	var audit_due bool
+	err := row.Scan(&audit_due)
+	return audit_due, err
+}
+
 const setBackendEffect = `-- name: SetBackendEffect :exec
 UPDATE storage_batches SET effect_tx_hash = $1::text,
-    effect_block_hash = NULLIF($2::text, ''), effect_block_number = $3::numeric,
-    assignment_first = $4::numeric, assignment_count = $5::integer
-WHERE id = $6::text::uuid
+    audit_after = clock_timestamp(),
+    assignment_first = $2::numeric, assignment_count = $3::integer
+WHERE id = $4::text::uuid
 `
 
 type SetBackendEffectParams struct {
 	TxHash          string
-	BlockHash       string
-	BlockNumber     *uint64
 	AssignmentFirst uint64
 	AssignmentCount int32
 	ID              string
@@ -307,26 +343,9 @@ type SetBackendEffectParams struct {
 func (q *Queries) SetBackendEffect(ctx context.Context, arg SetBackendEffectParams) error {
 	_, err := q.db.Exec(ctx, setBackendEffect,
 		arg.TxHash,
-		arg.BlockHash,
-		arg.BlockNumber,
 		arg.AssignmentFirst,
 		arg.AssignmentCount,
 		arg.ID,
 	)
-	return err
-}
-
-const setBackendPrepared = `-- name: SetBackendPrepared :exec
-UPDATE storage_batches SET prepared = $1
-WHERE id = $2::text::uuid AND prepared IS NULL
-`
-
-type SetBackendPreparedParams struct {
-	Prepared []byte
-	ID       string
-}
-
-func (q *Queries) SetBackendPrepared(ctx context.Context, arg SetBackendPreparedParams) error {
-	_, err := q.db.Exec(ctx, setBackendPrepared, arg.Prepared, arg.ID)
 	return err
 }

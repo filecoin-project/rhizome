@@ -1,29 +1,23 @@
 CREATE TABLE storage_backend_binding (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    chain_id bigint NOT NULL,
-    fwss text NOT NULL,
-    verifier text NOT NULL,
-    filecoin_pay text NOT NULL,
-    payer text NOT NULL,
-    FOREIGN KEY (chain_id, fwss, verifier, filecoin_pay)
-        REFERENCES chain_networks (chain_id, fwss, verifier, filecoin_pay)
+    chain_id bigint NOT NULL REFERENCES chain_networks (chain_id),
+    payer text NOT NULL CHECK (payer <> '')
 );
 CREATE TRIGGER immutable_storage_backend_binding BEFORE UPDATE OR DELETE ON storage_backend_binding
-    FOR EACH ROW EXECUTE FUNCTION reject_chain_registry_change();
+    FOR EACH ROW EXECUTE FUNCTION reject_pinned_identity_change();
 
 CREATE TABLE piece_work (
     piece_cid bytea NOT NULL CHECK (octet_length(piece_cid) BETWEEN 39 AND 47),
     required_profile text NOT NULL CHECK (required_profile <> ''),
-    plan_after timestamptz DEFAULT clock_timestamp(),
+    plan_after timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (piece_cid, required_profile)
 );
-CREATE INDEX piece_work_due ON piece_work (plan_after, piece_cid, required_profile) WHERE plan_after IS NOT NULL;
+CREATE INDEX piece_work_due ON piece_work (plan_after, piece_cid, required_profile);
 
 CREATE TABLE storage_staged_sources (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     piece_cid bytea NOT NULL CHECK (octet_length(piece_cid) BETWEEN 39 AND 47),
     provider_id text NOT NULL CHECK (provider_id <> ''),
-    provider_scope text NOT NULL CHECK (provider_scope <> ''),
     access_mode text NOT NULL DEFAULT 'public' CHECK (access_mode IN ('public', 'restricted')),
     access_scope text NOT NULL DEFAULT '',
     reference text NOT NULL, -- Empty identifies a source by provider and PieceCID.
@@ -31,109 +25,62 @@ CREATE TABLE storage_staged_sources (
     observed_at timestamptz NOT NULL,
     retained_until timestamptz NOT NULL CHECK (retained_until > observed_at),
     unavailable_at timestamptz,
-    wake_due boolean NOT NULL DEFAULT true,
+    staged_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK ((access_mode = 'public') = (access_scope = '')),
-    UNIQUE (piece_cid, provider_id, provider_scope, reference, access_mode, access_scope),
+    UNIQUE (piece_cid, provider_id, reference, access_mode, access_scope),
     UNIQUE (id, piece_cid)
 );
-CREATE INDEX staged_sources_by_piece ON storage_staged_sources (piece_cid);
-CREATE INDEX staged_source_wakes ON storage_staged_sources (id) WHERE wake_due;
+CREATE INDEX staged_sources_by_retention ON storage_staged_sources (retained_until)
+    WHERE unavailable_at IS NULL AND access_mode = 'public';
 
 CREATE TABLE storage_datasets (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     provider_id text NOT NULL CHECK (provider_id <> ''),
-    provider_scope text NOT NULL CHECK (provider_scope <> ''),
-    registry_id uint64 NOT NULL CHECK (registry_id > 0),
     profile text NOT NULL CHECK (profile <> ''),
-    payer text NOT NULL CHECK (payer <> ''),
     payee text NOT NULL CHECK (payee <> ''),
     assigned_dataset_id uint64 NOT NULL CHECK (assigned_dataset_id > 0),
-    client_dataset_id uint64 NOT NULL CHECK (client_dataset_id > 0),
+    client_dataset_id uint256 NOT NULL,
     creation_tx_hash text NOT NULL CHECK (creation_tx_hash <> ''),
     creation_block_hash text NOT NULL CHECK (creation_block_hash <> ''),
     creation_block_number uint64 NOT NULL,
     access_mode text NOT NULL DEFAULT 'public' CHECK (access_mode IN ('public', 'restricted')),
     access_scope text NOT NULL DEFAULT '',
     eligible boolean NOT NULL DEFAULT true,
-    last_disabled_at timestamptz,
     lost_at timestamptz,
     last_selected_at timestamptz,
-    -- NULL excludes new work; a frozen batch must be newer than the last disable.
-    new_work_after timestamptz GENERATED ALWAYS AS (
-        CASE WHEN eligible AND lost_at IS NULL AND access_mode = 'public' AND access_scope = ''
-            THEN coalesce(last_disabled_at, '-infinity'::timestamptz) END
-    ) STORED,
+    accepts_additions boolean GENERATED ALWAYS AS (
+        eligible AND lost_at IS NULL AND access_mode = 'public'
+    ) STORED NOT NULL,
     CHECK (lost_at IS NULL OR NOT eligible),
     CHECK ((access_mode = 'public') = (access_scope = '')),
-    UNIQUE (assigned_dataset_id, creation_tx_hash, creation_block_hash),
-    UNIQUE (id, assigned_dataset_id, profile)
+    UNIQUE (assigned_dataset_id, creation_tx_hash, creation_block_hash)
 );
+-- Batches inherit their exact destination and required profile from this registration.
+CREATE TRIGGER immutable_storage_dataset_identity BEFORE UPDATE OF
+    id, provider_id, profile, payee, assigned_dataset_id, client_dataset_id,
+    creation_tx_hash, creation_block_hash, creation_block_number ON storage_datasets
+    FOR EACH ROW EXECUTE FUNCTION reject_pinned_identity_change();
 CREATE UNIQUE INDEX storage_live_dataset_ids ON storage_datasets (assigned_dataset_id) WHERE lost_at IS NULL;
-CREATE INDEX storage_destination_pool ON storage_datasets (provider_id, provider_scope, profile, last_selected_at, id)
-    WHERE new_work_after IS NOT NULL;
+CREATE INDEX storage_destination_pool ON storage_datasets (provider_id, profile, payee, last_selected_at, id)
+    WHERE accepts_additions;
 
 CREATE VIEW storage_eligible_destinations AS
-SELECT id, provider_id, provider_scope, registry_id, profile, last_selected_at
-FROM storage_datasets WHERE new_work_after IS NOT NULL;
-
-CREATE TABLE storage_placements (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    piece_cid bytea NOT NULL,
-    required_profile text NOT NULL,
-    provider_id text NOT NULL CHECK (provider_id <> ''),
-    provider_scope text NOT NULL CHECK (provider_scope <> ''),
-    registry_id uint64 NOT NULL CHECK (registry_id > 0),
-    -- Pre-batch work only. Freezing consumes readiness; backend state is derived from the batch.
-    state text CHECK (state IN ('waiting', 'ready', 'failed', 'canceled')),
-    plan_until timestamptz CHECK ((state IS NULL) = (plan_until IS NULL)),
-    source_id uuid,
-    commit_by timestamptz,
-    UNIQUE (id, piece_cid),
-    FOREIGN KEY (piece_cid, required_profile) REFERENCES piece_work (piece_cid, required_profile),
-    FOREIGN KEY (source_id, piece_cid) REFERENCES storage_staged_sources (id, piece_cid),
-    CHECK (state <> 'ready' OR (source_id IS NOT NULL AND commit_by IS NOT NULL))
-);
-CREATE INDEX storage_placements_piece ON storage_placements (piece_cid, required_profile, registry_id);
-CREATE INDEX storage_placements_ready ON storage_placements (commit_by, id) WHERE state = 'ready';
-
-CREATE TABLE storage_transfers (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    placement_id uuid NOT NULL UNIQUE REFERENCES storage_placements (id),
-    source_id uuid REFERENCES storage_staged_sources (id),
-    source_placement_id uuid REFERENCES storage_placements (id),
-    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
-    issued_at timestamptz,
-    finished_at timestamptz,
-    failed boolean NOT NULL DEFAULT false,
-    result_source_id uuid REFERENCES storage_staged_sources (id),
-    CHECK (num_nonnulls(source_id, source_placement_id) = 1),
-    CHECK (result_source_id IS NULL OR finished_at IS NOT NULL),
-    CHECK (NOT failed OR finished_at IS NOT NULL)
-);
-CREATE INDEX storage_transfers_failed ON storage_transfers (source_id, finished_at) WHERE failed;
-CREATE INDEX storage_transfers_placement_failed ON storage_transfers (source_placement_id, finished_at) WHERE failed;
+SELECT DISTINCT provider_id, profile, payee
+FROM storage_datasets WHERE accepts_additions;
 
 CREATE TABLE storage_refreshes (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     source_id uuid NOT NULL REFERENCES storage_staged_sources (id),
     retain_until timestamptz NOT NULL,
     issued_at timestamptz,
-    provider_scope text,
-    finished_at timestamptz,
-    failed boolean NOT NULL DEFAULT false,
-    CHECK (issued_at IS NULL OR provider_scope IS NOT NULL),
-    CHECK (NOT failed OR finished_at IS NOT NULL)
+    finished_at timestamptz
 );
 CREATE UNIQUE INDEX storage_refresh_active ON storage_refreshes (source_id) WHERE finished_at IS NULL;
 
 CREATE TABLE storage_batches (
     id uuid PRIMARY KEY,
-    dataset_id uuid NOT NULL,
-    target_dataset_id uint64 NOT NULL CHECK (target_dataset_id > 0),
-    required_profile text NOT NULL,
+    dataset_id uuid NOT NULL REFERENCES storage_datasets (id),
     nonce uint64 NOT NULL CHECK (nonce > 0),
-    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
-    frozen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     prepared bytea CHECK (octet_length(prepared) > 0),
     plan_until timestamptz NOT NULL,
     issued_at timestamptz,
@@ -142,14 +89,12 @@ CREATE TABLE storage_batches (
     retry_after timestamptz CHECK (retry_after IS NULL OR abandoned_at IS NOT NULL),
     track_until timestamptz CHECK (track_until IS NULL OR (status_hash IS NOT NULL AND abandoned_at IS NOT NULL)),
     effect_tx_hash text CHECK (effect_tx_hash IS NULL OR (effect_tx_hash <> '' AND status_hash IS NOT NULL)),
-    effect_block_hash text CHECK (effect_block_hash <> ''),
-    effect_block_number uint64,
+    audit_after timestamptz,
+    status_disagrees boolean NOT NULL DEFAULT false CHECK (NOT status_disagrees OR effect_tx_hash IS NOT NULL),
     assignment_first uint64,
-    assignment_count integer CHECK (assignment_count > 0),
-    FOREIGN KEY (dataset_id, target_dataset_id, required_profile) REFERENCES storage_datasets (id, assigned_dataset_id, profile),
-    CHECK (issued_at IS NULL OR prepared IS NOT NULL),
-    CHECK (num_nonnulls(effect_block_hash, effect_block_number) IN (0, 2)),
-    CHECK (effect_block_hash IS NULL OR effect_tx_hash IS NOT NULL),
+    assignment_count integer CHECK (assignment_count BETWEEN 1 AND 32),
+    CHECK ((issued_at IS NULL) = (prepared IS NULL)),
+    CHECK (audit_after IS NULL OR effect_tx_hash IS NOT NULL),
     CHECK ((effect_tx_hash IS NULL) = (assignment_first IS NULL)),
     CHECK ((assignment_first IS NULL) = (assignment_count IS NULL)),
     CHECK (assignment_first + assignment_count - 1 <= 18446744073709551615::numeric)
@@ -157,74 +102,117 @@ CREATE TABLE storage_batches (
 CREATE INDEX storage_batches_dataset ON storage_batches (dataset_id);
 CREATE INDEX storage_batches_active ON storage_batches (dataset_id, plan_until)
     WHERE abandoned_at IS NULL AND effect_tx_hash IS NULL;
-CREATE INDEX storage_batches_assignments ON storage_batches USING gist (
-    numrange(target_dataset_id, target_dataset_id, '[]'),
-    numrange(assignment_first, assignment_first + assignment_count, '[)')
-) WHERE assignment_first IS NOT NULL;
+CREATE INDEX storage_batches_assignments ON storage_batches (dataset_id, assignment_first)
+    WHERE assignment_first IS NOT NULL;
 
 CREATE TABLE storage_batch_entries (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     batch_id uuid NOT NULL REFERENCES storage_batches (id),
     entry_index integer NOT NULL CHECK (entry_index >= 0),
-    placement_id uuid NOT NULL,
     piece_cid bytea NOT NULL,
-    source_wake_due boolean NOT NULL DEFAULT false,
-    PRIMARY KEY (batch_id, entry_index),
+    source_id uuid NOT NULL,
+    UNIQUE (batch_id, entry_index),
     UNIQUE (batch_id, piece_cid),
-    UNIQUE (batch_id, placement_id),
-    UNIQUE (placement_id),
-    FOREIGN KEY (placement_id, piece_cid) REFERENCES storage_placements (id, piece_cid)
+    UNIQUE (id, piece_cid),
+    FOREIGN KEY (source_id, piece_cid) REFERENCES storage_staged_sources (id, piece_cid)
 );
-CREATE INDEX storage_batch_entries_piece ON storage_batch_entries (piece_cid);
-CREATE INDEX committed_source_wakes ON storage_batch_entries (placement_id) WHERE source_wake_due;
+CREATE INDEX storage_batch_entries_piece ON storage_batch_entries (piece_cid, batch_id);
+
+CREATE TABLE storage_transfers (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    piece_cid bytea NOT NULL,
+    required_profile text NOT NULL,
+    provider_id text NOT NULL CHECK (provider_id <> ''),
+    source_id uuid,
+    source_entry_id uuid,
+    source_url text NOT NULL CHECK (source_url <> ''),
+    plan_until timestamptz NOT NULL,
+    issued_at timestamptz,
+    finished_at timestamptz,
+    failed boolean NOT NULL DEFAULT false,
+    FOREIGN KEY (piece_cid, required_profile) REFERENCES piece_work (piece_cid, required_profile),
+    FOREIGN KEY (source_id, piece_cid) REFERENCES storage_staged_sources (id, piece_cid),
+    FOREIGN KEY (source_entry_id, piece_cid) REFERENCES storage_batch_entries (id, piece_cid),
+    CHECK (num_nonnulls(source_id, source_entry_id) = 1),
+    CHECK (NOT failed OR (issued_at IS NOT NULL AND finished_at IS NOT NULL))
+);
+CREATE INDEX storage_transfers_active ON storage_transfers (piece_cid, required_profile, plan_until)
+    WHERE finished_at IS NULL;
+CREATE INDEX storage_transfers_failed ON storage_transfers (piece_cid, required_profile, provider_id, finished_at)
+    WHERE failed;
 
 -- Eligibility for new work is separate from ongoing validity of the exact destination.
--- The ordered intent and one contiguous assignment recover exact membership;
+-- The ordered entries and one contiguous assignment recover exact membership;
 -- no per-piece backend outcome is written.
 CREATE VIEW storage_established_placements AS
-SELECT p.id, e.piece_cid, p.required_profile, p.provider_id, p.provider_scope, p.registry_id,
-    b.target_dataset_id AS dataset_id, b.assignment_first + e.entry_index AS piece_id, d.access_mode, d.access_scope
+SELECT e.id, e.batch_id, e.entry_index, e.piece_cid, d.profile AS required_profile, d.provider_id,
+    d.assigned_dataset_id AS dataset_id, b.assignment_first + e.entry_index AS piece_id, d.access_mode, d.access_scope
 FROM storage_batch_entries e
-JOIN storage_placements p ON p.id = e.placement_id AND p.piece_cid = e.piece_cid
 JOIN storage_batches b ON b.id = e.batch_id
 JOIN storage_datasets d ON d.id = b.dataset_id
 WHERE d.lost_at IS NULL AND e.entry_index < b.assignment_count;
 
 CREATE VIEW storage_planned_placements AS
-SELECT p.id, p.piece_cid, p.required_profile, p.provider_id, p.provider_scope, p.registry_id
-FROM storage_placements p
-LEFT JOIN storage_staged_sources s ON s.id = p.source_id
-LEFT JOIN storage_batch_entries e ON e.placement_id = p.id
-LEFT JOIN storage_batches b ON b.id = e.batch_id
-LEFT JOIN storage_datasets target ON target.id = b.dataset_id
-WHERE CASE
-    WHEN e.batch_id IS NULL THEN
-        p.plan_until > statement_timestamp() AND EXISTS (
-            SELECT 1 FROM storage_eligible_destinations d WHERE (d.provider_id, d.provider_scope, d.registry_id, d.profile) =
-                (p.provider_id, p.provider_scope, p.registry_id, p.required_profile))
-        AND (p.state = 'waiting' OR
-            p.state = 'ready' AND s.unavailable_at IS NULL AND s.retained_until > statement_timestamp())
-    ELSE target.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > statement_timestamp()
-        AND (b.issued_at IS NOT NULL OR (s.unavailable_at IS NULL AND s.retained_until > statement_timestamp()
-            AND b.frozen_at > target.new_work_after))
-END;
+SELECT t.piece_cid, t.required_profile, t.provider_id
+FROM storage_transfers t
+WHERE t.finished_at IS NULL AND t.plan_until > statement_timestamp() AND EXISTS (
+    SELECT 1 FROM storage_eligible_destinations d
+    WHERE (d.provider_id, d.profile) = (t.provider_id, t.required_profile))
+UNION ALL
+SELECT e.piece_cid, d.profile AS required_profile, d.provider_id
+FROM storage_batch_entries e
+JOIN storage_batches b ON b.id = e.batch_id
+JOIN storage_datasets d ON d.id = b.dataset_id
+JOIN storage_staged_sources s ON s.id = e.source_id
+WHERE d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > statement_timestamp()
+    AND (b.issued_at IS NOT NULL OR (s.unavailable_at IS NULL AND s.retained_until > statement_timestamp()
+        AND s.provider_id = d.provider_id AND s.access_mode = 'public' AND d.accepts_additions));
 
-CREATE VIEW storage_batch_ready_placements AS
-SELECT p.id, p.provider_id, p.provider_scope, p.registry_id, p.piece_cid, p.required_profile, p.commit_by, s.retained_until,
-    substring(p.piece_cid FROM octet_length(p.piece_cid) - 31) AS commitment_root
-FROM storage_placements p JOIN storage_staged_sources s ON s.id = p.source_id
-WHERE p.state = 'ready' AND p.plan_until > statement_timestamp() AND s.unavailable_at IS NULL
-    AND s.provider_id = p.provider_id AND s.provider_scope = p.provider_scope AND s.access_mode = 'public'
-    AND NOT EXISTS (SELECT 1 FROM storage_established_placements x WHERE x.piece_cid = p.piece_cid
-        AND x.required_profile = p.required_profile AND x.registry_id = p.registry_id)
-    AND EXISTS (SELECT 1 FROM client_protection_demand i WHERE i.piece_cid = p.piece_cid AND i.required_profile = p.required_profile);
+CREATE VIEW storage_coverage AS
+SELECT piece_cid, required_profile, provider_id, bool_or(established) AS established
+FROM (
+    SELECT piece_cid, required_profile, provider_id, true AS established FROM storage_established_placements
+    UNION ALL
+    SELECT piece_cid, required_profile, provider_id, false AS established FROM storage_planned_placements
+) AS coverage
+GROUP BY piece_cid, required_profile, provider_id;
+
+CREATE VIEW storage_batch_cooldowns AS
+SELECT e.piece_cid, d.profile AS required_profile, d.provider_id
+FROM storage_batch_entries e JOIN storage_batches b ON b.id = e.batch_id
+JOIN storage_datasets d ON d.id = b.dataset_id
+WHERE b.effect_tx_hash IS NULL AND (b.issued_at IS NOT NULL OR d.accepts_additions)
+    AND (b.retry_after > statement_timestamp() OR b.abandoned_at IS NULL AND
+         b.plan_until + interval '1 minute' > statement_timestamp());
+
+-- Staging is a source, not a reservation. The coverage and destination checks
+-- used to find candidates are repeated under the piece, dataset and source locks.
+CREATE VIEW storage_batch_ready AS
+SELECT s.id, s.piece_cid, d.provider_id, d.payee, d.profile AS required_profile, s.retained_until, coverage.covered,
+    LEAST(s.retained_until - interval '1 minute', s.staged_at +
+        CASE coverage.established WHEN 0 THEN interval '0 seconds' WHEN 1 THEN interval '5 seconds'
+            ELSE interval '20 seconds' END) AS commit_by,
+    substring(s.piece_cid FROM octet_length(s.piece_cid) - 31) AS commitment_root
+FROM storage_staged_sources s JOIN storage_eligible_destinations d USING (provider_id)
+CROSS JOIN LATERAL (
+    SELECT count(*) AS covered, count(*) FILTER (WHERE c.established) AS established,
+        coalesce(bool_or(c.provider_id = d.provider_id), false) AS already_covered
+    FROM storage_coverage c
+    WHERE (c.piece_cid, c.required_profile) = (s.piece_cid, d.profile)
+) coverage
+WHERE NOT coverage.already_covered AND s.unavailable_at IS NULL AND s.access_mode = 'public'
+    AND s.retained_until > statement_timestamp()
+    AND NOT EXISTS (SELECT 1 FROM storage_batch_cooldowns b
+        WHERE (b.piece_cid, b.required_profile, b.provider_id) = (s.piece_cid, d.profile, d.provider_id))
+    AND EXISTS (SELECT 1 FROM client_protection_demand demand
+        WHERE (demand.piece_cid, demand.required_profile) = (s.piece_cid, d.profile));
 
 CREATE TABLE storage_io (
     id uuid PRIMARY KEY,
     kind text NOT NULL CHECK (kind IN ('pull', 'refresh', 'backend')),
-    format smallint NOT NULL DEFAULT 1 CHECK (format > 0),
     due_at timestamptz DEFAULT clock_timestamp(),
     lease_until timestamptz,
     generation bigint NOT NULL DEFAULT 0 CHECK (generation >= 0),
     claim_at timestamptz GENERATED ALWAYS AS (coalesce(lease_until, due_at)) STORED
 );
-CREATE INDEX storage_io_due ON storage_io (claim_at, id) WHERE format = 1 AND claim_at IS NOT NULL;
+CREATE INDEX storage_io_due ON storage_io (claim_at, id) WHERE claim_at IS NOT NULL;

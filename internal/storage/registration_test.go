@@ -51,6 +51,14 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		}
 	}
 	id := mustRegister(db, r)
+	for _, query := range []string{
+		`UPDATE storage_datasets SET assigned_dataset_id = 987 WHERE id = $1::text::uuid`,
+		`UPDATE storage_datasets SET profile = 'different-profile' WHERE id = $1::text::uuid`,
+	} {
+		if _, err := other.pool.Exec(ctx, query, id); err == nil {
+			t.Fatalf("changed a pinned registration with %s", query)
+		}
+	}
 	if got := mustRegister(other, r); got != id {
 		t.Fatalf("replay returned %s, want original %s", got, id)
 	}

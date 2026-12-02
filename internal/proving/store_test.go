@@ -457,30 +457,27 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 		}); err != nil {
 			return err
 		}
-		if err := chainevidence.EnsureBasis(ctx, tx, cfg.ChainID); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO client_datasets (chain_id, fwss, payer, payee, client_dataset_id, required_profile)
-			VALUES ($1, $2, $3, $3, 42, $4) RETURNING id, gen_random_uuid()`,
-			cfg.ChainID, fwss, call.Sender, placementprofile.Standard).Scan(&f.datasetID, &f.requestID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO client_datasets (chain_id, payer, payee, client_dataset_id, required_profile)
+			VALUES ($1, $2, $2, 42, $3) RETURNING id, gen_random_uuid()`,
+			cfg.ChainID, call.Sender, placementprofile.Standard).Scan(&f.datasetID, &f.requestID); err != nil {
 			return err
 		}
 		if err := RegisterDataset(ctx, tx, f.datasetID, cfg.ChainID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO client_admissions (id, client_dataset_ref,
-			client, chain_id, fwss, payer, payee, add_nonce, create_nonce, client_dataset_id, binding, entry_count)
-			VALUES ($1, $2, 'alice', $3, $4, $5, $5, 43, 42, 42, '\x01', 1)`,
-			f.requestID, f.datasetID, cfg.ChainID, fwss, call.Sender); err != nil {
+			client, chain_id, add_nonce, create_nonce, binding)
+			VALUES ($1, $2, 'alice', $3, 43, 42, '\x01')`,
+			f.requestID, f.datasetID, cfg.ChainID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `WITH upload AS (
-			INSERT INTO client_uploads (client, chain_id, fwss, provider_id,
+			INSERT INTO client_uploads (client, chain_id, provider_id,
 				creation_deadline, max_size, piece_cid, piece_size)
-			VALUES ('alice', $1, $2, 'provider', clock_timestamp(), 1024, $3, $4) RETURNING id
-		) INSERT INTO client_entries (admission_id, entry_index, client, chain_id, fwss, upload_id, piece_cid)
-		SELECT $5, 0, 'alice', $1, $2, upload.id, $6 FROM upload`,
-			cfg.ChainID, fwss, piece.String(), piece.RawSize(), f.requestID, piece.Bytes); err != nil {
+			VALUES ('alice', $1, 'provider', clock_timestamp(), 1024, $2, $3) RETURNING id
+		) INSERT INTO client_entries (admission_id, entry_index, client, chain_id, upload_id, piece_cid)
+		SELECT $4, 0, 'alice', $1, upload.id, $5 FROM upload`,
+			cfg.ChainID, piece.String(), piece.RawSize(), f.requestID, piece.Bytes); err != nil {
 			return err
 		}
 		return requests.EnqueueClient(ctx, tx, f.requestID, f.datasetID, call, fwss, 1, nil, nil)

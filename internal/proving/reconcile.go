@@ -37,14 +37,13 @@ func (w *Worker) advanceProving(ctx context.Context, lease Lease) error {
 	if err != nil {
 		return err
 	}
-	plan, err := w.proving.Plan(ctx, incarnation, w.source(incarnation))
+	action, err := w.proving.Plan(ctx, incarnation, w.source(incarnation))
 	if err != nil {
 		return err
 	}
-	if plan.Action == nil {
+	if action == nil {
 		return w.saved.Finish(ctx, lease, planPoll)
 	}
-	action := plan.Action
 	expected, err := action.PersistedState()
 	if err != nil {
 		return err

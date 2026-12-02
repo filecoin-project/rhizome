@@ -67,12 +67,13 @@ func (q *Queries) AssignSenderNonce(ctx context.Context, arg AssignSenderNoncePa
 
 const claimDue = `-- name: ClaimDue :one
 WITH due AS (
-    SELECT a.id FROM tx_requests a JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
-    WHERE (a.claim_at <= statement_timestamp()
+    SELECT a.id FROM tx_requests a JOIN chain_networks b ON b.chain_id = a.chain_id
+    WHERE NOT a.receipt_finalized
+      AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND ($2::bigint IS NULL OR
            a.chain_id = $2::bigint AND a.sender = $3::text
-           AND a.target = $4::text AND a.fwss = $5::text
+           AND a.target = $4::text AND b.fwss = $5::text
            AND (a.caller_module = 'client' OR $6::boolean))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
@@ -131,7 +132,7 @@ func (q *Queries) ClearReceipt(ctx context.Context, arg ClearReceiptParams) erro
 }
 
 const currentBasis = `-- name: CurrentBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::bigint
+SELECT branch FROM chain_networks WHERE chain_id = $1::bigint
 `
 
 func (q *Queries) CurrentBasis(ctx context.Context, chainID int64) (int64, error) {
@@ -148,6 +149,7 @@ SELECT EXISTS (
     WHERE current.id = $1
       AND prior.id <> current.id
       AND prior.sender_nonce < coalesce(current.sender_nonce, 18446744073709551615::numeric)
+      AND NOT prior.receipt_finalized
       AND (prior.receipt_block_hash IS NULL OR prior.validated_branch < $2::bigint)
 )::boolean
 `
@@ -301,17 +303,23 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 }
 
 const readRequest = `-- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.chain_id, a.fwss, a.sender, a.target, a.value,
-       a.gas_limit, a.calldata, a.state, a.validated_branch,
+SELECT a.id, a.caller_module, a.chain_id, b.fwss, a.sender, a.target, a.value,
+       a.gas_limit, a.calldata, a.state, a.validated_branch, a.receipt_finalized,
        a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
-       a.append_client_dataset_id, a.append_payer, a.append_payee,
+       (d.id IS NOT NULL)::boolean AS append_dataset_bound,
+       coalesce(d.client_dataset_id, 0)::uint256 AS append_client_dataset_id,
+       coalesce(d.payer, '')::text AS append_payer, coalesce(d.payee, '')::text AS append_payee,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
        coalesce(CASE WHEN a.state = 'canceled' THEN replacement.signed_hash ELSE s.signed_hash END, '')::text AS receipt_tx_hash,
        a.receipt_block_hash AS block_hash, a.receipt_block_number AS block_number,
        a.receipt_dataset_id AS dataset_id, a.receipt_first_piece_id, a.expected_entry_count
 FROM tx_requests a
-JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
+JOIN chain_networks b ON b.chain_id = a.chain_id
+LEFT JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id)
+    AND c.client_dataset_ref = a.wake_key AND c.create_nonce IS NULL
+    AND a.append_creation_request_id IS NOT NULL
+LEFT JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
 LEFT JOIN tx_attempts replacement ON replacement.request_id = a.id AND replacement.attempt_number = 2
 WHERE a.id = $1
@@ -329,13 +337,15 @@ type ReadRequestRow struct {
 	Calldata                []byte
 	State                   string
 	ValidatedBranch         pgtype.Int8
+	ReceiptFinalized        bool
 	ExpectedDatasetID       *uint64
 	AppendCreationRequestID pgtype.UUID
 	AppendCreationBlock     *uint64
 	AppendCreationHash      pgtype.Text
-	AppendClientDatasetID   *uint256.Int
-	AppendPayer             pgtype.Text
-	AppendPayee             pgtype.Text
+	AppendDatasetBound      bool
+	AppendClientDatasetID   uint256.Int
+	AppendPayer             string
+	AppendPayee             string
 	Branch                  int64
 	SignedHash              pgtype.Text
 	SignedBytes             []byte
@@ -365,10 +375,12 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 		&i.Calldata,
 		&i.State,
 		&i.ValidatedBranch,
+		&i.ReceiptFinalized,
 		&i.ExpectedDatasetID,
 		&i.AppendCreationRequestID,
 		&i.AppendCreationBlock,
 		&i.AppendCreationHash,
+		&i.AppendDatasetBound,
 		&i.AppendClientDatasetID,
 		&i.AppendPayer,
 		&i.AppendPayee,
@@ -498,18 +510,25 @@ func (q *Queries) StopBeforeIssue(ctx context.Context, id pgtype.UUID) error {
 }
 
 const validateReceiptBranch = `-- name: ValidateReceiptBranch :exec
-UPDATE tx_requests SET validated_branch = $1::bigint,
-    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($2::bigint * interval '1 microsecond'))
-WHERE id = $3
+UPDATE tx_requests SET validated_branch = $1::bigint, receipt_finalized = $2::boolean,
+    lease_until = NULL, due_at = CASE WHEN NOT $2::boolean
+        THEN least(due_at, clock_timestamp() + ($3::bigint * interval '1 microsecond')) END
+WHERE id = $4
 `
 
 type ValidateReceiptBranchParams struct {
-	Branch  int64
-	DelayUs int64
-	ID      pgtype.UUID
+	Branch    int64
+	Finalized bool
+	DelayUs   int64
+	ID        pgtype.UUID
 }
 
 func (q *Queries) ValidateReceiptBranch(ctx context.Context, arg ValidateReceiptBranchParams) error {
-	_, err := q.db.Exec(ctx, validateReceiptBranch, arg.Branch, arg.DelayUs, arg.ID)
+	_, err := q.db.Exec(ctx, validateReceiptBranch,
+		arg.Branch,
+		arg.Finalized,
+		arg.DelayUs,
+		arg.ID,
+	)
 	return err
 }

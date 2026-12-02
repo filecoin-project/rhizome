@@ -35,7 +35,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	if err := left.begin(ctx, func(tx pgx.Tx) error { return left.InstallBinding(ctx, tx, binding) }); err != nil {
 		t.Fatal(err)
 	}
-	datasetID := registerTestDataset(t, ctx, left, binding, "B", 22)
+	datasetID := registerTestDataset(t, ctx, left, "B", 22)
 
 	now := time.Now()
 	retainedUntil := now.Add(time.Hour)
@@ -48,7 +48,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 			if err := right.RecordStagedSources(ctx, tx, []StagedSource{{
 				PieceCID: cid, ProviderID: providerID, AccessMode: PublicSource,
 				RetrievalURL: "https://source.test/piece/" + cid,
-				ObservedAt: now, RetainedUntil: retainedUntil,
+				ObservedAt:   now, RetainedUntil: retainedUntil,
 			}}); err != nil {
 				return err
 			}
@@ -76,7 +76,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		close(returned)
 		return resultFor(req, "stale"), nil
 	}}
-	cfg := Config{Binding: binding, Assessment: testAssessment("B"), Providers: []Provider{
+	cfg := Config{Binding: binding, Assessment: testAssessment("B"), AuditBatch: matchBatchAudit, Providers: []Provider{
 		{ID: "B", Payee: testProviderPayee("B"), Operations: held},
 		{ID: "A", Payee: testProviderPayee("A"), Operations: new(protectionSP)},
 	}}
@@ -206,8 +206,8 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 
 func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 	f := newBackendTest(t)
-	first := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
-	second := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 23)
+	first := registerTestDataset(t, f.ctx, f.first.store, "B", 22)
+	second := registerTestDataset(t, f.ctx, f.first.store, "B", 23)
 	f.exec(`UPDATE storage_datasets SET eligible = false WHERE id = $1::text::uuid`, second)
 	var pulls []PullRequest
 	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
@@ -215,7 +215,7 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 		return PullResult{PieceCID: req.PieceCID, StagingReference: req.ID,
 			RetrievalURL: "https://b.test/piece/" + req.PieceCID, RetainedUntil: time.Now().Add(time.Hour)}, nil
 	}}
-	w, err := NewWorker(f.second.store, Config{Binding: f.first.binding, Assessment: testAssessment("B"),
+	w, err := NewWorker(f.second.store, Config{Binding: f.first.binding, Assessment: testAssessment("B"), AuditBatch: matchBatchAudit,
 		Providers: []Provider{
 			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
 			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},

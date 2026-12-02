@@ -12,7 +12,6 @@ type ClientUpload struct {
 	ID               pgtype.UUID
 	Client           string
 	ChainID          int64
-	Fwss             string
 	ProviderID       string
 	CreationDeadline pgtype.Timestamptz
 	MaxSize          uint64

@@ -325,7 +325,7 @@ function storedReceipt(hash) {
         'attempts', (SELECT count(*) FROM tx_attempts WHERE request_id = tx.id),
         'uploads', (SELECT json_agg(json_build_object('uploadId', e.upload_id, 'providerId', u.provider_id,
           'pieceCidHex', encode(e.piece_cid, 'hex')) ORDER BY e.entry_index) FROM client_entries e
-          JOIN client_uploads u ON (u.id, u.client, u.chain_id, u.fwss) = (e.upload_id, e.client, e.chain_id, e.fwss)
+          JOIN client_uploads u ON (u.id, u.client, u.chain_id) = (e.upload_id, e.client, e.chain_id)
           WHERE e.admission_id = a.id),
         'memberships', (SELECT coalesce(json_agg(json_build_object('dataSetId', ci.dataset_id::text,
           'pieceId', (ci.first_piece_id + e.entry_index)::text) ORDER BY e.entry_index), '[]'::json)
@@ -511,6 +511,14 @@ if (mode === '--replay') {
       if (!byDataset.has(row.dataSetId)) byDataset.set(row.dataSetId, [])
       byDataset.get(row.dataSetId).push(row)
     }
+    await waitUntil('FWSS nonce audit completion for the established batches', async () => {
+      const placements = results.backend.map(({ placementId }) => `'${placementId}'::uuid`).join(', ')
+      return databaseJSON(`
+        SELECT to_json(bool_and(b.audit_after IS NULL)) FROM storage_established_placements p
+        JOIN storage_batches b ON b.id = p.batch_id WHERE p.id IN (${placements})
+        HAVING count(*) = ${results.backend.length}
+      `)
+    })
     const pieces = [{ cid: create.pieceCid, bytes: firstData }, { cid: append.pieceCid, bytes: nextData }]
     const backend = await Promise.all([...byDataset].map(async ([dataSetId, placements]) =>
       [dataSetId, await checkBackend(dataSetId, placements, pieces)]))

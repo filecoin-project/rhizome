@@ -33,8 +33,7 @@ func (c *Client) canonicalBlock(ctx context.Context, number uint64, hash common.
 	return b, nil
 }
 
-// checkCreation verifies ongoing readiness and dataset identity at one head
-// before signing or sending AddPieces. It cannot discover an operation outcome.
+// checkCreation verifies ongoing readiness and dataset identity before POST.
 func (c *Client) checkCreation(ctx context.Context, inclusion *Inclusion) error {
 	view, err := c.head(ctx)
 	if err != nil {
@@ -52,12 +51,15 @@ func (c *Client) checkCreation(ctx context.Context, inclusion *Inclusion) error 
 // The registered block already binds the verified creation transaction and
 // dataset. Comparing its canonical hash needs no creation receipt or log scan.
 func (c *Client) checkCreationAnchor(ctx context.Context, inclusion *Inclusion) error {
-	block, err := c.priorInclusionBlock(ctx, inclusion.BlockNumber)
+	block, err := chainevidence.ReadBlock(ctx, c.chain, hexutil.Uint64(inclusion.BlockNumber))
 	if err != nil {
-		return err
+		return fmt.Errorf("read registered backend creation block: %w", err)
 	}
 	if block == nil {
 		return ErrDatasetNotReady
+	}
+	if uint64(*block.Number) != inclusion.BlockNumber {
+		return errors.New("backend creation block has the wrong height")
 	}
 	if block.Hash != inclusion.BlockHash {
 		return ErrDatasetCreationLost
@@ -77,24 +79,13 @@ type confirmationReceipt struct {
 	Status      *hexutil.Uint64 `json:"status"`
 }
 
-// confirmedBlock locates only the block named by the receipt of a transaction
-// Curio has already confirmed. Its receipt can veto a claimed success but
-// does not supply the dataset or the piece assignments.
-func (c *Client) confirmedBlock(ctx context.Context, hash common.Hash) (*chainevidence.Block, error) {
-	var receipt *confirmationReceipt
-	if err := c.chain.CallContext(ctx, &receipt, "eth_getTransactionReceipt", hash); err != nil {
-		return nil, fmt.Errorf("read backend confirmation block reference: %w", err)
-	}
-	return c.canonicalReceiptBlock(ctx, hash, receipt)
-}
-
 func (c *Client) canonicalReceiptBlock(ctx context.Context, hash common.Hash, receipt *confirmationReceipt) (*chainevidence.Block, error) {
 	if receipt == nil {
 		return nil, nil
 	}
 	if receipt.TxHash != hash || receipt.BlockHash == (common.Hash{}) || receipt.BlockNumber == nil ||
 		receipt.Index == nil || receipt.Status == nil || *receipt.Status > 1 {
-		return nil, errors.New("invalid backend confirmation receipt")
+		return nil, errors.New("invalid backend creation receipt")
 	}
 	if *receipt.Status != 1 {
 		return nil, nil
@@ -104,20 +95,7 @@ func (c *Client) canonicalReceiptBlock(ctx context.Context, hash common.Hash, re
 		return nil, err
 	}
 	if !block.HasTransaction(uint64(*receipt.Index), hash) {
-		return nil, errors.New("canonical backend block does not contain the confirmed transaction")
-	}
-	return block, nil
-}
-
-// priorInclusionBlock checks the height of a previously verified anchor.
-// An RPC which hasn't reached that height cannot prove an orphan.
-func (c *Client) priorInclusionBlock(ctx context.Context, number uint64) (*chainevidence.Block, error) {
-	block, err := chainevidence.ReadBlock(ctx, c.chain, hexutil.Uint64(number))
-	if err != nil {
-		return nil, fmt.Errorf("recheck backend inclusion block: %w", err)
-	}
-	if block != nil && uint64(*block.Number) != number {
-		return nil, errors.New("backend inclusion block has the wrong height")
+		return nil, errors.New("canonical backend block does not contain the creation transaction")
 	}
 	return block, nil
 }

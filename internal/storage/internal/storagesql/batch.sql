@@ -10,7 +10,6 @@ HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment
 AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
     WHERE (d.provider_id, d.profile) = (p.provider_id, p.required_profile)
     AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
-    AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
     AND b.plan_until > statement_timestamp()) < sqlc.arg(max_pending)::bigint
 ORDER BY min(p.commit_by), p.provider_id, p.required_profile LIMIT 1;
 
@@ -47,7 +46,7 @@ SELECT pg_advisory_xact_lock(hashtextextended(
 SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
 FROM storage_datasets
 WHERE provider_id = sqlc.arg(provider_id)
-AND profile = sqlc.arg(required_profile) AND new_work_after IS NOT NULL
+AND profile = sqlc.arg(required_profile) AND accepts_additions
 AND payee = sqlc.arg(payee)
 ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE;
 
@@ -55,16 +54,14 @@ ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE;
 SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
 WHERE d.provider_id = sqlc.arg(provider_id)
 AND d.profile = sqlc.arg(required_profile) AND d.lost_at IS NULL
-AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp()
-AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after);
+AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp();
 
 -- name: SelectDataset :exec
 UPDATE storage_datasets SET last_selected_at = clock_timestamp() WHERE id = sqlc.arg(id)::text::uuid;
 
 -- name: FreezeBatch :exec
-INSERT INTO storage_batches (id, dataset_id, target_dataset_id, required_profile, nonce, plan_until)
-VALUES (sqlc.arg(id)::text::uuid, sqlc.arg(dataset_id)::text::uuid, sqlc.arg(target_dataset_id)::numeric, sqlc.arg(required_profile),
-    sqlc.arg(nonce)::numeric,
+INSERT INTO storage_batches (id, dataset_id, nonce, plan_until)
+VALUES (sqlc.arg(id)::text::uuid, sqlc.arg(dataset_id)::text::uuid, sqlc.arg(nonce)::numeric,
     clock_timestamp() + sqlc.arg(plan_budget_ms)::bigint * interval '1 millisecond');
 
 -- name: FreezeBatchEntries :exec

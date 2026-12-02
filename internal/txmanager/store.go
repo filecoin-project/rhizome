@@ -126,7 +126,10 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		c.fwss, c.proof, c.issued = call.Fwss, call.CallerModule == CallerProving, call.Issued
 		c.Call = readCall(call)
 		c.branch = call.Branch
-		c.appendBinding = appendBinding(&call)
+		c.appendBinding, err = appendBinding(&call)
+		if err != nil {
+			return err
+		}
 
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
@@ -419,17 +422,17 @@ func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) 
 	})
 }
 
-func (s *Store) validateReceiptBranch(ctx context.Context, c Claim, delay time.Duration) error {
+func (s *Store) validateReceiptBranch(ctx context.Context, c Claim, finalized bool, delay time.Duration) error {
 	return s.withClaimLocks(ctx, c, false, shareBranch, func(q *transactions.Queries, w lockedWork) error {
 		if !w.ReceiptBlockHash.Valid {
 			return ErrLostClaim
 		}
-		if w.ValidatedBranch.Int64 == c.branch {
-			return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
-		}
 		if err := q.ValidateReceiptBranch(ctx, transactions.ValidateReceiptBranchParams{ID: w.id, Branch: c.branch,
-			DelayUs: delay.Microseconds()}); err != nil {
+			Finalized: finalized, DelayUs: delay.Microseconds()}); err != nil {
 			return err
+		}
+		if w.ValidatedBranch.Int64 == c.branch {
+			return nil
 		}
 		return s.wake(ctx, w)
 	})

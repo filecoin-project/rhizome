@@ -14,15 +14,14 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
-	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 )
 
 type backendTestSP struct {
 	protectionSP
 	onPrepare func(Intent) error
-	onSubmit  func(context.Context, []byte, *Inclusion) (string, error)
-	onObserve func(Intent, string, *Inclusion, *Inclusion) (Observation, error)
+	onSubmit  func(context.Context, []byte) (string, error)
+	onObserve func(Intent, string) (Observation, error)
 }
 
 func (p *backendTestSP) Prepare(ctx context.Context, intent Intent) ([]byte, error) {
@@ -34,22 +33,22 @@ func (p *backendTestSP) Prepare(ctx context.Context, intent Intent) ([]byte, err
 	return p.protectionSP.Prepare(ctx, intent)
 }
 
-func (p *backendTestSP) Submit(ctx context.Context, req []byte, creation *Inclusion) (string, error) {
+func (p *backendTestSP) Submit(ctx context.Context, req []byte) (string, error) {
 	if p.onSubmit != nil {
-		return p.onSubmit(ctx, req, creation)
+		return p.onSubmit(ctx, req)
 	}
-	return p.protectionSP.Submit(ctx, req, creation)
+	return p.protectionSP.Submit(ctx, req)
 }
 
-func (p *backendTestSP) Observe(ctx context.Context, req []byte, status string, creation, previous *Inclusion) (Observation, error) {
+func (p *backendTestSP) Observe(ctx context.Context, req []byte, status string) (Observation, error) {
 	if p.onObserve == nil {
-		return p.protectionSP.Observe(ctx, req, status, creation, previous)
+		return p.protectionSP.Observe(ctx, req, status)
 	}
 	var intent Intent
 	if err := json.Unmarshal(req, &intent); err != nil {
 		return Observation{}, err
 	}
-	return p.onObserve(intent, status, creation, previous)
+	return p.onObserve(intent, status)
 }
 
 type backendTest struct {
@@ -72,7 +71,7 @@ func newBackendTest(t *testing.T) *backendTest {
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	sp := &backendTestSP{protectionSP: protectionSP{id: "A", dataset: math.MaxUint64}}
-	cfg := Config{Binding: binding, Assessment: testAssessment("A"), Providers: []Provider{
+	cfg := Config{Binding: binding, Assessment: testAssessment("A"), AuditBatch: matchBatchAudit, Providers: []Provider{
 		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp},
 	}}
 	first, err := NewWorker(New(pools[0]), cfg)
@@ -86,7 +85,7 @@ func newBackendTest(t *testing.T) *backendTest {
 	if err := first.store.begin(ctx, func(tx pgx.Tx) error { return first.store.InstallBinding(ctx, tx, binding) }); err != nil {
 		t.Fatal(err)
 	}
-	dataset := registerTestDataset(t, ctx, first.store, binding, "A", sp.dataset)
+	dataset := registerTestDataset(t, ctx, first.store, "A", sp.dataset)
 	f := &backendTest{t: t, ctx: ctx, first: first, second: second, sp: sp, dataset: dataset}
 	f.piece = f.addPiece(1)
 	return f
@@ -140,10 +139,14 @@ func (f *backendTest) freeze(want bool) {
 
 func (f *backendTest) newBatch() string {
 	f.t.Helper()
+	var prior []string
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT ARRAY(SELECT id::text FROM storage_batches)`).Scan(&prior); err != nil {
+		f.t.Fatal(err)
+	}
 	f.freeze(true)
 	var id string
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_batches
-		ORDER BY frozen_at DESC LIMIT 1`).Scan(&id); err != nil {
+		WHERE array_position($1::text[], id::text) IS NULL`, prior).Scan(&id); err != nil {
 		f.t.Fatal(err)
 	}
 	return id
@@ -207,11 +210,10 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	f := newBackendTest(t)
 	f.sp.loseNextAdd = true
 	first := f.newBatch()
-	f.advance(f.first, first)
 	if err := f.first.advanceBackend(f.ctx, f.claim(first)); !errors.Is(err, errLostProviderResponse) {
 		t.Fatalf("lost first POST: %v", err)
 	}
-	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(Intent, string) (Observation, error) {
 		return Observation{}, errors.New("attempted discovery without an attributed status Location")
 	}
 	f.advance(f.second, first) // Before the budget ends, do not POST or observe.
@@ -224,7 +226,6 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	second := f.newBatch()
 	f.advance(f.second, second)
 	f.advance(f.first, second)
-	f.advance(f.second, second)
 	f.progress([]string{"A"}, nil)
 	if len(f.sp.adds) != 2 || f.sp.adds[0].ID != first || f.sp.adds[1].ID != second || f.sp.adds[0].Nonce == f.sp.adds[1].Nonce {
 		t.Fatalf("replacement did not use a distinct authorization: %+v", f.sp.adds)
@@ -245,17 +246,16 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 func TestPostgresBackendTakeoverFencesPossiblyIssuedPOST(t *testing.T) {
 	f := newBackendTest(t)
 	id := f.newBatch()
-	f.advance(f.first, id)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var posts atomic.Int32
-	f.sp.onSubmit = func(ctx context.Context, req []byte, anchor *Inclusion) (string, error) {
+	f.sp.onSubmit = func(ctx context.Context, req []byte) (string, error) {
 		if posts.Add(1) != 1 {
 			return "", errors.New("duplicate POST for one authorization")
 		}
 		close(entered)
 		select {
 		case <-release:
-			return f.sp.protectionSP.Submit(ctx, req, anchor)
+			return f.sp.protectionSP.Submit(ctx, req)
 		case <-ctx.Done():
 			return "", ctx.Err()
 		}
@@ -300,25 +300,20 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f := newBackendTest(t)
 	old := f.newBatch()
 	f.advance(f.first, old)
-	f.advance(f.first, old)
 	var calls int
 	var success, orphan bool
-	f.sp.onObserve = func(intent Intent, status string, _, previous *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(intent Intent, status string) (Observation, error) {
 		calls++
 		if intent.ID != old || status != hash(f.sp.dataset*100+1) {
 			return Observation{}, fmt.Errorf("takeover used wrong frozen status resource: %s %s", intent.ID, status)
 		}
 		if orphan {
-			if previous == nil || !slices.Equal(previous.PieceIDs, []uint64{math.MaxUint64}) {
-				return Observation{}, errors.New("previous compact assignment was not recovered")
-			}
-			return Observation{Orphaned: true}, nil
+			return Observation{Failed: true}, nil
 		}
 		if !success {
 			return Observation{}, nil
 		}
-		return Observation{Inclusion: &Inclusion{TxHash: hash(701), DataSetID: intent.Creation.DataSetID,
-			ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: []uint64{math.MaxUint64}, Success: true}}, nil
+		return Observation{TxHash: hash(701), FirstID: math.MaxUint64}, nil
 	}
 	f.advance(f.second, old)
 	f.expirePlan(old)
@@ -330,19 +325,28 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f.progress([]string{"A"}, nil)
 	var establishedBatch string
 	var pieceID uint64
+	// A second worker may audit after the first one published coverage.
+	f.advance(f.first, old)
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT batch_id::text, piece_id::numeric FROM storage_established_placements`).
 		Scan(&establishedBatch, &pieceID); err != nil || establishedBatch != old || pieceID != math.MaxUint64 {
 		t.Fatalf("late result retargeted (%s, %d, %v), want original batch %s at MaxUint64", establishedBatch, pieceID, err, old)
 	}
 	// A late completion cannot veto a replacement whose payload is already frozen.
 	f.advance(f.second, fresh)
-	f.advance(f.second, fresh)
 	orphan = true
 	f.advance(f.first, old)
+	f.progress([]string{"A"}, nil) // Curio's flag only requests an audit.
+	f.second.auditBatch = func(_ context.Context, req BatchAudit) (AuditResult, error) {
+		if req.DatasetID != f.sp.dataset || req.FirstID != math.MaxUint64 || req.Count != 1 || req.Nonce != f.sp.adds[0].Nonce {
+			t.Fatalf("reorg audit used the wrong batch: %+v", req)
+		}
+		return AuditMismatch, nil
+	}
+	f.advance(f.second, old)
 	f.progress(nil, []string{"A"}) // The fresh batch, not the orphaned placement.
 	var retired bool
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT effect_tx_hash IS NULL AND effect_block_hash IS NULL
-			AND effect_block_number IS NULL AND status_hash IS NOT NULL AND track_until IS NULL
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT effect_tx_hash IS NULL AND audit_after IS NULL
+			AND status_hash IS NOT NULL AND track_until IS NULL
 			AND assignment_first IS NULL AND assignment_count IS NULL
 		FROM storage_batches WHERE id = $1::text::uuid`, old).Scan(&retired); err != nil || !retired {
 		t.Fatalf("orphaned Add not retired with its original status: %t, %v (replacement %s)", retired, err, fresh)
@@ -357,13 +361,12 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 	f := newBackendTest(t)
 	id := f.newBatch()
-	f.advance(f.first, id) // Prepare.
 	f.advance(f.first, id) // Save the original status Location.
 	// No worker recorded release before takeover. Its cutoff is nonetheless
 	// determined by the expired reservation, not the time takeover sees it.
 	f.exec(`UPDATE storage_batches SET plan_until = statement_timestamp() - interval '16 minutes'
 		WHERE id = $1::text::uuid`, id)
-	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(Intent, string) (Observation, error) {
 		return Observation{}, errors.New("polled unresolved backend status past its deadline")
 	}
 	f.advance(f.second, id)
@@ -380,6 +383,9 @@ func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 
 func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveLoss(t *testing.T) {
 	f := newBackendTest(t)
+	f.sp.onObserve = func(_ Intent, saved string) (Observation, error) {
+		return Observation{TxHash: saved, FirstID: testPieceIDBase}, nil
+	}
 	first := f.newBatch()
 	f.assertTarget(first, f.dataset)
 	for range 3 {
@@ -393,16 +399,19 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 		t.Fatalf("committed copy did not supply a witness route without staging: %v, %v", routes, err)
 	}
 
-	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 52)
-	f.addPiece(2)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 52)
+	alternatePiece := f.addPiece(2)
 	second := f.newBatch()
 	f.assertTarget(second, alternate)
 	for range 3 {
 		f.advance(f.second, second)
 	}
+	if got, err := f.second.Progress(f.ctx, alternatePiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("same piece ID on a different registration did not establish protection: %+v, %v", got, err)
+	}
 	// A restricted dataset must not take the next rotation slot even though
 	// its profile matches and it has never been selected.
-	restricted := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 53)
+	restricted := registerTestDataset(t, f.ctx, f.first.store, "A", 53)
 	f.exec(`UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant' WHERE id = $1::text::uuid`, restricted)
 	f.addPiece(3)
 	third := f.newBatch()
@@ -423,78 +432,100 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 
 	// Re-using the numeric verifier ID after a reorg cannot make the lost
 	// membership usable again, even when the new destination is eligible.
-	f.exec(`INSERT INTO storage_datasets (provider_id, profile, payer, payee,
+	var replacement string
+	if err := f.second.store.pool.QueryRow(f.ctx, `INSERT INTO storage_datasets (provider_id, profile, payee,
 			assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number)
-		SELECT provider_id, profile, payer, payee,
+		SELECT provider_id, profile, payee,
 			assigned_dataset_id, client_dataset_id, $2, $3, creation_block_number + 1
-		FROM storage_datasets WHERE id = $1::text::uuid`, f.dataset, hash(2000), hash(2001))
+		FROM storage_datasets WHERE id = $1::text::uuid RETURNING id::text`, f.dataset, hash(2000), hash(2001)).Scan(&replacement); err != nil {
+		t.Fatal(err)
+	}
 	f.progress(nil, nil)
 	routes, err = f.second.WitnessSources(f.ctx, f.piece)
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("obsolete registered creation supplied a witness: %v, %v", routes, err)
 	}
-	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
+	// Publish before cleaning up the lost batch: the reused verifier ID and
+	// piece ID must not conflict with its old assignment.
+	replacementPiece := f.addPiece(4)
+	fourth := f.newBatch()
+	f.assertTarget(fourth, replacement)
+	for range 2 {
+		f.advance(f.second, fourth)
+	}
+	if got, err := f.second.Progress(f.ctx, replacementPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("reused verifier and piece IDs did not establish protection on the replacement: %+v, %v", got, err)
+	}
+	f.sp.onObserve = func(Intent, string) (Observation, error) {
 		return Observation{}, errors.New("polled an Add after loss of its exact parent")
 	}
 	f.advance(f.second, first)
 	f.progress(nil, nil)
 }
 
-func TestPostgresBackendSavedStatusRequiresExactCreation(t *testing.T) {
+func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 	f := newBackendTest(t)
-	confirmed := f.newBatch()
-	for range 3 {
-		f.advance(f.first, confirmed)
-	}
-	oldCreation := f.sp.adds[0].Creation.TxHash
-	pendingPiece := f.addPiece(2)
-	pending := f.newBatch()
-	f.assertTarget(pending, f.dataset)
-	f.advance(f.first, pending)
-	f.advance(f.first, pending)
-
-	otherDataset := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 52)
-	otherPiece := f.addPiece(3)
-	other := f.newBatch()
-	f.assertTarget(other, otherDataset)
-	for range 3 {
-		f.advance(f.first, other)
-	}
-
-	unknown := errors.New("creation block unavailable")
-	verificationErr := unknown
-	f.sp.onObserve = func(intent Intent, saved string, creation, _ *Inclusion) (Observation, error) {
-		// The provider can report success for a dataset with the same numeric
-		// ID on another fork. Its saved handle doesn't verify the creation.
-		result := Observation{Inclusion: &Inclusion{TxHash: saved, BlockHash: hash(701), BlockNumber: 100,
-			DataSetID: intent.Creation.DataSetID, ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: []uint64{3}, Success: true}}
-		if creation != nil && creation.TxHash == oldCreation {
-			return result, verificationErr
-		}
-		return result, nil
-	}
-	for _, batch := range []string{pending, confirmed} {
-		if err := f.second.advanceBackend(f.ctx, f.claim(batch)); !errors.Is(err, unknown) {
-			t.Fatalf("unknown creation for %s: %v", batch, err)
-		}
-	}
+	first := f.newBatch()
+	f.advance(f.first, first)
+	f.advance(f.first, first) // Curio establishes protection before the audit.
 	f.progress([]string{"A"}, nil)
-	if got, err := f.second.Progress(f.ctx, pendingPiece); err != nil || len(got.EstablishedProviders) != 0 {
-		t.Fatalf("unverified confirmation became coverage: %+v, %v", got, err)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 52)
+	otherPiece := f.addPiece(2)
+	second := f.newBatch()
+	f.assertTarget(second, alternate)
+	for range 3 {
+		f.advance(f.first, second)
 	}
 
-	verificationErr = ErrDatasetCreationLost
-	f.advance(f.second, pending)
+	audits := 0
+	f.second.auditBatch = func(_ context.Context, req BatchAudit) (AuditResult, error) {
+		audits++
+		if req.DatasetID != f.sp.dataset || req.CreationHash != f.sp.adds[0].Creation.BlockHash || req.NotBefore.IsZero() {
+			t.Fatalf("audit lost the exact recorded creation: %+v", req)
+		}
+		return AuditUnknown, nil
+	}
+	f.advance(f.second, first)
+	f.progress([]string{"A"}, nil)
+	if audits != 1 {
+		t.Fatalf("expected one deferred audit, saw %d", audits)
+	}
+	f.second.auditBatch = matchBatchAudit
+	f.advance(f.second, first)
+	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
+		return AuditUnknown, errors.New("matching assignment was unexpectedly audited again")
+	}
+	f.advance(f.second, first) // Ordinary Curio status polling, not a chain read.
+	f.sp.onObserve = func(Intent, string) (Observation, error) { return Observation{Failed: true}, nil }
+	f.advance(f.second, first)
+	f.second.auditBatch = matchBatchAudit
+	f.advance(f.second, first)
+	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
+		return AuditUnknown, errors.New("unchanged Curio reorg flag was unexpectedly audited twice")
+	}
+	f.advance(f.second, first) // Repeated disagreement does not signal a new audit.
+	f.advance(f.second, first)
+	f.sp.onObserve = nil
+	f.advance(f.second, first) // Curio agrees again.
+	f.sp.onObserve = func(Intent, string) (Observation, error) { return Observation{Failed: true}, nil }
+	f.advance(f.second, first) // A later disagreement requests a new audit.
+	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
+		audits++
+		return AuditMatch, nil
+	}
+	f.advance(f.second, first)
+	if audits != 2 {
+		t.Fatal("renewed Curio disagreement did not cause an audit")
+	}
+
+	if err := f.first.store.ScheduleBatchAudit(f.ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) { return AuditDatasetLost, nil }
+	f.advance(f.second, first)
 	f.progress(nil, nil)
 	if got, err := f.second.Progress(f.ctx, otherPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
 		t.Fatalf("creation loss affected a different registered dataset: %+v, %v", got, err)
-	}
-	var retiredWithoutAssignment bool
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT d.lost_at IS NOT NULL AND b.assignment_count IS NULL
-		AND b.abandoned_at IS NOT NULL AND b.status_hash IS NOT NULL AND b.effect_tx_hash IS NULL
-		FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
-		WHERE b.id = $1::text::uuid`, pending).Scan(&retiredWithoutAssignment); err != nil || !retiredWithoutAssignment {
-		t.Fatalf("saved handle on orphaned creation was not retired without assignment: %t, %v", retiredWithoutAssignment, err)
 	}
 }
 
@@ -507,11 +538,32 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	issuedPiece := f.addPiece(2)
 	issued := f.newBatch()
 	f.advance(f.first, issued)
-	f.advance(f.first, issued)
 	frozenPiece := f.addPiece(3)
 	frozen := f.newBatch()
-	f.advance(f.first, frozen) // Persist the signed request without issue.
-	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 53)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 53)
+	entered, finishSigning := make(chan struct{}), make(chan struct{})
+	defer close(finishSigning)
+	f.sp.onPrepare = func(intent Intent) error {
+		if intent.ID == frozen {
+			close(entered)
+			select {
+			case <-f.ctx.Done():
+				return f.ctx.Err()
+			case <-finishSigning:
+			}
+		}
+		return nil
+	}
+	claim := f.claim(frozen)
+	done := make(chan error, 1)
+	go func() { done <- f.first.advanceBackend(f.ctx, claim) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("old batch did not reach signing: %v", err)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
 	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
 		t.Fatal(err)
 	}
@@ -533,6 +585,10 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkReleased()
+	finishSigning <- struct{}{}
+	if err := <-done; !errors.Is(err, errLostClaim) {
+		t.Fatalf("disable/re-enable let old signer issue: %v", err)
+	}
 	f.advance(f.second, frozen)
 	if len(f.sp.adds) != 2 || f.sp.adds[1].ID != issued || f.sp.adds[1].Creation.DataSetID != f.sp.dataset {
 		t.Fatalf("ineligibility retargeted the issued batch or posted the frozen one: %+v", f.sp.adds)
@@ -550,7 +606,7 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 func TestPostgresBackendCapsPendingBatches(t *testing.T) {
 	f := newBackendTest(t)
 	oldest := f.newBatch()
-	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 54)
+	registerTestDataset(t, f.ctx, f.first.store, "A", 54)
 	for j := 1; j < maxPendingBatches; j++ {
 		f.addPiece(byte(j + 1))
 		f.newBatch()
@@ -563,25 +619,39 @@ func TestPostgresBackendCapsPendingBatches(t *testing.T) {
 
 func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 	f := newBackendTest(t)
+	for index := byte(2); index <= batchLimit; index++ {
+		f.addPiece(index)
+	}
 	first := f.newBatch()
-	laterPiece := f.addPiece(2)
+	laterPiece := f.addPiece(batchLimit + 1)
 	second := f.newBatch()
-	for _, id := range []string{first, second} {
-		f.advance(f.first, id)
+	adjacentPiece := f.addPiece(batchLimit + 2)
+	adjacent := f.newBatch()
+	for _, id := range []string{first, second, adjacent} {
 		f.advance(f.first, id)
 	}
 	orphan := false
-	f.sp.onObserve = func(intent Intent, saved string, _, prior *Inclusion) (Observation, error) {
-		if intent.ID == first && orphan && prior != nil {
-			return Observation{Orphaned: true, Failed: true}, nil
+	f.sp.onObserve = func(intent Intent, saved string) (Observation, error) {
+		firstID := uint64(math.MaxUint64)
+		switch intent.ID {
+		case first:
+			if orphan {
+				return Observation{Failed: true}, nil
+			}
+			firstID -= batchLimit - 1
+		case adjacent:
+			firstID -= batchLimit
 		}
-		return Observation{Inclusion: &Inclusion{TxHash: saved, DataSetID: intent.Creation.DataSetID,
-			ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: []uint64{math.MaxUint64}, Success: true}}, nil
+		return Observation{TxHash: saved, FirstID: firstID}, nil
 	}
 	f.exec(`UPDATE storage_staged_sources SET observed_at = statement_timestamp() - interval '2 hours',
 		retained_until = statement_timestamp() - interval '1 hour' WHERE retrieval_url = $1`, "https://a.test/piece/"+laterPiece)
+	f.advance(f.second, adjacent)
 	f.advance(f.first, first)
 	f.advance(f.second, second)
+	if got, err := f.second.Progress(f.ctx, adjacentPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("adjacent assignment did not establish protection: %+v, %v", got, err)
+	}
 	f.progress([]string{"A"}, nil)
 	got, err := f.second.Progress(f.ctx, laterPiece)
 	if err != nil || len(got.EstablishedProviders) != 0 {
@@ -591,7 +661,10 @@ func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("conflicting assignment published a witness route: %v, %v", routes, err)
 	}
+	f.advance(f.second, first) // Initial nonce audit matches before any reorg alert.
 	orphan = true
+	f.advance(f.second, first)
+	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) { return AuditMismatch, nil }
 	f.advance(f.second, first)
 	f.advance(f.first, second)
 	f.progress(nil, nil)
@@ -635,28 +708,4 @@ func TestPostgresExpiredLastSourceNeedsPositiveRefresh(t *testing.T) {
 	checkRoutes([]string{"https://a.test/piece/" + f.piece})
 	f.freeze(true)
 	f.progress(nil, []string{"A"})
-}
-
-func TestValidateBackendAssignment(t *testing.T) {
-	creation := &Inclusion{DataSetID: 4, ClientDataSetID: uint256.FromUint64(7)}
-	tests := []struct {
-		name string
-		ids  []uint64
-		ok   bool
-	}{
-		{"ends_at_max", []uint64{math.MaxUint64 - 1, math.MaxUint64}, true},
-		{"wraps", []uint64{math.MaxUint64, 0}, false},
-		{"gap", []uint64{7, 9}, false},
-		{"duplicate", []uint64{7, 7}, false},
-		{"missing", []uint64{7}, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateObservation(creation, 2, Observation{Inclusion: &Inclusion{TxHash: hash(1), DataSetID: 4, ClientDataSetID: creation.ClientDataSetID,
-				PieceIDs: tc.ids, Success: true}})
-			if (err == nil) != tc.ok {
-				t.Fatalf("validateObservation(%v) = %v; want valid=%v", tc.ids, err, tc.ok)
-			}
-		})
-	}
 }

@@ -23,7 +23,7 @@ var storageSchema string
 //go:embed networks.sql
 var networkSchema string
 
-const schemaVersion = 16
+const schemaVersion = 18
 
 var errNotInstalled = errors.New("database schema is not installed")
 
@@ -54,11 +54,11 @@ func Install(ctx context.Context, pool *pgxpool.Pool, provision func(context.Con
 		if installed {
 			return ready(ctx, tx)
 		}
-		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
-			return fmt.Errorf("install database schema: %w", err)
-		}
 		if _, err := tx.Exec(ctx, networkSchema, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return fmt.Errorf("install chain registry: %w", err)
+		}
+		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
+			return fmt.Errorf("install database schema: %w", err)
 		}
 		if _, err := tx.Exec(ctx, storageSchema, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return fmt.Errorf("install storage schema: %w", err)

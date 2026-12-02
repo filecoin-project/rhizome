@@ -25,10 +25,7 @@ func InstallDeployment(ctx context.Context, tx pgx.Tx, d Deployment) error {
 	}); err != nil {
 		return err
 	}
-	if err := VerifyDeployment(ctx, tx, d); err != nil {
-		return err
-	}
-	return EnsureBasis(ctx, tx, d.ChainID)
+	return VerifyDeployment(ctx, tx, d)
 }
 
 func VerifyDeployment(ctx context.Context, db chainsql.DBTX, d Deployment) error {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
@@ -23,16 +22,16 @@ const (
 var ErrDatasetCreationLost = errors.New("registered backend dataset creation is no longer canonical")
 
 type backendWork struct {
-	intent                  Intent
-	dataset, profile, payee string
-	statusHash              string
-	keys                    [][]byte
-	prepared                []byte
-	current                 *Inclusion
-	issued, abandoned       bool
-	targetApplies           bool
-	checkedAt, planUntil    time.Time
-	trackUntil              time.Time
+	intent                                    Intent
+	dataset, profile, payee                   string
+	statusHash                                string
+	keys                                      [][]byte
+	prepared                                  []byte
+	issued, abandoned                         bool
+	targetApplies, confirmed, statusDisagrees bool
+	firstID                                   uint64
+	checkedAt, planUntil                      time.Time
+	trackUntil, auditAfter                    time.Time
 }
 
 func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, error) {
@@ -45,9 +44,10 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	work.issued, work.abandoned, work.targetApplies = row.Issued, row.Abandoned, row.TargetApplies
 	work.profile, work.payee = row.RequiredProfile, row.Payee
 	work.checkedAt, work.planUntil, work.trackUntil = row.CheckedAt.Time, row.PlanUntil.Time, row.TrackUntil.Time
+	work.auditAfter = row.AuditAfter.Time
+	work.confirmed, work.firstID, work.statusDisagrees = row.EffectTxHash != "", row.AssignmentFirst, row.StatusDisagrees
 	work.intent = Intent{
 		ID: id, ProviderID: row.ProviderID, Nonce: row.Nonce,
-		Binding: Binding{ChainID: row.ChainID, FWSS: row.Fwss, Verifier: row.Verifier, FilecoinPay: row.FilecoinPay, Payer: row.Payer},
 		Creation: &Inclusion{TxHash: row.CreationTxHash, BlockHash: row.CreationBlockHash,
 			BlockNumber: row.CreationBlockNumber, DataSetID: row.DatasetID, ClientDataSetID: row.ClientDatasetID,
 			Success: true, Finalized: true},
@@ -56,17 +56,8 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	if err != nil {
 		return work, err
 	}
-	if row.EffectTxHash != "" {
-		count := int(row.AssignmentCount)
-		if count != len(work.keys) || count == 0 {
-			return work, errors.New("backend assignment disagrees with its frozen batch")
-		}
-		effect := Inclusion{TxHash: row.EffectTxHash, BlockHash: row.EffectBlockHash, BlockNumber: row.EffectBlockNumber,
-			DataSetID: row.DatasetID, ClientDataSetID: row.ClientDatasetID, Success: true, PieceIDs: make([]uint64, count)}
-		for j := range effect.PieceIDs {
-			effect.PieceIDs[j] = row.AssignmentFirst + uint64(j)
-		}
-		work.current = &effect
+	if work.confirmed && (int(row.AssignmentCount) != len(work.keys) || len(work.keys) == 0) {
+		return work, errors.New("backend assignment disagrees with its frozen batch")
 	}
 	return work, nil
 }
@@ -76,21 +67,18 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	if err != nil {
 		return err
 	}
-	if work.intent.Binding != w.binding {
-		return errors.New("frozen backend operation belongs to a different deployment")
+	if !work.targetApplies && (work.confirmed || !work.abandoned || !work.trackUntil.IsZero()) {
+		return w.publishBackend(ctx, c, work, Observation{}, true)
 	}
-	previous := work.current
-	if !work.targetApplies && (previous != nil || !work.abandoned || !work.trackUntil.IsZero()) {
-		return w.publishBackend(ctx, c, work, Observation{Orphaned: true})
+	if work.confirmed && !work.auditAfter.IsZero() {
+		return w.auditBackend(ctx, c, work)
 	}
-	if previous == nil {
-		if work.abandoned {
-			if work.trackUntil.IsZero() || !work.checkedAt.Before(work.trackUntil) {
-				return w.finishBackend(ctx, c, -1)
-			}
-		} else if work.issued && !work.checkedAt.Before(work.planUntil) {
-			return w.releaseBackend(ctx, c, work, true, true)
-		}
+	if !work.confirmed && work.abandoned &&
+		(work.trackUntil.IsZero() || !work.checkedAt.Before(work.trackUntil)) {
+		return w.finishBackend(ctx, c, -1)
+	}
+	if !work.confirmed && !work.abandoned && !work.checkedAt.Before(work.planUntil) {
+		return w.releaseBackend(ctx, c, work, true, true)
 	}
 	if work.issued && work.statusHash == "" {
 		// The authorization may have escaped, but there is no status resource
@@ -105,55 +93,89 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 		return errors.New("backend operation's original provider and payee are not configured")
 	}
 	ops := provider.Operations
-	if len(work.prepared) == 0 {
-		return w.prepareBackend(ctx, c, work, ops)
-	}
 	if !work.issued {
 		return w.submitBackend(ctx, c, work, ops)
 	}
 
-	observed, observeErr := ops.Observe(ctx, work.prepared, work.statusHash, work.intent.Creation, previous)
-	if errors.Is(observeErr, ErrDatasetCreationLost) {
-		return w.backendRequestError(ctx, c, work, observeErr)
-	}
-	if observed.Orphaned && previous != nil {
-		// Commit positive retirement before trying to install a replacement.
-		return w.publishBackend(ctx, c, work, Observation{Orphaned: true, Failed: observed.Failed})
-	}
-	if observeErr != nil {
-		return observeErr
-	}
-	if err := validateObservation(work.intent.Creation, len(work.keys), observed); err != nil {
+	observed, err := ops.Observe(ctx, work.prepared, work.statusHash)
+	if err != nil {
 		return err
 	}
-	if previous != nil && observed.Failed {
-		return errors.New("backend observation contradicted its validated prior context")
+	if observed.TxHash != "" && (!validHash(observed.TxHash) || observed.Failed ||
+		len(work.keys) == 0 || uint64(len(work.keys)-1) > math.MaxUint64-observed.FirstID) {
+		return errors.New("invalid backend assignment")
 	}
-	if current := observed.Inclusion; current != nil && current.Success {
-		if previous == nil {
-			return w.publishBackend(ctx, c, work, observed)
+	if work.confirmed {
+		disagrees := observed.Failed || observed.TxHash != "" && work.firstID != observed.FirstID
+		if (observed.Failed || observed.TxHash != "") && disagrees != work.statusDisagrees {
+			return w.store.begin(ctx, func(tx pgx.Tx) error {
+				audit, err := storagesql.New(tx).SetBackendDisagreement(ctx, storagesql.SetBackendDisagreementParams{ID: c.id, Disagrees: disagrees})
+				if err != nil {
+					return err
+				}
+				if audit {
+					return finishIO(ctx, tx, c, 0)
+				}
+				return finishIO(ctx, tx, c, watchStatus)
+			})
 		}
-		if !sameEffect(previous, current) {
-			return errors.New("backend effect changed without positive orphan evidence")
-		}
-		if previous.BlockHash != "" && current.BlockHash == "" {
-			current.BlockHash, current.BlockNumber = previous.BlockHash, previous.BlockNumber
-		}
-		if previous.BlockHash != current.BlockHash {
-			return w.publishBackend(ctx, c, work, observed)
-		}
+		return w.finishBackend(ctx, c, watchStatus)
 	}
-	if observed.Failed {
-		return w.publishBackend(ctx, c, work, observed)
-	}
-	if previous != nil {
-		return w.finishBackend(ctx, c, checkInclusion)
+	if observed.TxHash != "" || observed.Failed {
+		return w.publishBackend(ctx, c, work, observed, false)
 	}
 	until := work.planUntil
 	if !work.trackUntil.IsZero() {
 		until = work.trackUntil
 	}
 	return w.finishBackend(ctx, c, min(retryDelay, until.Sub(work.checkedAt)))
+}
+
+// ScheduleBatchAudit requests a fresh chain read for a reported assignment.
+// It does not discover or adopt work that Curio never confirmed.
+func (s *Store) ScheduleBatchAudit(ctx context.Context, batchID string) error {
+	return s.q.RequestBackendAudit(ctx, batchID)
+}
+
+func (w *Worker) auditBackend(ctx context.Context, c ioClaim, work backendWork) error {
+	creation := work.intent.Creation
+	result, err := w.auditBatch(ctx, BatchAudit{
+		DatasetID: creation.DataSetID, Nonce: work.intent.Nonce,
+		FirstID: work.firstID, Count: len(work.keys),
+		NotBefore: work.auditAfter, CreationBlock: creation.BlockNumber, CreationHash: creation.BlockHash,
+	})
+	if err != nil {
+		return err
+	}
+	switch result {
+	case AuditUnknown:
+		return w.finishBackend(ctx, c, retryDelay)
+	case AuditMatch:
+		return w.store.begin(ctx, func(tx pgx.Tx) error {
+			current, err := completeBackendAudit(ctx, storagesql.New(tx), c.id, work.auditAfter)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return finishIO(ctx, tx, c, 0)
+			}
+			return finishIO(ctx, tx, c, watchStatus)
+		})
+	case AuditMismatch:
+		return w.publishBackend(ctx, c, work, Observation{}, true)
+	case AuditDatasetLost:
+		if err := w.store.MarkDatasetLost(ctx, work.dataset); err != nil {
+			return err
+		}
+		return w.publishBackend(ctx, c, work, Observation{}, true)
+	default:
+		return errors.New("invalid backend batch audit result")
+	}
+}
+
+func completeBackendAudit(ctx context.Context, q *storagesql.Queries, id string, after time.Time) (bool, error) {
+	n, err := q.CompleteBackendAudit(ctx, storagesql.CompleteBackendAuditParams{ID: id, AuditAfter: timestamp(after)})
+	return n != 0, err
 }
 
 func (w *Worker) finishBackend(ctx context.Context, c ioClaim, delay time.Duration) error {
@@ -205,30 +227,7 @@ func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work ba
 	return true, nil
 }
 
-func (w *Worker) backendRequestError(ctx context.Context, c ioClaim, work backendWork, err error) error {
-	if !errors.Is(err, ErrDatasetCreationLost) {
-		return err
-	}
-	// The evidence identifies the immutable registered creation. Even a worker
-	// whose I/O lease expired can report that positive loss.
-	if err := w.store.MarkDatasetLost(ctx, work.dataset); err != nil {
-		return err
-	}
-	return w.publishBackend(ctx, c, work, Observation{Orphaned: true})
-}
-
-func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
-	var canPrepare bool
-	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
-		var err error
-		canPrepare, err = w.issueContext(ctx, tx, c, work)
-		if err != nil || !canPrepare {
-			return err
-		}
-		return fenceIO(ctx, tx, c)
-	}); err != nil || !canPrepare {
-		return err
-	}
+func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
 	work.intent.PieceCIDs = make([]string, len(work.keys))
 	for j, key := range work.keys {
 		piece, err := piececid.ParseBinary(key)
@@ -238,21 +237,15 @@ func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork
 		work.intent.PieceCIDs[j] = piece.String()
 	}
 	request, err := ops.Prepare(ctx, work.intent)
+	if errors.Is(err, ErrDatasetCreationLost) {
+		return w.store.MarkDatasetLost(ctx, work.dataset)
+	}
 	if err != nil {
-		return w.backendRequestError(ctx, c, work, err)
+		return err
 	}
 	if len(request) == 0 {
 		return errors.New("provider preparation returned no exact request")
 	}
-	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		if err := storagesql.New(tx).SetBackendPrepared(ctx, storagesql.SetBackendPreparedParams{ID: c.id, Prepared: request}); err != nil {
-			return err
-		}
-		return finishIO(ctx, tx, c, 0)
-	})
-}
-
-func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork, ops Operations) error {
 	var canSubmit bool
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
@@ -260,16 +253,16 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 		if err != nil || !canSubmit {
 			return err
 		}
-		if err := storagesql.New(tx).MarkBackendIssued(ctx, c.id); err != nil {
+		if err := storagesql.New(tx).MarkBackendIssued(ctx, storagesql.MarkBackendIssuedParams{ID: c.id, Prepared: request}); err != nil {
 			return err
 		}
 		return fenceIO(ctx, tx, c)
 	}); err != nil || !canSubmit {
 		return err
 	}
-	hash, err := ops.Submit(ctx, work.prepared, work.intent.Creation)
+	hash, err := ops.Submit(ctx, request)
 	if err != nil {
-		return w.backendRequestError(ctx, c, work, err)
+		return err
 	}
 	if !validHash(hash) {
 		return errors.New("backend submission returned no valid status hash")
@@ -282,38 +275,7 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 	})
 }
 
-func validateObservation(creation *Inclusion, count int, observation Observation) error {
-	i := observation.Inclusion
-	if i == nil {
-		return nil
-	}
-	if !validHash(i.TxHash) || i.BlockHash != "" && !validHash(i.BlockHash) || i.BlockHash == "" && (i.BlockNumber != 0 || i.Finalized) ||
-		i.Success && (observation.Failed || observation.Orphaned) || !i.Success && len(i.PieceIDs) != 0 {
-		return errors.New("invalid backend inclusion evidence")
-	}
-	if !i.Success {
-		return nil
-	}
-	if i.DataSetID != creation.DataSetID || i.ClientDataSetID != creation.ClientDataSetID || len(i.PieceIDs) != count || count == 0 {
-		return errors.New("AddPieces inclusion differs from the frozen batch")
-	}
-	if uint64(len(i.PieceIDs)-1) > math.MaxUint64-i.PieceIDs[0] {
-		return errors.New("AddPieces assignment overflows uint64")
-	}
-	for j, id := range i.PieceIDs {
-		if id != i.PieceIDs[0]+uint64(j) {
-			return errors.New("AddPieces outcome does not preserve ordered assignments")
-		}
-	}
-	return nil
-}
-
-func sameEffect(a, b *Inclusion) bool {
-	return a.TxHash == b.TxHash && (a.BlockHash == "" || b.BlockHash == "" || a.BlockHash == b.BlockHash && a.BlockNumber == b.BlockNumber) &&
-		a.DataSetID == b.DataSetID && a.ClientDataSetID == b.ClientDataSetID && slices.Equal(a.PieceIDs, b.PieceIDs)
-}
-
-func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork, observation Observation) error {
+func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork, observed Observation, retire bool) error {
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
 		if err := lockProtection(ctx, tx, work.keys, work.profile); err != nil {
 			return err
@@ -323,10 +285,23 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 		if err != nil {
 			return err
 		}
-		observation.Orphaned = observation.Orphaned || !target.Applies
-		if observation.Orphaned {
-			if work.current != nil {
+		if retire || !target.Applies {
+			if target.Applies && work.confirmed {
+				current, err := completeBackendAudit(ctx, q, c.id, work.auditAfter)
+				if err != nil {
+					return err
+				}
+				if !current {
+					return finishIO(ctx, tx, c, 0)
+				}
+			}
+			if work.confirmed {
 				if err := q.ClearBackendEffect(ctx, c.id); err != nil {
+					return err
+				}
+				if err := q.WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
+					PieceCids: work.keys, RequiredProfile: work.profile,
+				}); err != nil {
 					return err
 				}
 			}
@@ -334,44 +309,28 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 			// Stop polling it and replan a fresh Add.
 			return abandonBackend(ctx, tx, c, work, target.Applies, false)
 		}
-		if observation.Failed {
+		if observed.TxHash == "" {
 			return abandonBackend(ctx, tx, c, work, true, false)
 		}
-		i := observation.Inclusion
-		if work.current == nil {
-			if len(i.PieceIDs) != len(work.keys) {
-				return errors.New("backend outcome did not map every frozen entry")
-			}
-			first, last := i.PieceIDs[0], i.PieceIDs[len(i.PieceIDs)-1]
-			// Serialize assignments at the exact on-chain dataset ID; a
-			// replacement incarnation could reuse that numeric identity.
-			// (The other incarnation's registered anchor is distinct.)
-			if err := q.LockAssignmentDataset(ctx, i.DataSetID); err != nil {
-				return err
-			}
-			overlaps, err := q.OverlappingAssignment(ctx, storagesql.OverlappingAssignmentParams{
-				DatasetID: i.DataSetID, ID: c.id, FirstID: first, LastID: last,
-			})
-			if err != nil {
-				return err
-			}
-			if overlaps {
-				// Neither observation proves the other batch is orphaned.
-				// Keep polling the saved status without claiming membership.
-				return finishIO(ctx, tx, c, retryDelay)
-			}
+		// The target row serializes all assignments for the active registration.
+		overlaps, err := q.OverlappingAssignment(ctx, storagesql.OverlappingAssignmentParams{
+			DatasetID: work.dataset, ID: c.id,
+			FirstID: observed.FirstID, AssignmentCount: int32(len(work.keys)),
+		})
+		if err != nil {
+			return err
 		}
-		var blockNumber *uint64
-		if i.BlockHash != "" {
-			blockNumber = &i.BlockNumber
+		if overlaps {
+			// A conflicting provider result does not invalidate either batch.
+			return finishIO(ctx, tx, c, retryDelay)
 		}
 		if err := q.SetBackendEffect(ctx, storagesql.SetBackendEffectParams{
-			ID: c.id, TxHash: i.TxHash, BlockHash: i.BlockHash, BlockNumber: blockNumber,
-			AssignmentFirst: i.PieceIDs[0], AssignmentCount: int32(len(i.PieceIDs)),
+			ID: c.id, TxHash: observed.TxHash,
+			AssignmentFirst: observed.FirstID, AssignmentCount: int32(len(work.keys)),
 		}); err != nil {
 			return err
 		}
-		return finishIO(ctx, tx, c, checkInclusion)
+		return finishIO(ctx, tx, c, retryDelay)
 	})
 }
 

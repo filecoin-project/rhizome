@@ -116,15 +116,14 @@ func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storage
 		// Choose add nonces from the low 63 bits so provisioning can avoid this range.
 		nonce = binary.BigEndian.Uint64(seed[:]) & (1<<63 - 1)
 	}
-	intent := Intent{ID: id, ProviderID: destination.ProviderID, Binding: w.binding,
+	intent := Intent{ID: id, ProviderID: destination.ProviderID,
 		Nonce: nonce, Creation: creation, PieceCIDs: pieces}
-	if err := claimBatchIntent(ctx, tx, &intent); err != nil {
+	if err := claimBatchIntent(ctx, tx, w.binding, &intent); err != nil {
 		return err
 	}
 	q := storagesql.New(tx)
 	if err := q.FreezeBatch(ctx, storagesql.FreezeBatchParams{
-		ID: id, DatasetID: dataset, TargetDatasetID: creation.DataSetID, RequiredProfile: destination.RequiredProfile,
-		Nonce: nonce, PlanBudgetMs: backendPlanBudget.Milliseconds(),
+		ID: id, DatasetID: dataset, Nonce: nonce, PlanBudgetMs: backendPlanBudget.Milliseconds(),
 	}); err != nil {
 		return err
 	}
@@ -137,7 +136,7 @@ func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storage
 	return queueIO(ctx, tx, id, "backend")
 }
 
-func claimBatchIntent(ctx context.Context, tx pgx.Tx, intent *Intent) error {
+func claimBatchIntent(ctx context.Context, tx pgx.Tx, binding Binding, intent *Intent) error {
 	// The receipt anchor gates local issue; the chain and client dataset IDs
 	// are the immutable dataset inputs to the authorization digest.
 	var account struct {
@@ -148,7 +147,7 @@ func claimBatchIntent(ctx context.Context, tx pgx.Tx, intent *Intent) error {
 		PieceCIDs        []string
 	}
 	account.ID, account.ProviderID = intent.ID, intent.ProviderID
-	account.Binding, account.Nonce, account.PieceCIDs = intent.Binding, intent.Nonce, intent.PieceCIDs
+	account.Binding, account.Nonce, account.PieceCIDs = binding, intent.Nonce, intent.PieceCIDs
 	account.DataSetID, account.ClientDataSetID = intent.Creation.DataSetID, intent.Creation.ClientDataSetID
 	semantic, err := json.Marshal(account)
 	if err != nil {
@@ -160,7 +159,7 @@ func claimBatchIntent(ctx context.Context, tx pgx.Tx, intent *Intent) error {
 		return err
 	}
 	return txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{
-		ChainID: intent.Binding.ChainID, Payer: intent.Binding.Payer,
+		ChainID: binding.ChainID, Payer: binding.Payer,
 		Nonce: uint256.FromUint64(intent.Nonce), Role: "add", AuthorizationDigest: digest[:],
 	}})
 }

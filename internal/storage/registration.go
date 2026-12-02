@@ -24,7 +24,7 @@ type DatasetRegistration struct {
 func (s *Store) RegisterDataset(ctx context.Context, r DatasetRegistration) (string, error) {
 	a := r.Creation
 	if r.ProviderID == "" || r.Profile != placementprofile.Standard ||
-		!a.Success || !a.Finalized || a.DataSetID == 0 || len(a.PieceIDs) != 0 ||
+		!a.Success || !a.Finalized || a.DataSetID == 0 ||
 		!validHash(a.TxHash) || !validHash(a.BlockHash) {
 		return "", errors.New("registration requires a verified standard backend dataset creation")
 	}
@@ -47,7 +47,7 @@ func (s *Store) RegisterDataset(ctx context.Context, r DatasetRegistration) (str
 		}
 		params := storagesql.InsertRegistrationParams{
 			ProviderID: r.ProviderID,
-			Profile: r.Profile, Payer: strings.ToLower(r.Payer), Payee: strings.ToLower(r.Payee),
+			Profile:    r.Profile, Payee: strings.ToLower(r.Payee),
 			AssignedDatasetID: a.DataSetID, ClientDatasetID: a.ClientDataSetID,
 			CreationTxHash: strings.ToLower(a.TxHash), CreationBlockHash: strings.ToLower(a.BlockHash), CreationBlockNumber: a.BlockNumber,
 		}
@@ -76,7 +76,7 @@ func (s *Store) SetDatasetEligible(ctx context.Context, id string, eligible bool
 		if eligible {
 			return nil
 		}
-		return q.WakeUnissuedRegistrationBatches(ctx, id)
+		return q.AbandonUnissuedRegistrationBatches(ctx, id)
 	})
 }
 
@@ -92,7 +92,7 @@ func (s *Store) MarkDatasetLost(ctx context.Context, id string) error {
 		if n == 0 {
 			return errors.New("backend dataset is not registered")
 		}
-		return q.WakeUnissuedRegistrationBatches(ctx, id)
+		return q.AbandonUnissuedRegistrationBatches(ctx, id)
 	})
 }
 

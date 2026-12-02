@@ -107,6 +107,33 @@ func (q *Queries) ProviderCoverage(ctx context.Context, arg ProviderCoveragePara
 	return items, nil
 }
 
+const saveBackendBinding = `-- name: SaveBackendBinding :exec
+INSERT INTO storage_backend_binding (chain_id, payer)
+SELECT n.chain_id, $1::text FROM chain_networks n
+WHERE n.chain_id = $2::bigint AND n.fwss = $3::text
+    AND n.verifier = $4::text AND n.filecoin_pay = $5::text
+ON CONFLICT DO NOTHING
+`
+
+type SaveBackendBindingParams struct {
+	Payer       string
+	ChainID     int64
+	Fwss        string
+	Verifier    string
+	FilecoinPay string
+}
+
+func (q *Queries) SaveBackendBinding(ctx context.Context, arg SaveBackendBindingParams) error {
+	_, err := q.db.Exec(ctx, saveBackendBinding,
+		arg.Payer,
+		arg.ChainID,
+		arg.Fwss,
+		arg.Verifier,
+		arg.FilecoinPay,
+	)
+	return err
+}
+
 const saveSource = `-- name: SaveSource :exec
 INSERT INTO storage_staged_sources AS s
     (piece_cid, provider_id, reference, access_mode, access_scope, retrieval_url, observed_at, retained_until)
@@ -165,8 +192,9 @@ func (q *Queries) ScheduleProtectionWork(ctx context.Context, arg ScheduleProtec
 }
 
 const verifyBinding = `-- name: VerifyBinding :one
-SELECT chain_id, fwss, verifier, filecoin_pay, payer
-FROM storage_backend_binding WHERE singleton
+SELECT n.chain_id, n.fwss, n.verifier, n.filecoin_pay, pin.payer
+FROM storage_backend_binding pin JOIN chain_networks n USING (chain_id)
+WHERE pin.singleton
 `
 
 type VerifyBindingRow struct {

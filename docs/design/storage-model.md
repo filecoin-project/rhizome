@@ -61,9 +61,9 @@ Alice and Bob can share the same three placements if they request the same piece
 
 Client deletion is required for release of a live membership. These are retention rules for the existing deletion design, not a new lifecycle or schema; client removal and backend release are not implemented end to end.
 
-After canonical inclusion of [`PiecesScheduledForRemoval`](https://github.com/FilOzone/pdp/blob/4d6b30f95845ca5ef35f9430a3a3f435af54d291/src/PDPVerifier.sol#L1029-L1040) for an exact membership, Client applies `retain_for_proving` with the scheduling outcome under the affected planning-key lock. Do not intentionally downsize usable committed copies for that key while the entry can be challenged. If no continuing, authorized, witness-capable committed copy remains for the key, plan to establish one. Staging may supply witnesses or repair bytes but does not satisfy this requirement. Other entries still require their normal protection.
+Canonical [`PiecesScheduledForRemoval`](https://github.com/FilOzone/pdp/blob/4d6b30f95845ca5ef35f9430a3a3f435af54d291/src/PDPVerifier.sol#L1029-L1040) does not change demand. Maintain the normal three-SP target while the entry can be challenged and while removal is below the confidence gate. There is no separate one-copy retention mode.
 
-Proving supplies the exact [`PiecesRemoved`](https://github.com/FilOzone/pdp/blob/4d6b30f95845ca5ef35f9430a3a3f435af54d291/src/PDPVerifier.sol#L1093-L1110) outcome to Client. Release only that entry's demand when removal meets the [irreversible-action confidence gate](execution-and-integrations.md#chain-confidence-for-irreversible-actions). Preserve the exact membership and release evidence; revalidate before authorizing or issuing dependent removal. If a reorg invalidates removal or its confidence, restore `retain_for_proving` if the schedule still applies, or normal protection if the schedule is gone and the membership remains live. Correct the Client decision and wake its planning key in one transaction. Preserve escaped removal intent for reconciliation; never apply an old outcome to a re-added membership. Loss or surplus of backend copies is not client deletion.
+Proving supplies the exact [`PiecesRemoved`](https://github.com/FilOzone/pdp/blob/4d6b30f95845ca5ef35f9430a3a3f435af54d291/src/PDPVerifier.sol#L1093-L1110) outcome to Client. Release only that entry’s demand when removal meets the [irreversible-action confidence gate](execution-and-integrations.md#chain-confidence-for-irreversible-actions). Preserve the exact membership and release evidence; revalidate before authorizing or issuing dependent removal. If a reorg invalidates the removal or its confidence, restore full demand and wake the planning key in the same transaction. Preserve escaped removal intent; never apply an old outcome to a re-added membership. Loss or surplus of backend copies is not client deletion.
 
 ## Invariants and atomicity
 
@@ -154,17 +154,19 @@ These records describe the approved [target model](greenfield-domain-and-data-mo
 
 ### Acceptance records
 
-The target `chains` registry implements the immutable bindings and unique backend designation in [reuse compatibility](#reuse-compatibility). Client route enablement is separate from chain registration.
+The chain registry owns the immutable contract bindings and the current branch generation, keyed by `chain_id`. Client rows resolve FWSS from that key. Client route enablement is separate from chain registration; the backend pin references its registered chain.
 
-Client owns `client_datasets`, with stable local identity and unique `(chain_id, payer, client_dataset_id)`. Create-and-add reserves it provisionally at acceptance, with the placement profile derived from signed creation metadata. Client binds the verifier dataset ID to the applicable creation result. An append preserves the exact expected route and creation binding; escaped appends are never retargeted.
+Client owns `client_datasets`, with stable local identity, immutable payer, payee, FWSS client dataset ID and placement profile, and unique `(chain_id, payer, client_dataset_id)`. Create-and-add reserves it provisionally at acceptance, with the placement profile derived from signed creation metadata. Client binds the verifier dataset ID to the applicable creation result. An append preserves the exact expected route and creation binding; escaped appends are never retargeted.
 
 Client owns `admissions` (dataset reference, operation kind, accepted request, durable transaction reference) and `admission_entries` (ordered identities, PieceCID references and original grant attribution). Record these atomically in the [acceptance transaction](storage-workflows.md#acceptance-and-concurrent-replay).
+
+Transaction management owns the accepted append target and expected entry count. It retains the original creation reference, height and hash; it derives the payer, payee and FWSS client dataset ID from the pinned Client dataset, never from a later creation result or live route.
 
 Transaction management owns `fwss_nonce_claims`: each `(chain_id, payer, nonce)` maps to its logical operation, authorization digest and role. Create-and-add claims both the client dataset ID and the add nonce. Client and backend claims share the namespace for the same payer on the same chain. Still verify the pinned FWSS address in calls and signatures. Owners claim through Transaction management in key order in the same commit as their operation.
 
 Owner APIs validate authorization bindings, complete nonce claims and contiguous entry indexes before commit.
 
-Client owns `upload_grants`: upload ID, client chain, provider and requester bindings where applicable, size/CID bounds, and creation/handoff expiry. There is no dataset reference: upload can precede create-and-add. The [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) owns authenticated binding. A grant locates a source; it is not an admission, nonce claim, or evidence of uploaded bytes.
+Client owns `upload_grants`: upload ID, client chain, provider and requester bindings where applicable, size/CID bounds, and creation/handoff expiry. There is no dataset reference: upload can precede create-and-add. An entry can only reference a grant for the same requester and chain as its admission. The [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) owns authenticated binding. A grant locates a source; it is not an admission, nonce claim, or evidence of uploaded bytes.
 
 Retain the complete typed accepted envelope, including the original domain, digests, signed fields and array order, dataset route or creation variant/terms, and exact call. Equivalent encodings and separately valid equivalent signatures compare equal on replay; execution keeps the first accepted authorization and call.
 
@@ -196,9 +198,9 @@ Storage records durable effects and the exact facts used to select them:
 
 | Storage-management record | Required fields and constraints |
 | --- | --- |
-| Backend dataset | Immutable local incarnation on the pinned backend chain; exact creation anchor, registry SP, verifier and FWSS client IDs, payer/payee and verified placement profile. See [operator registration](storage-workflows.md#backend-destination-registration-and-eligibility). |
+| Backend dataset | Immutable local incarnation on the pinned backend chain; exact creation anchor, registry SP, verifier and FWSS client IDs, payee and verified placement profile. Validate the payer against the backend pin. See [operator registration](storage-workflows.md#backend-destination-registration-and-eligibility). |
 | Transfer | One planning key and destination SP, exact source and access, stable replay identity and reservation deadline. Success publishes the staged source. |
-| Commitment batch | Exact destination, nonce claim, ordered payload, signed request and issue/status handles, with reservation and late-poll deadlines. Each ordered entry names a PieceCID and exact staged source. |
+| Commitment batch | Reference to the exact registered dataset, which supplies the verifier dataset ID and placement profile; nonce claim, ordered payload, signed request and issue/status handles, with reservation and late-poll deadlines. Each ordered entry names a PieceCID and exact staged source. |
 | Staged source | Stable SP, PieceCID, access scope, exact staging reference where available, and current retention. Keep the requested deadline for an unresolved refresh. |
 | Backend membership | A correlated batch result stores the first piece ID and count. Derive each exact membership from its frozen entry. Applicability depends on the effect and exact parent creation, not eligibility for new batches. |
 | Backend removal (planned) | Keep the immutable target, exact placement, and applicable membership evidence. Revalidate before issue and apply outcomes to that binding even if demand has since changed. |

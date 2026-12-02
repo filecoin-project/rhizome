@@ -58,7 +58,7 @@ LEFT JOIN storage_batch_entries e ON e.id = t.source_entry_id
 LEFT JOIN storage_batches b ON b.id = e.batch_id
 JOIN storage_datasets d ON d.id = b.dataset_id OR (
     (d.provider_id, d.profile) = (t.provider_id, t.required_profile)
-        AND d.payee = $1::text AND d.new_work_after IS NOT NULL)
+        AND d.payee = $1::text AND d.accepts_additions)
 WHERE t.id = $2::text::uuid AND t.issued_at IS NULL
 ORDER BY d.id FOR SHARE OF d
 `
@@ -150,7 +150,7 @@ func (q *Queries) MarkSourceUnavailable(ctx context.Context, arg MarkSourceUnava
 const pullIssueState = `-- name: PullIssueState :one
 SELECT t.issued_at, coalesce(t.plan_until > clock_timestamp() AND
     EXISTS (SELECT 1 FROM storage_datasets d
-        WHERE d.id = ANY($1::text[]::uuid[]) AND d.new_work_after IS NOT NULL
+        WHERE d.id = ANY($1::text[]::uuid[]) AND d.accepts_additions
             AND d.payee = $2::text AND (d.provider_id, d.profile) = (t.provider_id, t.required_profile)) AND
     CASE WHEN t.source_id IS NOT NULL THEN
         s.provider_id <> t.provider_id AND s.access_mode = 'public' AND s.unavailable_at IS NULL AND

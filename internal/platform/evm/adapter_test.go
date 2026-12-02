@@ -23,18 +23,20 @@ import (
 )
 
 type testChain struct {
-	block       *chainevidence.Block
-	cfg         Config
-	calldata    []byte
-	value       *big.Int
-	reject      error
-	listenerErr error
-	datasetID   *big.Int
-	historic    *chainevidence.Block
-	other       *chainevidence.Block
-	tx          map[string]any
-	receipt     map[string]any
-	broadcasted []byte
+	block        *chainevidence.Block
+	cfg          Config
+	calldata     []byte
+	value        *big.Int
+	reject       error
+	listenerErr  error
+	datasetID    *big.Int
+	historic     *chainevidence.Block
+	other        *chainevidence.Block
+	finalized    *chainevidence.Block
+	finalizedErr error
+	tx           map[string]any
+	receipt      map[string]any
+	broadcasted  []byte
 }
 
 func newTestAdapter(t *testing.T, stub *testChain) *Adapter {
@@ -65,6 +67,9 @@ func fixtureBlock() *chainevidence.Block {
 func (s *testChain) GetBlockByNumber(_ context.Context, at string, full bool) (*chainevidence.Block, error) {
 	if full {
 		return nil, errors.New("unexpected full block query")
+	}
+	if at == "finalized" {
+		return s.finalized, s.finalizedErr
 	}
 	if s.block != nil && (at == "latest" || at == hexutil.EncodeUint64(uint64(*s.block.Number))) {
 		return s.block, nil
@@ -542,5 +547,47 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	stub.block = nil
 	if canonical, err := a.Canonical(ctx, 37, receipt.BlockHash); canonical || err != nil {
 		t.Fatalf("shorter fork must invalidate higher blocks: %t %v", canonical, err)
+	}
+}
+
+func TestRecheckReceiptBlockRequiresCanonicalFinalityEvidence(t *testing.T) {
+	receipt := fixtureBlock()
+	orphan := &chainevidence.Block{Hash: common.HexToHash("0xdead"), Number: receipt.Number}
+	earlier := &chainevidence.Block{Hash: common.HexToHash("0x36"), Number: new(hexutil.Uint64(36))}
+	anchor := &chainevidence.Block{Hash: common.HexToHash("0x38"), Number: new(hexutil.Uint64(38))}
+	conflicting := &chainevidence.Block{Hash: common.HexToHash("0xc38"), Number: anchor.Number}
+	linked := *anchor
+	linked.ParentHash = receipt.Hash
+	for _, tt := range []struct {
+		name                             string
+		atReceipt, atAnchor, taggedFinal *chainevidence.Block
+		tagErr                           error
+		untrusted                        bool
+		canonical, finalized, uncertain  bool
+	}{
+		{name: "finalized receipt itself", atReceipt: receipt, taggedFinal: receipt, canonical: true, finalized: true},
+		{name: "receipt before verified final block", atReceipt: receipt, atAnchor: anchor, taggedFinal: anchor, canonical: true, finalized: true},
+		{name: "height alone does not finalize an orphan", atReceipt: orphan, atAnchor: anchor, taggedFinal: anchor},
+		{name: "conflicting finalized anchor", atReceipt: orphan, atAnchor: conflicting, taggedFinal: anchor, uncertain: true},
+		{name: "conflicting finalized tag at receipt height", atReceipt: orphan, taggedFinal: receipt, uncertain: true},
+		{name: "conflicting parent behind verified anchor", atReceipt: orphan, atAnchor: &linked, taggedFinal: &linked, uncertain: true},
+		{name: "unfinalized", atReceipt: receipt, taggedFinal: earlier, canonical: true},
+		{name: "finalized tag unsupported", atReceipt: receipt, tagErr: errors.New("unsupported block tag"), canonical: true},
+		{name: "finalized tag unavailable", atReceipt: receipt, canonical: true},
+		{name: "unfinalized fork without finalized tag", atReceipt: orphan},
+		{name: "lagging finalized block index", atReceipt: orphan, taggedFinal: anchor, uncertain: true},
+		{name: "lagging canonical index", atAnchor: anchor, taggedFinal: anchor, uncertain: true},
+		{name: "untrusted RPC aliases finalized to latest", atReceipt: receipt, taggedFinal: receipt, untrusted: true, canonical: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &testChain{cfg: fixtureConfig(), block: tt.atReceipt, historic: tt.atAnchor, finalized: tt.taggedFinal, finalizedErr: tt.tagErr}
+			stub.cfg.TrustFinalizedTag = !tt.untrusted
+			a := newTestAdapter(t, stub)
+			canonical, finalized, err := a.RecheckReceiptBlock(t.Context(), uint64(*receipt.Number), receipt.Hash)
+			if canonical != tt.canonical || finalized != tt.finalized || (err != nil) != tt.uncertain {
+				t.Fatalf("canonical=%t finalized=%t err=%v; want canonical=%t finalized=%t uncertainty=%t",
+					canonical, finalized, err, tt.canonical, tt.finalized, tt.uncertain)
+			}
+		})
 	}
 }

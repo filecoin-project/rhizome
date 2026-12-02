@@ -32,8 +32,8 @@ const (
 // Reference identifies a direct upload by PieceCID at that provider and access binding.
 type StagedSource struct {
 	PieceCID, ProviderID, Reference, RetrievalURL string
-	AccessMode, AccessScope                      string
-	ObservedAt, RetainedUntil                    time.Time
+	AccessMode, AccessScope                       string
+	ObservedAt, RetainedUntil                     time.Time
 }
 
 // Binding identifies the single deployment against which this store protects pieces.
@@ -87,13 +87,13 @@ func (s *Store) InstallBinding(ctx context.Context, tx pgx.Tx, b Binding) error 
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO storage_backend_binding
-		(chain_id, fwss, verifier, filecoin_pay, payer)
-		VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-		b.ChainID, b.FWSS, b.Verifier, b.FilecoinPay, b.Payer); err != nil {
+	q := storagesql.New(tx)
+	if err := q.SaveBackendBinding(ctx, storagesql.SaveBackendBindingParams{
+		ChainID: b.ChainID, Fwss: b.FWSS, Verifier: b.Verifier, FilecoinPay: b.FilecoinPay, Payer: b.Payer,
+	}); err != nil {
 		return err
 	}
-	return verifyBinding(ctx, storagesql.New(tx), b)
+	return verifyBinding(ctx, q, b)
 }
 
 // VerifyBinding fails closed when the database has no matching backend pin.

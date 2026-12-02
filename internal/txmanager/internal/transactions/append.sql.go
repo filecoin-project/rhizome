@@ -35,7 +35,7 @@ const trackedCreationOutcome = `-- name: TrackedCreationOutcome :one
 SELECT coalesce(a.receipt_block_hash, '')::text AS block_hash, coalesce(a.receipt_block_number, 0)::uint64 AS block_number,
        (a.state = 'confirmed')::boolean AS success, a.receipt_dataset_id AS dataset_id
 FROM tx_requests a
-JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id AND b.branch = a.validated_branch
+JOIN chain_networks b ON b.chain_id = a.chain_id AND (a.receipt_finalized OR b.branch = a.validated_branch)
 WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_block_hash IS NOT NULL
 `
 
@@ -61,19 +61,28 @@ func (q *Queries) TrackedCreationOutcome(ctx context.Context, id pgtype.UUID) (T
 const trackedCreationSigned = `-- name: TrackedCreationSigned :one
 SELECT EXISTS (
     SELECT 1 FROM tx_requests a JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
+    JOIN chain_networks n ON n.chain_id = a.chain_id
+    JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id) AND c.create_nonce IS NOT NULL
+    JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
     WHERE a.id = $1::uuid AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
-      AND a.chain_id = $2::bigint AND a.fwss = $3::text
-      AND a.wake_key = $4::uuid AND a.sender = $5::text AND a.target = $6::text
+      AND a.chain_id = $2::bigint AND n.fwss = $3::text
+      AND a.wake_key = $4::uuid AND d.id = a.wake_key
+      AND a.sender = $5::text AND a.target = $6::text
+      AND d.client_dataset_id = $7::"numeric"
+      AND d.payer = $8::text AND d.payee = $9::text
 )::boolean
 `
 
 type TrackedCreationSignedParams struct {
-	ID      pgtype.UUID
-	ChainID int64
-	Fwss    string
-	WakeKey pgtype.UUID
-	Sender  string
-	Target  string
+	ID              pgtype.UUID
+	ChainID         int64
+	Fwss            string
+	WakeKey         pgtype.UUID
+	Sender          string
+	Target          string
+	ClientDatasetID uint256.Int
+	Payer           string
+	Payee           string
 }
 
 func (q *Queries) TrackedCreationSigned(ctx context.Context, arg TrackedCreationSignedParams) (bool, error) {
@@ -84,6 +93,9 @@ func (q *Queries) TrackedCreationSigned(ctx context.Context, arg TrackedCreation
 		arg.WakeKey,
 		arg.Sender,
 		arg.Target,
+		arg.ClientDatasetID,
+		arg.Payer,
+		arg.Payee,
 	)
 	var column_1 bool
 	err := row.Scan(&column_1)

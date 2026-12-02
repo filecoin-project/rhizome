@@ -98,7 +98,7 @@ WITH bindings AS (
     FROM storage_datasets d
     JOIN ROWS FROM (unnest($3::text[]), unnest($4::text[])) AS cfg(id, payee)
         ON (cfg.id, cfg.payee) = (d.provider_id, d.payee)
-    WHERE d.new_work_after IS NOT NULL AND d.profile = $5
+    WHERE d.accepts_additions AND d.profile = $5
         AND NOT EXISTS (SELECT 1 FROM storage_coverage c
             WHERE (c.piece_cid, c.required_profile, c.provider_id) = ($6, d.profile, d.provider_id))
         AND NOT EXISTS (SELECT 1 FROM storage_batch_cooldowns b

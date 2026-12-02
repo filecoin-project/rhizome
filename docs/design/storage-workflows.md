@@ -100,7 +100,7 @@ Persist each pull's stable identity, exact source and destination, and reservati
 
 Build a batch from retained staging at one SP with current compatible demand. Follow the [batch rules](storage-model.md#multi-piece-batches-and-lock-order); no ready-placement record is required.
 
-Before POST, persist the exact signed request and mark it possibly issued. Save the original status hash from Curio's `201 Location`, if received; takeover with a hash polls it. Follow the [backend status and nonconfirmation rules](execution-and-integrations.md#curio-backend-commitments) if the response or handle is lost; never replay a possibly-issued POST.
+After signing, save the exact request and mark it possibly issued in the same commit, then POST once. Save the original status hash from Curio’s `201 Location`; takeover with a hash polls it. Follow the [backend status and recovery contract](execution-and-integrations.md#curio-backend-commitments) if the response or handle is lost.
 
 ### 6. Read client-facing outcomes
 
@@ -154,7 +154,7 @@ Before registration, verify the exact canonical creation at configured depth: it
 
 Assign new work only to applicable, eligible destinations matching the provider and required profile. Configured eligibility alone is not evidence of healthy, funded capacity; follow [funding policy](funding-and-lifecycle.md) for admission and fulfillment constraints. Rotate normal and repair batches across compatible eligible destinations. If none remain, leave the deficit due and visible. Staging can proceed independently, but it does not count as established protection.
 
-Ineligibility stops new assignments and prevents first issue of older batches. Continue reconciling possibly-issued batches against their original incarnation; applicable old memberships still count. Positive loss stops counting the affected copies. Transient status failures alone do not prove loss.
+Making a destination ineligible abandons its unissued batches in the same transaction. Continue reconciling possibly-issued batches against their original incarnation; existing memberships still count. Positive loss stops counting the affected copies. Transient status failures alone do not prove loss.
 
 ### Inclusion and reorgs
 

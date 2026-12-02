@@ -24,7 +24,7 @@ const (
 )
 
 type transactionChain interface {
-	Canonical(ctx context.Context, blockNumber uint64, blockHash common.Hash) (bool, error)
+	RecheckReceiptBlock(ctx context.Context, blockNumber uint64, blockHash common.Hash) (canonical, finalized bool, err error)
 	SenderNonce(ctx context.Context) (uint64, error)
 	Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (evm.Signed, error)
 	SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (evm.Signed, error)
@@ -145,14 +145,14 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	}
 
 	if claim.Receipt != nil {
-		canonical, err := a.chain.Canonical(ctx, claim.Receipt.BlockNumber, common.HexToHash(claim.Receipt.BlockHash))
+		canonical, finalized, err := a.chain.RecheckReceiptBlock(ctx, claim.Receipt.BlockNumber, common.HexToHash(claim.Receipt.BlockHash))
 		if err != nil {
 			return err
 		}
 		if !canonical {
 			return a.db.ClearReceipt(ctx, claim, 0)
 		}
-		return a.db.validateReceiptBranch(ctx, claim, recheckAfter)
+		return a.db.validateReceiptBranch(ctx, claim, finalized, recheckAfter)
 	}
 
 	if claim.issued {

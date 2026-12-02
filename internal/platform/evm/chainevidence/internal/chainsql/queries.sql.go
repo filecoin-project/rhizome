@@ -10,22 +10,11 @@ import (
 )
 
 const advanceBasis = `-- name: AdvanceBasis :exec
-UPDATE chain_reconciliation_basis SET branch = branch + 1 WHERE chain_id = $1
+UPDATE chain_networks SET branch = branch + 1 WHERE chain_id = $1
 `
 
 func (q *Queries) AdvanceBasis(ctx context.Context, chainID int64) error {
 	_, err := q.db.Exec(ctx, advanceBasis, chainID)
-	return err
-}
-
-const ensureBasis = `-- name: EnsureBasis :exec
-INSERT INTO chain_reconciliation_basis (chain_id)
-VALUES ($1)
-ON CONFLICT DO NOTHING
-`
-
-func (q *Queries) EnsureBasis(ctx context.Context, chainID int64) error {
-	_, err := q.db.Exec(ctx, ensureBasis, chainID)
 	return err
 }
 
@@ -53,7 +42,7 @@ func (q *Queries) InsertChainNetwork(ctx context.Context, arg InsertChainNetwork
 }
 
 const lockBasis = `-- name: LockBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1 FOR NO KEY UPDATE
+SELECT branch FROM chain_networks WHERE chain_id = $1 FOR NO KEY UPDATE
 `
 
 func (q *Queries) LockBasis(ctx context.Context, chainID int64) (int64, error) {
@@ -89,7 +78,7 @@ func (q *Queries) MatchDeployment(ctx context.Context, arg MatchDeploymentParams
 }
 
 const shareBasis = `-- name: ShareBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1 FOR SHARE
+SELECT branch FROM chain_networks WHERE chain_id = $1 FOR SHARE
 `
 
 func (q *Queries) ShareBasis(ctx context.Context, chainID int64) (int64, error) {
