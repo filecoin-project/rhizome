@@ -4,9 +4,7 @@ This document describes the MSP service's responsibilities, how its modules coop
 
 ## Product objective
 
-MSP improves the durability of the FOC offering. A client uploads data to one location and keeps the service funded. MSP verifies storage and restores protection as providers fail.
-
-Durability depends on how many copies remain usable, how often and how closely failures coincide, and how long data stays below the protection target. Detection, scheduling, transfer, and commitment latency all contribute to that exposure. A quantitative guarantee requires explicit assumptions and targets.
+The [product goals](product-goals.md) define the client experience, protection target, and release scope. This document describes the system that delivers them.
 
 ## Agreed direction
 

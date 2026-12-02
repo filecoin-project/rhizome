@@ -145,6 +145,7 @@ To use published files already on disk, run `bash dev/gen-contract-abi.sh /path/
 
 ## Design
 
+- [Product goals](docs/product-goals.md) — client experience, protection target, and release scope.
 - [Direct tus upload proposal](docs/proposals/tus-upload-proposal.md) — standalone proposal for resumable uploads to storage providers.
 - [Curio inclusion proof proposal](docs/proposals/curio-inclusion-proof-proposal.md) — PieceCID-based Merkle witnesses for staged and committed data.
 - [Architecture](docs/architecture.md) — service boundaries and responsibilities.

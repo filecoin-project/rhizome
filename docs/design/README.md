@@ -2,7 +2,7 @@
 
 The architecture records agreed direction. This index tracks the design contracts and remaining work.
 
-[Architecture](../architecture.md) defines system boundaries and ownership; [engineering principles](../engineering/principles.md) guide implementation. This plan tracks the remaining schema, integration, deployment and operational decisions.
+[Product goals](../product-goals.md) define what Rhizome must deliver; [architecture](../architecture.md) defines system boundaries and ownership; [engineering principles](../engineering/principles.md) guide implementation. This plan tracks remaining design, integration, and operational decisions.
 
 ## Design documents
 
