@@ -19,6 +19,8 @@ Keep each contract in one canonical document and link to it from consumers. Add 
 
 The standalone [direct tus upload proposal](../proposals/tus-upload-proposal.md) is intended for sharing. Use the [execution and integration contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for the current system design.
 
+The [greenfield domain and data model review](greenfield-domain-and-data-model.md) proposes simpler persistence and operator-managed backend datasets without changing the client SDK flow.
+
 ## Remaining work
 
 ### 1. Establish workload and timing budgets
