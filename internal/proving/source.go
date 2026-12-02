@@ -10,7 +10,7 @@ import (
 
 func (w *Worker) source(dataset uint64) Source {
 	return func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]devnetwitness.Proof, error) {
-		member, err := w.admission.Membership(ctx, w.chainCfg.ChainID.String(), dataset, pieceID)
+		member, err := w.admission.Membership(ctx, w.chainCfg.ChainID, dataset, pieceID)
 		if err != nil {
 			return nil, err
 		}

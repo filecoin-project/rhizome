@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres/pgcodec"
 	"github.com/filecoin-project/rhizome/internal/proving"
 
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
@@ -63,6 +65,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	poolCfg.ConnConfig.ConnectTimeout = 4 * time.Second
 	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
 	poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "2000"
+	poolCfg.AfterConnect = pgcodec.AfterConnect
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return diagnostic("could not initialize PostgreSQL pool", err)
@@ -77,7 +80,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		return diagnostic("could not verify backend network identity", err)
 	}
 	for _, client := range cfg.clients {
-		if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID.String()); err != nil {
+		if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID); err != nil {
 			return diagnostic("could not verify client network identity", err)
 		}
 	}
@@ -193,7 +196,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		routeConfig.Chain, routeConfig.Client = client.chain, client.client
 		routes = append(routes, clientservice.RouteDeployment{Config: routeConfig, Chain: chain})
 		proofWorker := proving.NewWorker(workDB, admissions, transactions, prover, client.chain, obs, logger)
-		proofScopes[clientservice.Deployment{ChainID: client.chain.ChainID.String(), FWSS: strings.ToLower(client.chain.FWSS.Hex())}] = proofWorker.ProofScope()
+		proofScopes[clientservice.Deployment{ChainID: client.chain.ChainID, FWSS: strings.ToLower(client.chain.FWSS.Hex())}] = proofWorker.ProofScope()
 		proofWorkers = append(proofWorkers, proofWorker)
 		workers = append(workers, txmanager.New(transactions, chain, client.chain, obs, logger, proofWorker))
 	}
@@ -225,7 +228,7 @@ func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
 
 func signerScope(cfg clientConfig) signer.Scope {
 	return signer.Scope{
-		ChainID: cfg.chain.ChainID, Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
+		ChainID: big.NewInt(cfg.chain.ChainID), Sender: cfg.chain.Sender, Verifier: cfg.chain.Verifier, FWSS: cfg.chain.FWSS,
 	}
 }
 

@@ -2,9 +2,11 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +23,8 @@ import (
 )
 
 var errLostProviderResponse = errors.New("provider applied the request but its response was lost")
+
+const testPieceIDBase = 1 << 63
 
 type protectionSP struct {
 	id                                                     string
@@ -115,7 +119,7 @@ func (p *protectionSP) Observe(_ context.Context, request []byte, submitted stri
 	}
 	ids := make([]uint64, len(intent.PieceCIDs))
 	for i := range ids {
-		ids[i] = uint64(100*batch + i)
+		ids[i] = testPieceIDBase + uint64(100*batch+i)
 	}
 	block := p.dataset*100 + uint64(batch)
 	if submitted == "" {
@@ -168,7 +172,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatal(err)
 	}
 	left, right := New(pools[0]), New(pools[1])
-	binding := Binding{ChainID: "314159", FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
+	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	if err := left.VerifyBinding(ctx, binding); err == nil {
@@ -180,7 +184,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	if err := right.VerifyBinding(ctx, binding); err != nil {
 		t.Fatal(err)
 	}
-	a := &protectionSP{id: "A", dataset: 21, pulls: make(map[string]PullRequest)}
+	a := &protectionSP{id: "A", dataset: math.MaxUint64, pulls: make(map[string]PullRequest)}
 	b := &protectionSP{id: "B", dataset: 22, pulls: make(map[string]PullRequest)}
 	c := &protectionSP{id: "C", dataset: 23, pulls: make(map[string]PullRequest)}
 	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), Providers: []Provider{
@@ -323,21 +327,45 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatalf("wrong local reuse, recovery, or batch: A pulls=%d adds=%d refreshes=%d B pulls=%d C pulls=%d",
 			len(a.pulls), len(a.adds), a.refreshCalls, len(b.pulls), len(c.pulls))
 	}
-	batch := a.adds[0].ID
-	assertMembership := func(id string, expected []string) {
+	add := a.adds[0]
+	batch := add.ID
+	var digest []byte
+	if err := right.pool.QueryRow(ctx, `SELECT authorization_digest FROM tx_fwss_nonce_claims
+		WHERE owner_module = 'storage' AND operation_id = $1::text::uuid AND role = 'add' AND nonce = $2::numeric`, batch, add.Nonce).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the original digest input, including a quoted chain ID and
+	// unquoted unsigned identifiers, so retained authorizations stay identical.
+	wantDigest := sha256.Sum256(fmt.Appendf(nil,
+		`{"ID":%q,"ProviderID":"A","ProviderScope":"","Binding":{"ChainID":"314159","FWSS":%q,"Verifier":%q,"FilecoinPay":%q,"Payer":%q},"Nonce":%d,"DataSetID":%d,"ClientDataSetID":%d,"PieceCIDs":[%q,%q]}`,
+		batch, binding.FWSS, binding.Verifier, binding.FilecoinPay, binding.Payer, add.Nonce,
+		add.Creation.DataSetID, add.Creation.ClientDataSetID, add.PieceCIDs[0], add.PieceCIDs[1]))
+	if !slices.Equal(digest, wantDigest[:]) {
+		t.Fatalf("frozen add digest = %x, want %x", digest, wantDigest)
+	}
+	assertMembership := func(id string, expected []uint64) {
 		t.Helper()
-		rows, err := right.pool.Query(ctx, `SELECT m.piece_id::text FROM storage_batch_entries e
+		rows, err := right.pool.Query(ctx, `SELECT m.dataset_id::numeric, m.piece_id::numeric FROM storage_batch_entries e
 			JOIN storage_placement_memberships m ON m.placement_id = e.placement_id
 			WHERE e.batch_id = $1::text::uuid ORDER BY e.entry_index`, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		actual, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		actual, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (uint64, error) {
+			var dataset, piece uint64
+			if err := row.Scan(&dataset, &piece); err != nil {
+				return 0, err
+			}
+			if dataset != a.dataset {
+				return 0, fmt.Errorf("membership dataset = %d, want %d", dataset, a.dataset)
+			}
+			return piece, nil
+		})
 		if err != nil || !slices.Equal(actual, expected) {
 			t.Fatalf("batch memberships=%v, %v; want %v", actual, err, expected)
 		}
 	}
-	assertMembership(batch, []string{"100", "101"})
+	assertMembership(batch, []uint64{testPieceIDBase + 100, testPieceIDBase + 101})
 	claimOperation := func(id string) ioClaim {
 		t.Helper()
 		// Make only this operation eligible for its next observation.
@@ -361,7 +389,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	assertMembership(batch, nil)
 	assertProgress(p, []string{"B", "C"}, []string{"A"})
 	reconcileBatch()
-	assertMembership(batch, []string{"600", "601"})
+	assertMembership(batch, []uint64{testPieceIDBase + 600, testPieceIDBase + 601})
 	assertProgress(p, providers, nil)
 
 	// With the staging guarantees exhausted and B no longer eligible for

@@ -151,7 +151,7 @@ func TestPostgresStaleInclusionWakesAfterBranchRevalidation(t *testing.T) {
 	}
 
 	inclusion := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("a", 64), BlockNumber: 8,
-		Success: true, DatasetID: "21", PieceIDs: []string{"1", "2", "3"}}
+		Success: true, DatasetID: new(uint64(21)), PieceIDs: []uint64{1, 2, 3}}
 	first := settle("102", "0x"+strings.Repeat("b", 64), inclusion, time.Hour)
 	orphan := settle("103", "0x"+strings.Repeat("c", 64),
 		txmanager.Receipt{BlockHash: "0x" + strings.Repeat("d", 64), BlockNumber: 9}, 0)

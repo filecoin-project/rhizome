@@ -26,9 +26,10 @@ import (
 )
 
 type backendConfig struct {
-	ChainID, FWSS, Verifier, FilecoinPay, Payer string
-	RPCURL                                      string
-	CreationDepth                               uint64
+	ChainID                            int64
+	FWSS, Verifier, FilecoinPay, Payer string
+	RPCURL                             string
+	CreationDepth                      uint64
 }
 
 func (c backendConfig) binding() storage.Binding {
@@ -36,7 +37,7 @@ func (c backendConfig) binding() storage.Binding {
 }
 
 func (c clientConfig) deployment() chainevidence.Deployment {
-	return chainevidence.Deployment{ChainID: c.chain.ChainID.String(),
+	return chainevidence.Deployment{ChainID: c.chain.ChainID,
 		Verifier: c.chain.Verifier, FWSS: c.chain.FWSS, FilecoinPay: c.filecoinPay}
 }
 
@@ -49,12 +50,12 @@ func (c backendConfig) deployment() chainevidence.Deployment {
 func requireDeployments(configured []clientConfig, required []clientservice.RequiredDeployment) error {
 	available := make(map[clientservice.Deployment]clientConfig, len(configured))
 	for _, c := range configured {
-		available[clientservice.Deployment{ChainID: c.chain.ChainID.String(), FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
+		available[clientservice.Deployment{ChainID: c.chain.ChainID, FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
 	}
 	for _, d := range required {
 		c, ok := available[d.Deployment]
 		if !ok || c.client != common.HexToAddress(d.Client) || (d.Payee != "" && c.chain.Payee != common.HexToAddress(d.Payee)) {
-			return fmt.Errorf("retained client deployment %s/%s and its client identity and admission payee must remain configured", d.ChainID, d.FWSS)
+			return fmt.Errorf("retained client deployment %d/%s and its client identity and admission payee must remain configured", d.ChainID, d.FWSS)
 		}
 	}
 	return nil
@@ -63,12 +64,12 @@ func requireDeployments(configured []clientConfig, required []clientservice.Requ
 func requireTransactionScopes(configured []clientConfig, required []txmanager.ExecutionScope) error {
 	available := make(map[clientservice.Deployment]clientConfig, len(configured))
 	for _, c := range configured {
-		available[clientservice.Deployment{ChainID: c.chain.ChainID.String(), FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
+		available[clientservice.Deployment{ChainID: c.chain.ChainID, FWSS: strings.ToLower(c.chain.FWSS.Hex())}] = c
 	}
 	for _, d := range required {
 		c, ok := available[clientservice.Deployment{ChainID: d.ChainID, FWSS: d.FWSS}]
 		if !ok || c.chain.Sender != common.HexToAddress(d.Sender) || c.chain.Verifier != common.HexToAddress(d.Target) {
-			return fmt.Errorf("retained transaction scope for %s/%s must remain configured", d.ChainID, d.FWSS)
+			return fmt.Errorf("retained transaction scope for %d/%s must remain configured", d.ChainID, d.FWSS)
 		}
 	}
 	return nil
@@ -149,7 +150,7 @@ func validURL(s string, https bool) bool {
 		(u.Scheme == "https" || !https && u.Scheme == "http")
 }
 
-func checkNetwork(ctx context.Context, endpoint, chainID string) error {
+func checkNetwork(ctx context.Context, endpoint string, chainID int64) error {
 	client, err := rpc.DialContext(ctx, endpoint)
 	if err != nil {
 		return err
@@ -159,7 +160,7 @@ func checkNetwork(ctx context.Context, endpoint, chainID string) error {
 	if err := client.CallContext(ctx, &observed, "eth_chainId"); err != nil {
 		return err
 	}
-	if (*big.Int)(&observed).String() != chainID {
+	if id := (*big.Int)(&observed); !id.IsInt64() || id.Int64() != chainID {
 		return errors.New("chain RPC chain ID does not match configured identity")
 	}
 	return nil

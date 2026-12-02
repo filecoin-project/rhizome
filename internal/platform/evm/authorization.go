@@ -11,32 +11,33 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 // Request is the FWSS wire authorization after HTTP authentication.
 // A nil DataSetID selects combined creation and addition; zero is not an append ID.
 type Request struct {
 	Payer     common.Address
-	DataSetID *big.Int
+	DataSetID *uint64
 	PieceCIDs []string
 	ExtraData []byte
 }
 
 type Authorization struct {
 	Payer           common.Address
-	DataSetID       *big.Int
-	ClientDataSetID *big.Int
-	AddNonce        *big.Int
-	CreateNonce     *big.Int
+	DataSetID       *uint64
+	ClientDataSetID uint256.Int
+	AddNonce        uint256.Int
+	CreateNonce     *uint256.Int
 	Pieces          []piececid.Piece
 	Calldata        []byte
-	Value           *big.Int
+	Value           uint256.Int
 	Binding         []byte
 	View            View
 }
 
 type addPayload struct {
-	nonce     *big.Int
+	nonce     uint256.Int
 	keys      [][]string
 	values    [][]string
 	signature []byte
@@ -44,7 +45,7 @@ type addPayload struct {
 
 type createPayload struct {
 	payer            common.Address
-	clientID         *big.Int
+	clientID         uint256.Int
 	keys             []string
 	values           []string
 	signature        []byte
@@ -58,29 +59,33 @@ const maxCalldataSize = 64<<10 - 128 - 3
 
 // ExtractAddNonce reads the FWSS AddPieces nonce from ExtraData without
 // verifying the signature.
-func (req Request) ExtractAddNonce() (*big.Int, error) {
+func (req Request) ExtractAddNonce() (uint256.Int, error) {
+	if req.DataSetID != nil && *req.DataSetID == 0 {
+		return uint256.Int{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
+	}
 	_, wire, err := payloadWires(req.DataSetID == nil, req.ExtraData)
 	if err != nil {
-		return nil, err
+		return uint256.Int{}, err
 	}
-	return new(big.Int).SetBytes(wire[:32]), nil
+	return uint256.Int(wire[:32]), nil
 }
 
 // VerifyAuthorizationAgainstChain checks an EOA-backed request against a pinned
 // chain view and resolves the inputs needed for preflight. It neither simulates
 // nor submits the call.
 func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request) (Authorization, error) {
-	if req.DataSetID != nil && !validID(req.DataSetID) {
+	if req.DataSetID != nil && *req.DataSetID == 0 {
 		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
 	}
 	view, err := a.latestView(ctx)
 	if err != nil {
 		return Authorization{}, err
 	}
-	var clientID *big.Int
+	var clientID *uint256.Int
 	if req.DataSetID != nil {
+		setID := new(big.Int).SetUint64(*req.DataSetID)
 		listener, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
-			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(req.DataSetID)}, contractevents.PDP.UnpackGetDataSetListener)
+			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(setID)}, contractevents.PDP.UnpackGetDataSetListener)
 		if err != nil {
 			if dataSetNotLive(err) {
 				return Authorization{}, fmt.Errorf("%w: append dataset is not live", ErrInvalidRequest)
@@ -91,14 +96,18 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 			return Authorization{}, fmt.Errorf("%w: dataset listener is not the configured FWSS", ErrInvalidRequest)
 		}
 		info, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
-			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(req.DataSetID)}, contractevents.FWSS.UnpackGetDataSet)
+			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(setID)}, contractevents.FWSS.UnpackGetDataSet)
 		if err != nil {
 			return Authorization{}, err
 		}
-		if info.PdpRailId.Sign() == 0 || info.Payer != req.Payer || info.Payee != a.cfg.Payee || info.DataSetId.Cmp(req.DataSetID) != 0 {
+		if !matchesUint64(info.DataSetId, *req.DataSetID) || info.PdpRailId.Sign() == 0 || info.Payer != req.Payer || info.Payee != a.cfg.Payee {
 			return Authorization{}, fmt.Errorf("%w: dataset does not belong to this payer and provider route", ErrInvalidRequest)
 		}
-		clientID = info.ClientDataSetId
+		resolved, ok := uint256.FromBig(info.ClientDataSetId)
+		if !ok {
+			return Authorization{}, fmt.Errorf("invalid FWSS client dataset ID")
+		}
+		clientID = &resolved
 	}
 
 	auth, err := a.VerifySignedRequest(req, clientID)
@@ -111,7 +120,11 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 		if err != nil {
 			return Authorization{}, err
 		}
-		auth.Value = deposit
+		value, ok := uint256.FromBig(deposit)
+		if !ok {
+			return Authorization{}, fmt.Errorf("invalid verifier cleanup deposit")
+		}
+		auth.Value = value
 	}
 	auth.View = view
 	return auth, nil
@@ -120,11 +133,14 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 // VerifySignedRequest checks the signed envelope and derives its binding and
 // calldata without chain I/O. For append, supply the resolved client-chosen
 // dataset ID. For combined creation, pass nil; the caller handles the deposit.
-func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Authorization, error) {
+func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *uint256.Int) (Authorization, error) {
 	if req.Payer == (common.Address{}) || len(req.PieceCIDs) == 0 || len(req.PieceCIDs) > maxCalldataSize/128 {
 		return Authorization{}, fmt.Errorf("%w: payer and a bounded nonempty piece list are required", ErrInvalidRequest)
 	}
 	combined := req.DataSetID == nil
+	if !combined && (*req.DataSetID == 0 || clientDataSetID == nil) {
+		return Authorization{}, fmt.Errorf("%w: invalid append dataset binding", ErrInvalidRequest)
+	}
 	created, add, err := decodePayloads(combined, req.ExtraData)
 	if err != nil {
 		return Authorization{}, err
@@ -132,29 +148,33 @@ func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Au
 	if len(add.keys) != 0 && len(add.keys) != len(req.PieceCIDs) {
 		return Authorization{}, fmt.Errorf("%w: metadata must align with the ordered pieces", ErrInvalidRequest)
 	}
-	setID, clientID, listener := req.DataSetID, clientDataSetID, common.Address{}
+	var setID big.Int
+	var clientID *big.Int
+	var listener common.Address
 	auth := Authorization{Payer: req.Payer, AddNonce: add.nonce}
 	var createHash common.Hash
 	if combined {
-		if clientID != nil || created.payer != req.Payer || created.clientID.Cmp(add.nonce) == 0 {
+		if clientDataSetID != nil || created.payer != req.Payer || created.clientID == add.nonce {
 			return Authorization{}, fmt.Errorf("%w: invalid combined payer or colliding FWSS nonce claims", ErrInvalidRequest)
 		}
-		setID, clientID, listener = new(big.Int), created.clientID, a.cfg.FWSS
+		clientID, listener = created.clientID.Big(), a.cfg.FWSS
+		metadata := hashMetadata(created.keys, created.values)
 		if created.withStorageTerms {
-			createHash = fwsshash.CreateDataSetWithStorageTerms(clientID, a.cfg.Payee, hashMetadata(created.keys, created.values), created.storageTermsID)
+			createHash = fwsshash.CreateDataSetWithStorageTerms(clientID, a.cfg.Payee, metadata, created.storageTermsID)
 		} else {
-			createHash = hashCreate(clientID, a.cfg.Payee, created)
+			createHash = fwsshash.CreateDataSet(clientID, a.cfg.Payee, metadata)
 		}
 		if !a.verify(req.Payer, createHash, created.signature) {
 			return Authorization{}, fmt.Errorf("%w: create signature does not authorize this payer, payee and creation payload", ErrInvalidRequest)
 		}
-		auth.CreateNonce = clientID
+		auth.ClientDataSetID = created.clientID
+		auth.CreateNonce = new(created.clientID)
 	} else {
-		if !validID(setID) || !validUint256(clientID) {
-			return Authorization{}, fmt.Errorf("%w: invalid append dataset binding", ErrInvalidRequest)
-		}
-		auth.DataSetID = new(big.Int).Set(setID)
-		auth.Value = new(big.Int)
+		id := *req.DataSetID
+		setID.SetUint64(id)
+		auth.DataSetID = &id
+		auth.ClientDataSetID = *clientDataSetID
+		clientID = auth.ClientDataSetID.Big()
 	}
 
 	auth.Pieces = make([]piececid.Piece, len(req.PieceCIDs))
@@ -170,11 +190,10 @@ func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *big.Int) (Au
 	if !a.verify(req.Payer, addHash, add.signature) {
 		return Authorization{}, fmt.Errorf("%w: add signature does not authorize this payer and ordered content", ErrInvalidRequest)
 	}
-	auth.Calldata = contractevents.PDP.PackAddPieces(setID, listener, cids, req.ExtraData)
+	auth.Calldata = contractevents.PDP.PackAddPieces(&setID, listener, cids, req.ExtraData)
 	if len(auth.Calldata) > maxCalldataSize {
 		return Authorization{}, fmt.Errorf("%w: addPieces exceeds the Filecoin message limit", ErrInvalidRequest)
 	}
-	auth.ClientDataSetID = new(big.Int).Set(clientID)
 	// The typed hashes commit to ordered contents, metadata shape, and the
 	// creation variant and its terms. Retain the binding prefix for legacy replay.
 	var setWord [32]byte
@@ -204,8 +223,12 @@ func decodePayloads(combined bool, wire []byte) (createPayload, addPayload, erro
 		if err != nil {
 			return create, add, fmt.Errorf("%w: invalid create extraData: %v", ErrInvalidRequest, err)
 		}
+		clientID, ok := uint256.FromBig(fields[1].(*big.Int))
+		if !ok {
+			return create, add, fmt.Errorf("%w: invalid create extraData client dataset ID", ErrInvalidRequest)
+		}
 		create = createPayload{
-			payer: fields[0].(common.Address), clientID: fields[1].(*big.Int),
+			payer: fields[0].(common.Address), clientID: clientID,
 			keys: fields[2].([]string), values: fields[3].([]string), signature: fields[4].([]byte),
 		}
 		if format == contractevents.FWSSCreateFormatCreateWithTerms {
@@ -220,7 +243,11 @@ func decodePayloads(combined bool, wire []byte) (createPayload, addPayload, erro
 	if err != nil {
 		return create, add, fmt.Errorf("%w: invalid add extraData: %v", ErrInvalidRequest, err)
 	}
-	add = addPayload{fields[0].(*big.Int), fields[1].([][]string), fields[2].([][]string), fields[3].([]byte)}
+	nonce, ok := uint256.FromBig(fields[0].(*big.Int))
+	if !ok {
+		return create, add, fmt.Errorf("%w: invalid add extraData nonce", ErrInvalidRequest)
+	}
+	add = addPayload{nonce, fields[1].([][]string), fields[2].([][]string), fields[3].([]byte)}
 	if len(add.keys) != len(add.values) {
 		return create, add, fmt.Errorf("%w: mismatched add metadata arrays", ErrInvalidRequest)
 	}
@@ -252,5 +279,4 @@ func payloadWires(combined bool, wire []byte) (created, added []byte, err error)
 	return created, wire, nil
 }
 
-func validUint256(n *big.Int) bool { return n != nil && n.Sign() >= 0 && n.BitLen() <= 256 }
-func validID(n *big.Int) bool      { return n != nil && n.Sign() > 0 && n.BitLen() <= 128 }
+func matchesUint64(n *big.Int, id uint64) bool { return n.IsUint64() && n.Uint64() == id }

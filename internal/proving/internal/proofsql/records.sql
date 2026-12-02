@@ -1,7 +1,7 @@
 -- name: RegisterDataset :exec
 WITH dataset AS (
     INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
-    VALUES (sqlc.arg(scope), sqlc.arg(chain_id)::text::bigint, sqlc.arg(fwss)::text, sqlc.arg(dataset)::numeric)
+    VALUES (sqlc.arg(scope), sqlc.arg(chain_id)::bigint, sqlc.arg(fwss)::text, sqlc.arg(dataset)::numeric)
     ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
 INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset;
@@ -80,4 +80,4 @@ JOIN LATERAL (
 WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128;
 
 -- name: RequiredDeployments :many
-SELECT DISTINCT chain_id::text AS chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope;
+SELECT DISTINCT chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope;

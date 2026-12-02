@@ -11,10 +11,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 func TestDurableProofActionRoundTrip(t *testing.T) {
@@ -24,12 +26,19 @@ func TestDurableProofActionRoundTrip(t *testing.T) {
 		Seed:     common.HexToHash("0xbeef"),
 		Targets:  []target{{Piece: 3, Leaf: 4, CID: common.HexToHash("0xcafe")}},
 	}
+	fee := new(big.Int).Lsh(uintArg(2), 128)
+	value, ok := uint256.FromBig(fee)
+	if !ok {
+		t.Fatal("invalid fixture fee")
+	}
 	call := Call{
 		Data:     pdp.PackProvePossession(uintArg(state.Dataset), []contractevents.IPDPTypesProof{{Leaf: [32]byte{1}}}),
-		Value:    uintArg(2),
+		Value:    value,
 		GasLimit: 100_000_000,
 	}
-	state.CallHash = callHash(call.Data, call.Value)
+	// Use the original fingerprint encoding to exercise recovery of saved actions.
+	var amount [32]byte
+	state.CallHash = crypto.Keccak256Hash(fee.FillBytes(amount[:]), call.Data)
 	action := &Action{state: state, call: call}
 	payload, err := action.PersistedState()
 	if err != nil {
@@ -46,7 +55,7 @@ func TestDurableProofActionRoundTrip(t *testing.T) {
 		t.Fatalf("restored altered proof preconditions: %+v", restored.state)
 	}
 	got := restored.Call()
-	if !bytes.Equal(got.Data, call.Data) || got.Value.Cmp(call.Value) != 0 || got.GasLimit != call.GasLimit {
+	if !bytes.Equal(got.Data, call.Data) || got.Value != call.Value || got.GasLimit != call.GasLimit {
 		t.Fatalf("restored altered verifier call: %+v", got)
 	}
 }
@@ -56,7 +65,7 @@ func TestRestoreActionRejectsMismatchedCall(t *testing.T) {
 		Version: 1, Kind: Advance, Dataset: 7,
 		Schedule: schedule{Activation: 10, Deadline: 20, Period: 10}, NextChallenge: 28, NextDeadline: 30,
 	}
-	call := Call{Data: pdp.PackNextProvingPeriod(uintArg(7), uintArg(28), nil), Value: uintArg(0), GasLimit: 100_000_000}
+	call := Call{Data: pdp.PackNextProvingPeriod(uintArg(7), uintArg(28), nil), GasLimit: 100_000_000}
 	state.CallHash = callHash(call.Data, call.Value)
 	for _, tt := range []struct {
 		name   string
@@ -65,9 +74,7 @@ func TestRestoreActionRejectsMismatchedCall(t *testing.T) {
 		{"different challenge in the same period", func(_ *common.Hash, _ *expected, c *Call) {
 			c.Data = pdp.PackNextProvingPeriod(uintArg(7), uintArg(29), nil)
 		}},
-		{"different value", func(_ *common.Hash, _ *expected, c *Call) { c.Value = uintArg(1) }},
-		{"negative value", func(_ *common.Hash, _ *expected, c *Call) { c.Value = big.NewInt(-1) }},
-		{"unencodable value", func(_ *common.Hash, _ *expected, c *Call) { c.Value = new(big.Int).Lsh(uintArg(1), 256) }},
+		{"different value", func(_ *common.Hash, _ *expected, c *Call) { c.Value = uint256.FromUint64(1) }},
 		{"different dataset even with a matching fingerprint", func(_ *common.Hash, e *expected, c *Call) {
 			c.Data = pdp.PackNextProvingPeriod(uintArg(8), uintArg(28), nil)
 			e.CallHash = callHash(c.Data, c.Value)
@@ -114,17 +121,18 @@ func TestProofEffectRequiresFeeAndOrderedChallengeEvidence(t *testing.T) {
 		{Address: verifier, Topics: []common.Hash{fee.ID, set}, Data: feeData},
 		{Address: verifier, Topics: []common.Hash{proof.ID, set}, Data: proofData},
 	}
-	if applied, err := a.proofEffect(t.Context(), view, e, uintArg(2), logs); applied || err != nil {
+	value := uint256.FromUint64(2)
+	if applied, err := a.proofEffect(t.Context(), view, e, value, logs); applied || err != nil {
 		t.Fatalf("out-of-window proof should be unresolved: %t, %v", applied, err)
 	}
-	if applied, err := a.proofEffect(t.Context(), view, e, uintArg(1), logs); applied || err == nil {
+	if applied, err := a.proofEffect(t.Context(), view, e, uint256.FromUint64(1), logs); applied || err == nil {
 		t.Fatalf("accepted a fee greater than the saved call value: %t, %v", applied, err)
 	}
-	if applied, err := a.proofEffect(t.Context(), view, e, uintArg(2), []*types.Log{logs[1], logs[0]}); applied || err == nil {
+	if applied, err := a.proofEffect(t.Context(), view, e, value, []*types.Log{logs[1], logs[0]}); applied || err == nil {
 		t.Fatalf("accepted a proof event before its fee event: %t, %v", applied, err)
 	}
 	logs[1].Data = nil
-	if applied, err := a.proofEffect(t.Context(), view, e, uintArg(2), logs); applied || err == nil {
+	if applied, err := a.proofEffect(t.Context(), view, e, value, logs); applied || err == nil {
 		t.Fatalf("accepted a proof event with missing challenge data: %t, %v", applied, err)
 	}
 }

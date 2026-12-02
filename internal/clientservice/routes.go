@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -37,7 +38,7 @@ func NewDeployments(enabled []RouteDeployment, db *Store, obs *telemetry.Instrum
 }
 
 type selector struct {
-	chain string
+	chain int64
 	fwss  common.Address
 }
 
@@ -49,28 +50,29 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 	byBase := make(map[string]map[selector]http.Handler)
 	for _, core := range cores {
 		cfg := core.cfg
-		if cfg.Chain.ChainID == nil || cfg.Chain.ChainID.Sign() <= 0 || cfg.Chain.ChainID.BitLen() > 256 || cfg.Chain.FWSS == (common.Address{}) {
+		if cfg.Chain.ChainID <= 0 || cfg.Chain.FWSS == (common.Address{}) {
 			return nil, errors.New("invalid client deployment selector")
 		}
 		base := strings.TrimSuffix(cfg.BasePath, "/")
 		if !validBasePath(base) {
 			return nil, errors.New("invalid client service base path")
 		}
-		chainID := cfg.Chain.ChainID.String()
+		chainID := cfg.Chain.ChainID
 		fwss := strings.ToLower(cfg.Chain.FWSS.Hex())
 		root := base + "/deployments/"
-		canonical := root + chainID + "/" + fwss
+		canonical := root + strconv.FormatInt(chainID, 10) + "/" + fwss
 		key := selector{chainID, cfg.Chain.FWSS}
 		if _, ok := byBase[base]; !ok {
 			routes := make(map[selector]http.Handler)
 			byBase[base] = routes
 			mux.HandleFunc(root+"{chainID}/{fwss}/{rest...}", func(w http.ResponseWriter, r *http.Request) {
 				chain, address := r.PathValue("chainID"), r.PathValue("fwss")
-				if !validChainSelector(chain) || len(address) != 42 || !strings.HasPrefix(address, "0x") || !common.IsHexAddress(address) {
+				chainID, ok := parseChainSelector(chain)
+				if !ok || len(address) != 42 || !strings.HasPrefix(address, "0x") || !common.IsHexAddress(address) {
 					http.Error(w, "malformed deployment selector", http.StatusBadRequest)
 					return
 				}
-				handler := routes[selector{chain, common.HexToAddress(address)}]
+				handler := routes[selector{chainID, common.HexToAddress(address)}]
 				if handler == nil {
 					http.NotFound(w, r)
 					return
@@ -88,18 +90,12 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 	return mux, nil
 }
 
-const maxChainID = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-
-func validChainSelector(s string) bool {
-	if len(s) == 0 || s[0] == '0' || len(s) > len(maxChainID) || (len(s) == len(maxChainID) && s > maxChainID) {
-		return false
+func parseChainSelector(s string) (int64, bool) {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return 0, false
 	}
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
+	id, err := strconv.ParseInt(s, 10, 64)
+	return id, err == nil
 }
 
 func validBasePath(base string) bool {

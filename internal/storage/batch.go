@@ -7,10 +7,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"strconv"
 
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -181,8 +181,8 @@ func lockSlot(ctx context.Context, tx pgx.Tx, provider string) (string, error) {
 func lockDataset(ctx context.Context, tx pgx.Tx, id string) (*Inclusion, string, error) {
 	var encoded []byte
 	var state, scope string
-	var datasetID *string
-	err := tx.QueryRow(ctx, `SELECT d.state, d.dataset_id::text, o.observation, b.intent ->> 'ProviderScope' FROM storage_datasets d
+	var datasetID *uint64
+	err := tx.QueryRow(ctx, `SELECT d.state, d.dataset_id::numeric, o.observation, b.intent ->> 'ProviderScope' FROM storage_datasets d
 		JOIN storage_backend_operations b ON b.id = d.id LEFT JOIN storage_backend_outcomes o
 		  ON o.operation_id = b.id AND b.current_inclusion_revision IS NOT NULL AND o.revision = b.outcome_revision
 		WHERE d.id = $1::text::uuid FOR UPDATE OF d`, id).Scan(&state, &datasetID, &encoded, &scope)
@@ -194,7 +194,7 @@ func lockDataset(ctx context.Context, tx pgx.Tx, id string) (*Inclusion, string,
 		return nil, "", err
 	}
 	c := observation.Inclusion
-	if c == nil || datasetID == nil || *datasetID != number(c.DataSetID) || !c.Success || !c.Finalized || !c.ProviderTracked {
+	if c == nil || *datasetID != c.DataSetID || !c.Success || !c.Finalized || !c.ProviderTracked {
 		return nil, "", errors.New("accepting dataset has no matching finalized creation")
 	}
 	return c, scope, nil
@@ -285,13 +285,11 @@ func (w *Worker) freezeIntent(ctx context.Context, tx pgx.Tx, provider string, c
 	}
 	if err := txmanager.ClaimFWSS(ctx, tx, "storage", operation, []txmanager.FWSSClaim{{
 		ChainID: w.binding.ChainID, FWSS: w.binding.FWSS, Payer: w.binding.Payer,
-		Nonce: number(nonce), Role: kind, AuthorizationDigest: digest[:],
+		Nonce: uint256.FromUint64(nonce), Role: kind, AuthorizationDigest: digest[:],
 	}}); err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO storage_backend_operations (id, provider_id, kind, nonce, intent)
-		VALUES ($1::text::uuid, $2, $3, $4::text::uint64, $5::jsonb)`, id, provider, kind, number(nonce), encoded)
+		VALUES ($1::text::uuid, $2, $3, $4::numeric, $5::jsonb)`, id, provider, kind, nonce, encoded)
 	return id, err
 }
-
-func number(n uint64) string { return strconv.FormatUint(n, 10) }

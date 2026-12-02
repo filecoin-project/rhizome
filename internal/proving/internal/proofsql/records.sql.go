@@ -72,7 +72,7 @@ type ClaimDatasetParams struct {
 type ClaimDatasetRow struct {
 	ID         pgtype.UUID
 	Generation int64
-	Dataset    pgtype.Numeric
+	Dataset    uint64
 }
 
 func (q *Queries) ClaimDataset(ctx context.Context, arg ClaimDatasetParams) (ClaimDatasetRow, error) {
@@ -132,7 +132,7 @@ type GetActionParams struct {
 type GetActionRow struct {
 	SemanticKey string
 	Expected    []byte
-	Dataset     pgtype.Numeric
+	Dataset     uint64
 }
 
 func (q *Queries) GetAction(ctx context.Context, arg GetActionParams) (GetActionRow, error) {
@@ -199,7 +199,7 @@ WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128
 `
 
 type LatestAppliedProofsRow struct {
-	Dataset         pgtype.Numeric
+	Dataset         uint64
 	ID              pgtype.UUID
 	AppliedRevision int64
 }
@@ -250,7 +250,7 @@ func (q *Queries) NextOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (p
 const registerDataset = `-- name: RegisterDataset :exec
 WITH dataset AS (
     INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
-    VALUES ($1, $2::text::bigint, $3::text, $4::numeric)
+    VALUES ($1, $2::bigint, $3::text, $4::numeric)
     ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
 )
 INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
@@ -258,9 +258,9 @@ INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
 
 type RegisterDatasetParams struct {
 	Scope   string
-	ChainID string
+	ChainID int64
 	Fwss    string
-	Dataset pgtype.Numeric
+	Dataset uint64
 }
 
 func (q *Queries) RegisterDataset(ctx context.Context, arg RegisterDatasetParams) error {
@@ -288,11 +288,11 @@ func (q *Queries) RemoveOutcomeHint(ctx context.Context, arg RemoveOutcomeHintPa
 }
 
 const requiredDeployments = `-- name: RequiredDeployments :many
-SELECT DISTINCT chain_id::text AS chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope
+SELECT DISTINCT chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope
 `
 
 type RequiredDeploymentsRow struct {
-	ChainID string
+	ChainID int64
 	Fwss    string
 	Scope   string
 }

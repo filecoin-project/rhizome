@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 func TestAddRequestPreservesSignedPieceOrder(t *testing.T) {
@@ -39,14 +41,14 @@ func TestAddRequestPreservesSignedPieceOrder(t *testing.T) {
 	piece := func(cid string) pdphttp.Piece {
 		return pdphttp.Piece{PieceCID: cid, SubPieces: []pdphttp.SubPiece{{SubPieceCID: cid}}}
 	}
-	req, err := addRequest(payer, big.NewInt(17), pdphttp.AddRequest{
+	req, err := addRequest(payer, new(uint64(17)), pdphttp.AddRequest{
 		Pieces:    []pdphttp.Piece{piece("second"), piece("first"), piece("second")},
 		UploadIDs: []string{"one", "two", "three"}, ExtraData: "0x80a1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.Payer != payer || req.DataSetID.Int64() != 17 || !bytes.Equal(req.ExtraData, []byte{0x80, 0xa1}) ||
+	if req.Payer != payer || *req.DataSetID != 17 || !bytes.Equal(req.ExtraData, []byte{0x80, 0xa1}) ||
 		!slices.Equal(req.PieceCIDs, []string{"second", "first", "second"}) {
 		t.Fatalf("incorrect ordered authorization input: %+v", req)
 	}
@@ -54,7 +56,7 @@ func TestAddRequestPreservesSignedPieceOrder(t *testing.T) {
 
 func TestCreateHTTPRejectsMalformedEnvelopeInOrder(t *testing.T) {
 	const keeper = "0x1111111111111111111111111111111111111111"
-	h, err := deploymentHandler(&service{cfg: Config{Chain: evm.Config{ChainID: big.NewInt(314), FWSS: common.HexToAddress(keeper)}}})
+	h, err := deploymentHandler(&service{cfg: Config{Chain: evm.Config{ChainID: 314, FWSS: common.HexToAddress(keeper)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +110,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	selections := 0
 	core := &service{
 		cfg: Config{
-			Chain: evm.Config{ChainID: big.NewInt(314), FWSS: common.HexToAddress(fwss)},
+			Chain:      evm.Config{ChainID: 314, FWSS: common.HexToAddress(fwss)},
 			Assessment: &policy,
 			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
 				selections++
@@ -134,8 +136,17 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
 		return w
 	}
-	if w := post("/deployments/315/"+fwss+"/uploads/preflight", `{}`); w.Code != http.StatusNotFound || selections != 0 {
-		t.Fatalf("unknown deployment response = %d, selections = %d", w.Code, selections)
+	for _, tc := range []struct {
+		chain  string
+		status int
+	}{
+		{"315", http.StatusNotFound},
+		{"9223372036854775807", http.StatusNotFound},
+		{"9223372036854775808", http.StatusBadRequest},
+	} {
+		if w := post("/deployments/"+tc.chain+"/"+fwss+"/uploads/preflight", `{}`); w.Code != tc.status || selections != 0 {
+			t.Fatalf("chain %s response = %d, want %d; selections = %d", tc.chain, w.Code, tc.status, selections)
+		}
 	}
 	path := "/deployments/314/" + fwss + "/uploads/preflight"
 	lookup := core.cfg.LookupUpload
@@ -145,7 +156,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	}
 	core.cfg.Assessment = &policy
 	for _, tc := range []struct {
-		name string
+		name   string
 		lookup func(provider.ID) (UploadProvider, bool)
 	}{
 		{"missing", func(provider.ID) (UploadProvider, bool) { return UploadProvider{}, false }},
@@ -176,7 +187,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &grant); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("preflight = %d %q, decode error = %v", w.Code, w.Body, err)
 	}
-	if db.deployment != (Deployment{ChainID: "314", FWSS: fwss}) ||
+	if db.deployment != (Deployment{ChainID: 314, FWSS: fwss}) ||
 		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.Route.CreationURL != creation ||
 		grant.UploadID != db.upload.ID || grant.CreationURL != creation || grant.UploadGrant == "" ||
 		grant.MaxSize != 1024 || !grant.CreationExpiresAt.Equal(db.upload.Constraints.CreationDeadline) {
@@ -186,11 +197,11 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 
 func TestConfiguredReplicaShortfallCombinesWithEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		count int
+		name              string
+		count             int
 		funding, capacity EvidenceState
-		wantCapacity EvidenceState
-		wantErr error
+		wantCapacity      EvidenceState
+		wantErr           error
 	}{
 		{"configured shortfall", 2, Unknown, Sufficient, KnownShortfall, errBackendSPs},
 		{"observed shortfall", 3, Unknown, KnownShortfall, KnownShortfall, errBackendSPs},
@@ -242,12 +253,12 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := evm.Config{
-		ChainID: big.NewInt(31415926), Verifier: common.HexToAddress("0x9d9"), FWSS: common.HexToAddress("0xf055"),
+		ChainID: 31415926, Verifier: common.HexToAddress("0x9d9"), FWSS: common.HexToAddress("0xf055"),
 		Sender: crypto.PubkeyToAddress(key.PublicKey),
 		Payee:  common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
 	}
 	testdb.Deployments(t, ctx, pools[0], chainevidence.Deployment{
-		ChainID: cfg.ChainID.String(), Verifier: cfg.Verifier, FWSS: cfg.FWSS,
+		ChainID: cfg.ChainID, Verifier: cfg.Verifier, FWSS: cfg.FWSS,
 	})
 	chain, err := evm.New(cfg, new(ethclient.Client), new(evm.LocalSigner))
 	if err != nil {
@@ -259,7 +270,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	nonce := big.NewInt(2)
 	meaning := fwsshash.AddPieces(big.NewInt(12345), nonce, 2, func(int) []byte { return piece.Bytes }, 0, nil)
-	digest := fwsshash.Digest(fwsshash.Domain(cfg.ChainID, cfg.FWSS), meaning)
+	digest := fwsshash.Digest(fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS), meaning)
 	sig, err := crypto.Sign(digest[:], key)
 	if err != nil {
 		t.Fatal(err)
@@ -283,8 +294,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	admissions := NewStore(pools[0], writerWork, storage.New(pools[0]))
 	reader := NewStore(pools[1], worker, storage.New(pools[1]))
 	db := &disconnectStore{Store: admissions, disconnect: disconnect}
-	deployment := Deployment{ChainID: cfg.ChainID.String(), FWSS: cfg.FWSS.Hex()}
-	nonceKey := NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: nonce.String()}
+	deployment := Deployment{ChainID: cfg.ChainID, FWSS: cfg.FWSS.Hex()}
+	nonceKey := NonceKey{ChainID: deployment.ChainID, FWSS: deployment.FWSS, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(2)}
 	route := ProviderRoute{ServiceURL: provider.URL, RetrievalURL: provider.URL, CreationURL: provider.URL + "/tus"}
 	upload, err := admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "selected", route,
 		UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)})
@@ -317,8 +328,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := "/msp/deployments/" + cfg.ChainID.String() + "/" + strings.ToLower(cfg.FWSS.Hex())
-	requestPrefix := "/msp/deployments/" + cfg.ChainID.String() + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
+	chainID := strconv.FormatInt(cfg.ChainID, 10)
+	prefix := "/msp/deployments/" + chainID + "/" + strings.ToLower(cfg.FWSS.Hex())
+	requestPrefix := "/msp/deployments/" + chainID + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
 	post := func(ctx context.Context, dataset, uploadID string, payload []byte) *httptest.ResponseRecorder {
 		entry := `{"pieceCid":"` + cid + `","subPieces":[{"subPieceCid":"` + cid + `"}]}`
 		body := `{"uploadIds":["` + uploadID + `","` + uploadID + `"],"extraData":"0x` + hex.EncodeToString(payload) +
@@ -402,8 +414,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		code int
 	}{
 		{w.Header().Get("Location"), http.StatusOK},
-		{"/msp/deployments/" + cfg.ChainID.String() + "/" + otherCfg.Chain.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusNotFound},
-		{"/msp/deployments/0" + cfg.ChainID.String() + "/" + cfg.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusBadRequest},
+		{"/msp/deployments/" + chainID + "/" + otherCfg.Chain.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusNotFound},
+		{"/msp/deployments/0" + chainID + "/" + cfg.FWSS.Hex() + "/pdp/data-sets/42/pieces/added/" + hash, http.StatusBadRequest},
+		{prefix + "/pdp/data-sets/18446744073709551616/pieces/added/" + hash, http.StatusBadRequest},
 		{"/pdp/data-sets/42/pieces/added/" + hash, http.StatusNotFound},
 	} {
 		w := httptest.NewRecorder()
@@ -431,12 +444,12 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 type appendAdmissionChain struct{ *evm.Adapter }
 
 func (a appendAdmissionChain) VerifyAuthorizationAgainstChain(_ context.Context, req evm.Request) (evm.Authorization, error) {
-	auth, err := a.VerifySignedRequest(req, big.NewInt(12345))
+	auth, err := a.VerifySignedRequest(req, new(uint256.FromUint64(12345)))
 	auth.View = evm.View{BlockHash: common.HexToHash("0x1234"), BlockNumber: 8}
 	return auth, err
 }
 
-func (appendAdmissionChain) EstimateGasLimit(context.Context, []byte, *big.Int, evm.View) (uint64, error) {
+func (appendAdmissionChain) EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error) {
 	return 100_000, nil
 }
 

@@ -8,6 +8,7 @@ package transactions
 import (
 	"context"
 
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -46,7 +47,7 @@ UPDATE tx_requests SET sender_nonce = $1::numeric WHERE id = $2
 `
 
 type AssignSenderNonceParams struct {
-	Nonce pgtype.Numeric
+	Nonce uint64
 	ID    pgtype.UUID
 }
 
@@ -61,8 +62,8 @@ WITH due AS (
     WHERE a.format = 1
       AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
-      AND ($2::text = '' OR
-           a.chain_id = nullif($2::text, '')::bigint AND a.sender = $3::text
+      AND ($2::bigint IS NULL OR
+           a.chain_id = $2::bigint AND a.sender = $3::text
            AND a.target = $4::text
            AND ((a.caller_module = 'proving' AND a.caller_scope = $5::text)
                 OR (a.caller_module = 'client' AND EXISTS (
@@ -81,7 +82,7 @@ RETURNING a.id, a.generation, a.sender_nonce
 
 type ClaimDueParams struct {
 	LeaseUs     int64
-	ScopeChain  string
+	ScopeChain  pgtype.Int8
 	ScopeSender string
 	ScopeTarget string
 	ProofScope  string
@@ -91,7 +92,7 @@ type ClaimDueParams struct {
 type ClaimDueRow struct {
 	ID          pgtype.UUID
 	Generation  int64
-	SenderNonce pgtype.Numeric
+	SenderNonce *uint64
 }
 
 func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow, error) {
@@ -126,10 +127,10 @@ func (q *Queries) ClearReceipt(ctx context.Context, arg ClearReceiptParams) erro
 }
 
 const currentBasis = `-- name: CurrentBasis :one
-SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::text::bigint
+SELECT branch FROM chain_reconciliation_basis WHERE chain_id = $1::bigint
 `
 
-func (q *Queries) CurrentBasis(ctx context.Context, chainID string) (int64, error) {
+func (q *Queries) CurrentBasis(ctx context.Context, chainID int64) (int64, error) {
 	row := q.db.QueryRow(ctx, currentBasis, chainID)
 	var branch int64
 	err := row.Scan(&branch)
@@ -162,23 +163,20 @@ func (q *Queries) EarlierUnsettled(ctx context.Context, arg EarlierUnsettledPara
 }
 
 const findRequestByHash = `-- name: FindRequestByHash :one
-SELECT a.id
-FROM tx_attempts s JOIN tx_requests a ON a.id = s.request_id
-WHERE s.signed_hash = $1::text AND
-    ($2::text = '' OR s.chain_id = nullif($2::text, '')::bigint)
-ORDER BY s.chain_id LIMIT 1
+SELECT request_id FROM tx_attempts
+WHERE signed_hash = $1::text AND chain_id = $2::bigint
 `
 
 type FindRequestByHashParams struct {
 	Hash    string
-	ChainID string
+	ChainID int64
 }
 
 func (q *Queries) FindRequestByHash(ctx context.Context, arg FindRequestByHashParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, findRequestByHash, arg.Hash, arg.ChainID)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
+	var request_id pgtype.UUID
+	err := row.Scan(&request_id)
+	return request_id, err
 }
 
 const finish = `-- name: Finish :exec
@@ -213,7 +211,7 @@ func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (string, error)
 const insertReceipt = `-- name: InsertReceipt :execrows
 INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids, raw)
 VALUES ($1, $2, $3, $4::numeric,
-        $5, nullif($6::text, '')::numeric, $7, $8)
+        $5, $6::numeric, $7::numeric[]::uint64[], $8)
 ON CONFLICT (request_id, block_hash) DO NOTHING
 `
 
@@ -221,10 +219,10 @@ type InsertReceiptParams struct {
 	RequestID     pgtype.UUID
 	AttemptNumber int32
 	BlockHash     string
-	BlockNumber   pgtype.Numeric
+	BlockNumber   uint64
 	Success       bool
-	DatasetID     string
-	PieceIds      []string
+	DatasetID     *uint64
+	PieceIds      []uint64
 	Raw           []byte
 }
 
@@ -253,8 +251,7 @@ WITH locked AS MATERIALIZED (
 )
 SELECT l.caller_module, l.wake_key, l.sender_nonce, (s.request_id IS NOT NULL)::boolean AS signed,
     coalesce(s.issued, false)::boolean AS issued, (replacement.request_id IS NOT NULL)::boolean AS has_cancellation,
-    l.receipt_block_hash, l.validated_branch, l.expected_entry_count,
-    coalesce(l.expected_dataset_id::text, '')::text AS dataset_id
+    l.receipt_block_hash, l.validated_branch, l.expected_entry_count, l.expected_dataset_id
 FROM locked l LEFT JOIN tx_attempts s ON s.request_id = l.id AND s.attempt_number = 1
 LEFT JOIN tx_attempts replacement ON replacement.request_id = l.id AND replacement.attempt_number = 2
 WHERE l.generation = $1::bigint AND l.lease_until > clock_timestamp()
@@ -268,14 +265,14 @@ type LockClaimParams struct {
 type LockClaimRow struct {
 	CallerModule       string
 	WakeKey            pgtype.UUID
-	SenderNonce        pgtype.Numeric
+	SenderNonce        *uint64
 	Signed             bool
 	Issued             bool
 	HasCancellation    bool
 	ReceiptBlockHash   pgtype.Text
 	ValidatedBranch    pgtype.Int8
 	ExpectedEntryCount int32
-	DatasetID          string
+	ExpectedDatasetID  *uint64
 }
 
 func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaimRow, error) {
@@ -291,7 +288,7 @@ func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaim
 		&i.ReceiptBlockHash,
 		&i.ValidatedBranch,
 		&i.ExpectedEntryCount,
-		&i.DatasetID,
+		&i.ExpectedDatasetID,
 	)
 	return i, err
 }
@@ -356,12 +353,12 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 }
 
 const readRequest = `-- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id::text AS chain_id, a.sender, a.target, a.value::text AS value,
+SELECT a.id, a.caller_module, a.caller_operation_id, a.chain_id, a.sender, a.target, a.value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
        mined.signed_hash AS receipt_tx_hash,
-       r.block_hash, r.block_number, r.success, coalesce(r.dataset_id::text, '')::text AS dataset_id, r.piece_ids, r.raw
+       r.block_hash, r.block_number, r.success, r.dataset_id, r.piece_ids::numeric[] AS piece_ids, r.raw
 FROM tx_requests a
 JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
@@ -375,11 +372,11 @@ type ReadRequestRow struct {
 	ID                pgtype.UUID
 	CallerModule      string
 	CallerOperationID pgtype.UUID
-	ChainID           string
+	ChainID           int64
 	Sender            string
 	Target            string
-	Value             string
-	GasLimit          pgtype.Numeric
+	Value             uint256.Int
+	GasLimit          uint64
 	Calldata          []byte
 	State             string
 	OutcomeRevision   int64
@@ -393,10 +390,10 @@ type ReadRequestRow struct {
 	ReplacementBytes  []byte
 	ReceiptTxHash     pgtype.Text
 	BlockHash         pgtype.Text
-	BlockNumber       pgtype.Numeric
+	BlockNumber       *uint64
 	Success           pgtype.Bool
-	DatasetID         string
-	PieceIds          []string
+	DatasetID         *uint64
+	PieceIds          []uint64
 	Raw               []byte
 }
 
@@ -453,17 +450,17 @@ func (q *Queries) ReceiptAttempt(ctx context.Context, arg ReceiptAttemptParams) 
 
 const receiptMatches = `-- name: ReceiptMatches :one
 SELECT (attempt_number = $1 AND block_number = $2::numeric AND success = $3::boolean
-    AND dataset_id IS NOT DISTINCT FROM nullif($4::text, '')::numeric
-    AND piece_ids = $5::text[])::boolean AS matches
+    AND dataset_id IS NOT DISTINCT FROM $4::numeric
+    AND piece_ids::numeric[] = $5::numeric[])::boolean AS matches
 FROM tx_receipts WHERE request_id = $6 AND block_hash = $7
 `
 
 type ReceiptMatchesParams struct {
 	AttemptNumber int32
-	BlockNumber   pgtype.Numeric
+	BlockNumber   uint64
 	Success       bool
-	DatasetID     string
-	PieceIds      []string
+	DatasetID     *uint64
+	PieceIds      []uint64
 	RequestID     pgtype.UUID
 	BlockHash     string
 }
@@ -499,11 +496,11 @@ func (q *Queries) Renew(ctx context.Context, arg RenewParams) error {
 }
 
 const requestSender = `-- name: RequestSender :one
-SELECT chain_id::text, sender FROM tx_requests WHERE id = $1
+SELECT chain_id, sender FROM tx_requests WHERE id = $1
 `
 
 type RequestSenderRow struct {
-	ChainID string
+	ChainID int64
 	Sender  string
 }
 

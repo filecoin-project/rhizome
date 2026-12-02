@@ -2,7 +2,6 @@ package clientservice
 
 import (
 	"context"
-	"math/big"
 	"sync"
 	"time"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/provider"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
@@ -25,8 +25,8 @@ type clientStore interface {
 
 type admissionChain interface {
 	VerifyAuthorizationAgainstChain(context.Context, evm.Request) (evm.Authorization, error)
-	VerifySignedRequest(evm.Request, *big.Int) (evm.Authorization, error)
-	EstimateGasLimit(context.Context, []byte, *big.Int, evm.View) (uint64, error)
+	VerifySignedRequest(evm.Request, *uint256.Int) (evm.Authorization, error)
+	EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error)
 }
 
 type Config struct {

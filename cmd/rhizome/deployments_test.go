@@ -30,6 +30,9 @@ func TestCheckNetworkValidatesChainID(t *testing.T) {
 		switch req.Method {
 		case "eth_chainId":
 			result = "0x314"
+			if r.URL.Path == "/overflow" {
+				result = "0x10000000000000314"
+			}
 		case "eth_getBlockByNumber":
 			t.Error("unexpected genesis block request")
 			w.WriteHeader(http.StatusBadRequest)
@@ -45,11 +48,14 @@ func TestCheckNetworkValidatesChainID(t *testing.T) {
 		}
 	}))
 	defer rpc.Close()
-	if err := checkNetwork(t.Context(), rpc.URL, "788"); err != nil {
+	if err := checkNetwork(t.Context(), rpc.URL, 788); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkNetwork(t.Context(), rpc.URL, "789"); err == nil {
+	if err := checkNetwork(t.Context(), rpc.URL, 789); err == nil {
 		t.Fatal("accepted different chain ID")
+	}
+	if err := checkNetwork(t.Context(), rpc.URL+"/overflow", 788); err == nil {
+		t.Fatal("accepted a chain ID whose low bits match after narrowing")
 	}
 }
 
@@ -181,7 +187,7 @@ func TestRetainedDeploymentsRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := clientservice.RequiredDeployment{Deployment: clientservice.Deployment{ChainID: "1", FWSS: strings.ToLower(c.clients[0].chain.FWSS.Hex())}, Client: c.clients[0].client.Hex(), Payee: c.clients[0].chain.Payee.Hex()}
+	d := clientservice.RequiredDeployment{Deployment: clientservice.Deployment{ChainID: 1, FWSS: strings.ToLower(c.clients[0].chain.FWSS.Hex())}, Client: c.clients[0].client.Hex(), Payee: c.clients[0].chain.Payee.Hex()}
 	if err := requireDeployments(c.clients, []clientservice.RequiredDeployment{d}); err != nil {
 		t.Fatal(err)
 	}
@@ -197,11 +203,11 @@ func TestRetainedDeploymentsRequired(t *testing.T) {
 	if err := requireDeployments(c.clients, []clientservice.RequiredDeployment{d}); err == nil {
 		t.Fatal("accepted changed client identity")
 	}
-	d.ChainID = "2"
+	d.ChainID = 2
 	if err := requireDeployments(c.clients, []clientservice.RequiredDeployment{d}); err == nil {
 		t.Fatal("accepted removal of a retained deployment")
 	}
-	tx := txmanager.ExecutionScope{ChainID: "1", FWSS: d.FWSS, Sender: c.clients[0].chain.Sender.Hex(), Target: c.clients[0].chain.Verifier.Hex()}
+	tx := txmanager.ExecutionScope{ChainID: 1, FWSS: d.FWSS, Sender: c.clients[0].chain.Sender.Hex(), Target: c.clients[0].chain.Verifier.Hex()}
 	if err := requireTransactionScopes(c.clients, []txmanager.ExecutionScope{tx}); err != nil {
 		t.Fatal(err)
 	}

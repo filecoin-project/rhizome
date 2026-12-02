@@ -18,7 +18,7 @@ type ClientUpload struct {
 	RetrievalUrl     string
 	CreationUrl      string
 	CreationDeadline pgtype.Timestamptz
-	MaxSize          pgtype.Numeric
+	MaxSize          uint64
 	PieceCid         pgtype.Text
 	PieceSize        pgtype.Int8
 }

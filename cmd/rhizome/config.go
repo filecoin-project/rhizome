@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -107,22 +107,26 @@ func loadConfig(serve bool) (config, error) {
 		return c, err
 	}
 	type deployment struct {
-		id       *big.Int
+		id       int64
 		rpcURL   string
 		verifier common.Address
 		fwss     common.Address
 		pay      common.Address
 	}
 	type contracts struct{ verifier, pay common.Address }
+	type deploymentKey struct {
+		chainID int64
+		fwss    common.Address
+	}
 	deployments := make(map[string]deployment, len(file.Deployments))
-	networks := make(map[string]contracts)
-	deploymentSelectors := make(map[string]bool)
+	networks := make(map[int64]contracts)
+	deploymentSelectors := make(map[deploymentKey]bool, len(file.Deployments))
 	for name, ch := range file.Deployments {
 		if name == "" {
 			return c, errors.New("deployment name must not be empty")
 		}
-		id, ok := new(big.Int).SetString(ch.ID.Value, 10)
-		if ch.ID.Kind != yaml.ScalarNode || ch.ID.Tag != "!!str" || ch.ID.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0 || !ok || id.Sign() <= 0 || !id.IsInt64() || id.String() != ch.ID.Value {
+		id, err := strconv.ParseInt(ch.ID.Value, 10, 64)
+		if ch.ID.Kind != yaml.ScalarNode || ch.ID.Tag != "!!str" || ch.ID.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0 || err != nil || id <= 0 || strconv.FormatInt(id, 10) != ch.ID.Value {
 			return c, fmt.Errorf("deployments.%s.id must be a quoted canonical positive int64", name)
 		}
 		if !validURL(ch.RPCURL, false) || !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
@@ -130,11 +134,11 @@ func loadConfig(serve bool) (config, error) {
 		}
 		d := deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS), common.HexToAddress(ch.FilecoinPay)}
 		binding := contracts{d.verifier, d.pay}
-		if previous, ok := networks[id.String()]; ok && previous != binding {
+		if previous, ok := networks[id]; ok && previous != binding {
 			return c, errors.New("deployments on a chain must share verifier and filecoin_pay")
 		}
-		networks[id.String()] = binding
-		selector := id.String() + "/" + strings.ToLower(d.fwss.Hex())
+		networks[id] = binding
+		selector := deploymentKey{id, d.fwss}
 		if deploymentSelectors[selector] {
 			return c, errors.New("duplicate deployment selector")
 		}
@@ -148,7 +152,7 @@ func loadConfig(serve bool) (config, error) {
 	if !validAddress(file.Backend.Payer) || file.Backend.CreationDepth == 0 {
 		return c, errors.New("backend requires a valid payer and positive creation_depth")
 	}
-	c.backend = backendConfig{ChainID: bc.id.String(), RPCURL: bc.rpcURL, Verifier: strings.ToLower(bc.verifier.Hex()), FWSS: strings.ToLower(bc.fwss.Hex()), FilecoinPay: strings.ToLower(bc.pay.Hex()), Payer: strings.ToLower(common.HexToAddress(file.Backend.Payer).Hex()), CreationDepth: file.Backend.CreationDepth}
+	c.backend = backendConfig{ChainID: bc.id, RPCURL: bc.rpcURL, Verifier: strings.ToLower(bc.verifier.Hex()), FWSS: strings.ToLower(bc.fwss.Hex()), FilecoinPay: strings.ToLower(bc.pay.Hex()), Payer: strings.ToLower(common.HexToAddress(file.Backend.Payer).Hex()), CreationDepth: file.Backend.CreationDepth}
 	if len(file.Clients) == 0 {
 		return c, errors.New("at least one client deployment is required")
 	}

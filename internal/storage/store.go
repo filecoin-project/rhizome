@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/url"
 	"slices"
 	"strings"
@@ -34,7 +33,9 @@ type Interest struct {
 
 // Binding identifies the single deployment against which this store protects pieces.
 type Binding struct {
-	ChainID, FWSS, Verifier, FilecoinPay, Payer string
+	// Keep the decimal string in frozen intent and authorization digest JSON.
+	ChainID                            int64 `json:",string"`
+	FWSS, Verifier, FilecoinPay, Payer string
 }
 
 type Store struct {
@@ -48,11 +49,9 @@ func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 }
 
 func normalizedBinding(b Binding) (Binding, error) {
-	id, ok := new(big.Int).SetString(b.ChainID, 10)
-	if !ok || id.Sign() <= 0 || !id.IsInt64() {
+	if b.ChainID <= 0 {
 		return Binding{}, errors.New("invalid backend chain binding")
 	}
-	b.ChainID = id.String()
 	for _, field := range []*string{&b.FWSS, &b.Verifier, &b.FilecoinPay, &b.Payer} {
 		if !common.IsHexAddress(*field) || common.HexToAddress(*field) == (common.Address{}) {
 			return Binding{}, errors.New("invalid backend contract or payer address")
@@ -80,7 +79,7 @@ func (s *Store) InstallBinding(ctx context.Context, tx pgx.Tx, b Binding) error 
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO storage_backend_binding
 		(chain_id, fwss, verifier, filecoin_pay, payer)
-		VALUES ($1::text::bigint, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
 		b.ChainID, b.FWSS, b.Verifier, b.FilecoinPay, b.Payer); err != nil {
 		return err
 	}
@@ -100,7 +99,7 @@ func verifyBinding(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, b Binding) error {
 	var saved Binding
-	err := db.QueryRow(ctx, `SELECT chain_id::text, fwss, verifier, filecoin_pay, payer
+	err := db.QueryRow(ctx, `SELECT chain_id, fwss, verifier, filecoin_pay, payer
 		FROM storage_backend_binding WHERE singleton`).Scan(&saved.ChainID, &saved.FWSS, &saved.Verifier, &saved.FilecoinPay, &saved.Payer)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && saved != b {
 		return errors.New("configured backend does not match the database pin")

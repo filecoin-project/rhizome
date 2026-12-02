@@ -12,6 +12,7 @@ import (
 	postgres "github.com/fergusstrange/embedded-postgres/v2"
 	"github.com/fergusstrange/embedded-postgres/v2/eptest"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/platform/postgres/pgcodec"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -51,6 +52,7 @@ func Postgres(t *testing.T, n int) (context.Context, []*pgxpool.Pool) {
 	})
 
 	config.ConnConfig.RuntimeParams["search_path"] = name
+	config.AfterConnect = pgcodec.AfterConnect
 	pools := make([]*pgxpool.Pool, n)
 	for i := range pools {
 		pool, err := pgxpool.NewWithConfig(ctx, config.Copy())

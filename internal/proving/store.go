@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/proving/internal/proofsql"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
@@ -37,13 +36,14 @@ type Lease struct {
 
 // RegisterDataset creates a durable wake key once; discovery does not reschedule
 // an existing claim. Receipt publishers only wake a registered dataset.
-func (s *Store) RegisterDataset(ctx context.Context, scope, chainID, fwss string, dataset uint64) error {
-	return s.queries.RegisterDataset(ctx, proofsql.RegisterDatasetParams{Scope: scope, ChainID: chainID, Fwss: fwss, Dataset: postgres.NumericFromUint64(dataset)})
+func (s *Store) RegisterDataset(ctx context.Context, scope string, chainID int64, fwss string, dataset uint64) error {
+	return s.queries.RegisterDataset(ctx, proofsql.RegisterDatasetParams{Scope: scope, ChainID: chainID, Fwss: fwss, Dataset: dataset})
 }
 
 // Deployment identifies a retained client-facing proof namespace.
 type Deployment struct {
-	ChainID, FWSS, Scope string
+	ChainID     int64
+	FWSS, Scope string
 }
 
 // RequiredDeployments includes scopes that may still have retained actions or
@@ -68,8 +68,7 @@ func (s *Store) Claim(ctx context.Context, scope string, ttl time.Duration) (Lea
 	if err != nil {
 		return Lease{}, err
 	}
-	dataset, err := postgres.NumericToUint64(row.Dataset)
-	return Lease{Scope: scope, Dataset: dataset, id: row.ID, generation: row.Generation}, err
+	return Lease{Scope: scope, Dataset: row.Dataset, id: row.ID, generation: row.Generation}, nil
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -103,7 +102,7 @@ func (s *Store) Finish(ctx context.Context, c Lease, next time.Duration) error {
 // ReconcileOutcome returns permission to plan only when there is no applied
 // change to consume and no outstanding action. It otherwise finishes the claim
 // together with the application or waits for the executor's next durable wake.
-func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanager.Store, chainID string) (bool, error) {
+func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanager.Store, chainID int64) (bool, error) {
 	var plan bool
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		basis, err := requests.LockBasis(ctx, tx, chainID)
@@ -171,8 +170,7 @@ func (s *Store) GetAction(ctx context.Context, scope string, id pgtype.UUID) (sa
 	if err != nil {
 		return savedAction{}, err
 	}
-	dataset, err := postgres.NumericToUint64(row.Dataset)
-	return savedAction{Key: row.SemanticKey, Expected: row.Expected, Dataset: dataset}, err
+	return savedAction{Key: row.SemanticKey, Expected: row.Expected, Dataset: row.Dataset}, nil
 }
 
 // EnqueueAction installs an exact action, its executor request and its wake
@@ -234,11 +232,7 @@ func (s *Store) LatestAppliedProofs(ctx context.Context, scope string) ([]Applie
 	}
 	proofs := make([]AppliedProof, len(rows))
 	for i, row := range rows {
-		dataset, err := postgres.NumericToUint64(row.Dataset)
-		if err != nil {
-			return nil, err
-		}
-		proofs[i] = AppliedProof{RequestID: row.ID, Dataset: dataset, Revision: row.AppliedRevision}
+		proofs[i] = AppliedProof{RequestID: row.ID, Dataset: row.Dataset, Revision: row.AppliedRevision}
 	}
 	return proofs, nil
 }

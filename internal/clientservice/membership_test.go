@@ -17,11 +17,12 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	constraints := testUploadConstraints()
 	u := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", providerID, route, constraints))(t)
 	const dataset = uint64(math.MaxUint64)
-	const datasetID = "18446744073709551615"
-	const piece = uint64(math.MaxUint64 - 1)
+	const piece = uint64(math.MaxUint64)
 	input := acceptance(u, "72")
-	input.DatasetID = datasetID
+	input.DatasetID = new(dataset)
+	input.PreflightBlockNumber = math.MaxUint64
 	admitted := must(writer.Accept(ctx, input))(t)
+	requireSameAdmission(t, must(reader.GetAdmission(ctx, admitted.ID))(t), admitted)
 	rotatedRoute := ProviderRoute{ServiceURL: "http://new-curio/pdp", RetrievalURL: "http://new-curio/public", CreationURL: "http://new-curio/tus"}
 	if fresh := must(reader.CreateDeploymentUpload(ctx, testDeployment, "alice", providerID, rotatedRoute, constraints))(t); fresh.Route != rotatedRoute {
 		t.Fatalf("fresh upload did not use rotated route: %+v", fresh)
@@ -37,8 +38,12 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	requireError(t, writerWork.SaveSigned(ctx, claim, signed), nil)
 	block := "0x" + strings.Repeat("d", 64)
 	requireError(t, writerWork.RecordReceipt(ctx, claim, txmanager.Receipt{
-		BlockHash: block, BlockNumber: 101, Success: true, DatasetID: datasetID, PieceIDs: []string{"500", "18446744073709551614", "502"},
+		BlockHash: block, BlockNumber: 101, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{500, piece, 502},
 	}, 0), nil)
+	status := must(reader.DeploymentStatusByHash(ctx, testDeployment, signed.Hash))(t)
+	if status.DatasetID == nil || *status.DatasetID != dataset || len(status.PieceIDs) != 3 || status.PieceIDs[1] != piece {
+		t.Fatalf("status lost uint64 IDs or entry order: %+v", status)
+	}
 	if _, err := reader.Membership(ctx, input.Call.ChainID, dataset, piece); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("published transaction exposed unapplied membership: %v", err)
 	}
@@ -50,7 +55,7 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	if id := must(reader.NextProvingDataset(ctx, input.Call.ChainID, input.AddNonce.FWSS, dataset))(t); id != dataset {
 		t.Fatalf("wrapped proving dataset = %d, want %d", id, dataset)
 	}
-	if _, err := reader.NextProvingDataset(ctx, "1", input.AddNonce.FWSS, 0); !errors.Is(err, ErrNotFound) {
+	if _, err := reader.NextProvingDataset(ctx, 1, input.AddNonce.FWSS, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("another chain discovered confirmed dataset: %v", err)
 	}
 	if _, err := reader.NextProvingDataset(ctx, input.Call.ChainID, "0x"+strings.Repeat("e", 40), 0); !errors.Is(err, ErrNotFound) {

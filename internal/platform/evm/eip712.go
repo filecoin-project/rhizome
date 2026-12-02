@@ -9,12 +9,8 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
 )
 
-func hashCreate(clientID *big.Int, payee common.Address, create createPayload) common.Hash {
-	return fwsshash.CreateDataSet(clientID, payee, hashMetadata(create.keys, create.values))
-}
-
 func hashAdd(clientID *big.Int, cids []contractevents.CidsCid, add addPayload) common.Hash {
-	return fwsshash.AddPieces(clientID, add.nonce,
+	return fwsshash.AddPieces(clientID, add.nonce.Big(),
 		len(cids), func(i int) []byte { return cids[i].Data },
 		len(add.keys), func(i int) (uint64, common.Hash) {
 			return uint64(i), hashMetadata(add.keys[i], add.values[i])

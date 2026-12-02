@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
-	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
@@ -65,15 +63,15 @@ type Upload struct {
 
 // Deployment identifies a client-facing FWSS authorization namespace.
 type Deployment struct {
-	ChainID, FWSS string
+	ChainID int64
+	FWSS    string
 }
 
 func (d Deployment) normalize() (Deployment, error) {
-	var err error
-	d.ChainID, err = parseChainID(d.ChainID)
-	if err != nil {
-		return d, err
+	if d.ChainID <= 0 {
+		return d, fmt.Errorf("%w: chain ID must be positive", ErrInvalid)
 	}
+	var err error
 	d.FWSS, err = hexWord(d.FWSS, 40)
 	return d, err
 }
@@ -89,8 +87,8 @@ type RequiredDeployment struct {
 // or use retained uploads after a restart. A creation deadline does not expire
 // an upload whose provider resource was already created.
 func (s *Store) RequiredDeployments(ctx context.Context) ([]RequiredDeployment, error) {
-	rows, err := s.pool.Query(ctx, `SELECT chain_id::text, fwss, client, payee FROM client_admissions
-		UNION SELECT chain_id::text, fwss, client, '' FROM client_uploads`)
+	rows, err := s.pool.Query(ctx, `SELECT chain_id, fwss, client, payee FROM client_admissions
+		UNION SELECT chain_id, fwss, client, '' FROM client_uploads`)
 	if err != nil {
 		return nil, err
 	}
@@ -128,11 +126,10 @@ func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deploymen
 		}
 		size = pgtype.Int8{Int64: int64(*constraints.Size), Valid: true}
 	}
-	maxSize := postgres.NumericFromUint64(constraints.MaxSize)
 	return readUpload(s.q.CreateUpload(ctx, admission.CreateUploadParams{
 		Client: client, ChainID: deployment.ChainID, Fwss: deployment.FWSS, ProviderID: string(providerID),
 		ServiceUrl: route.ServiceURL, RetrievalUrl: route.RetrievalURL, CreationUrl: route.CreationURL,
-		CreationDeadline: timestamp(constraints.CreationDeadline), MaxSize: maxSize,
+		CreationDeadline: timestamp(constraints.CreationDeadline), MaxSize: constraints.MaxSize,
 		PieceCid: constraints.PieceCID, PieceSize: size,
 	}))
 }
@@ -156,15 +153,11 @@ func readUpload(row admission.ClientUpload, err error) (Upload, error) {
 	upload := Upload{
 		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
 		Route:       ProviderRoute{ServiceURL: row.ServiceUrl, RetrievalURL: row.RetrievalUrl, CreationURL: row.CreationUrl},
-		Constraints: UploadConstraints{PieceCID: row.PieceCid.String, CreationDeadline: row.CreationDeadline.Time},
+		Constraints: UploadConstraints{PieceCID: row.PieceCid.String, CreationDeadline: row.CreationDeadline.Time, MaxSize: row.MaxSize},
 	}
 	if row.PieceSize.Valid {
 		size := uint64(row.PieceSize.Int64)
 		upload.Constraints.Size = &size
-	}
-	upload.Constraints.MaxSize, err = postgres.NumericToUint64(row.MaxSize)
-	if err != nil {
-		return Upload{}, err
 	}
 	return upload, nil
 }
@@ -190,31 +183,4 @@ func hexWord(s string, digits int) (string, error) {
 		return "", fmt.Errorf("%w: expected %d hex digits", ErrInvalid, digits)
 	}
 	return "0x" + strings.ToLower(s), nil
-}
-
-func parseChainID(s string) (string, error) {
-	s, err := uint256(s)
-	if err != nil {
-		return "", err
-	}
-	id, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || id <= 0 {
-		return "", fmt.Errorf("%w: chain ID must be a positive signed 64-bit integer", ErrInvalid)
-	}
-	return s, nil
-}
-
-func uint256(s string) (string, error) {
-	if len(s) == 0 || len(s) > 78 || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
-		return "", fmt.Errorf("%w: expected unsigned 256-bit decimal", ErrInvalid)
-	}
-	const maxUint256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-	if len(s) == len(maxUint256) && s > maxUint256 {
-		return "", fmt.Errorf("%w: decimal exceeds 256 bits", ErrInvalid)
-	}
-	s = strings.TrimLeft(s, "0")
-	if s == "" {
-		return "0", nil
-	}
-	return s, nil
 }

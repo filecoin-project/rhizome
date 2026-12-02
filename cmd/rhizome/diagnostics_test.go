@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -67,7 +66,7 @@ func TestSignerScopeDiagnostics(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,%s}`, req.ID, tc.body)
 			}))
 			defer server.Close()
-			signer, err := connectSigner(t.Context(), config{signerURL: server.URL, clients: []clientConfig{{chain: evm.Config{ChainID: big.NewInt(31415926)}}}})
+			signer, err := connectSigner(t.Context(), config{signerURL: server.URL, clients: []clientConfig{{chain: evm.Config{ChainID: 31415926}}}})
 			if signer != nil {
 				signer.Close()
 				t.Fatal("opened a signer without the configured scope")

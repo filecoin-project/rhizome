@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,27 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 )
+
+func TestRecoverBackendOutcomeAtIDLimits(t *testing.T) {
+	create := Operation{Kind: Create}
+	add := Operation{Kind: Add, DataSetID: math.MaxUint64, PieceCIDs: []string{"a", "b"}}
+	limit := new(big.Int).Lsh(big.NewInt(1), 64)
+	dataset := new(big.Int).SetUint64(add.DataSetID)
+	if got, err := create.recoverOutcome(dataset); err != nil || got.dataset != math.MaxUint64 {
+		t.Fatalf("create at limit: %+v, %v", got, err)
+	}
+	if _, err := create.recoverOutcome(limit); err == nil {
+		t.Fatal("accepted oversized dataset ID")
+	}
+	packed := new(big.Int).Or(new(big.Int).Lsh(limit, 128), dataset)
+	if got, err := add.recoverOutcome(packed); err != nil || got.first != math.MaxUint64-1 {
+		t.Fatalf("append ending at limit: %+v, %v", got, err)
+	}
+	packed.SetBit(packed, 128, 1)
+	if _, err := add.recoverOutcome(packed); err == nil {
+		t.Fatal("accepted append with oversized piece ID")
+	}
+}
 
 func TestRecoverStandaloneCreateAndAppendWithoutTrustingCurio(t *testing.T) {
 	ctx := t.Context()

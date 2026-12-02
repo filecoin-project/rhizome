@@ -3,11 +3,13 @@ package postgres
 import (
 	"errors"
 	"math"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -53,24 +55,40 @@ func TestUnsignedNumericRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []uint64{0, uint64(math.MaxInt64) + 1, 10_000_000_000_000_000_000, math.MaxUint64} {
-		var number pgtype.Numeric
-		err := pools[0].QueryRow(ctx, `SELECT $1::numeric::uint64`, NumericFromUint64(want)).Scan(&number)
-		if err != nil {
-			t.Fatalf("round trip %d: %v", want, err)
-		}
-		got, err := NumericToUint64(number)
+		var got uint64
+		err := pools[0].QueryRow(ctx, `SELECT $1::numeric::uint64`, want).Scan(&got)
 		if err != nil || got != want {
 			t.Fatalf("round trip %d: got %d, %v", want, got, err)
 		}
 	}
 
-	var overflow pgtype.Numeric
-	err := pools[0].QueryRow(ctx, `SELECT $1::numeric(20,0) + 1`, NumericFromUint64(math.MaxUint64)).Scan(&overflow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NumericToUint64(overflow); err == nil {
+	var overflow uint64
+	if err := pools[0].QueryRow(ctx, `SELECT $1::numeric + 1`, uint64(math.MaxUint64)).Scan(&overflow); err == nil {
 		t.Fatal("accepted a numeric greater than MaxUint64")
+	}
+
+	limit := new(big.Int).Lsh(big.NewInt(1), 256)
+	max := new(big.Int).Sub(limit, big.NewInt(1))
+	wide, _ := uint256.FromBig(max)
+	power, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(72), nil))
+	for _, want := range []*uint256.Int{nil, new(uint256.Int), &wide, &power} {
+		var got *uint256.Int
+		err := pools[0].QueryRow(ctx, `SELECT $1::numeric::uint256`, want).Scan(&got)
+		if err != nil || (got == nil) != (want == nil) || got != nil && *got != *want {
+			t.Fatalf("uint256 round trip %v: got %v, %v", want, got, err)
+		}
+	}
+	var invalid uint256.Int
+	if err := pools[0].QueryRow(ctx, `SELECT NULL::numeric`).Scan(&invalid); err == nil {
+		t.Fatal("decoded NULL into a required uint256")
+	}
+	if err := pools[0].QueryRow(ctx, `SELECT $1::numeric + 1`, wide).Scan(&invalid); err == nil {
+		t.Fatal("decoded a numeric greater than MaxUint256")
+	}
+	for _, invalidValue := range []string{"-1", "0.5", "NaN", "Infinity"} {
+		if err := pools[0].QueryRow(ctx, `SELECT $1::text::numeric`, invalidValue).Scan(&invalid); err == nil {
+			t.Errorf("decoded %s as uint256", invalidValue)
+		}
 	}
 }
 
@@ -100,7 +118,7 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: "1"})
+	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: 1})
 	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
 		t.Fatal(err)
 	}
@@ -136,12 +154,12 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 		{"revert_with_neither", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pieces := []string{}
+			pieces := []uint64{}
 			if tc.hasIDs {
-				pieces = []string{"1"}
+				pieces = []uint64{math.MaxUint64}
 			}
 			_, err := pool.Exec(ctx, `INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids)
-				VALUES ($1, 1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5)`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
+				VALUES ($1, 1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5::numeric[]::uint64[])`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
 			if tc.wantValid {
 				if err != nil {
 					t.Fatal(err)
@@ -162,7 +180,7 @@ func TestDeploymentRegistryIsImmutable(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	d := chainevidence.Deployment{ChainID: "314", Verifier: common.HexToAddress("0x1"),
+	d := chainevidence.Deployment{ChainID: 314, Verifier: common.HexToAddress("0x1"),
 		FilecoinPay: common.HexToAddress("0x2"), FWSS: common.HexToAddress("0x3")}
 	replacement := d
 	replacement.FWSS = common.HexToAddress("0x4")

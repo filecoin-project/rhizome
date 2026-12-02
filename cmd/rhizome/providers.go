@@ -40,7 +40,7 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 	var policy provider.Policy
 	back.Assessment = &policy
 	client.Assessment = &policy
-	chainID, _ := new(big.Int).SetString(binding.ChainID, 10)
+	chainID := big.NewInt(binding.ChainID)
 	for _, p := range cfg.providers {
 		adapterConfig := commitment.Config{RPCURL: cfg.backend.RPCURL, ServiceURL: p.PDPURL, ChainID: chainID,
 			FWSS: common.HexToAddress(binding.FWSS), Verifier: common.HexToAddress(binding.Verifier),
@@ -64,7 +64,7 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 		}}
 		entry := storage.Provider{ID: p.ID, Scope: p.scope(), RetrievalURL: p.RetrievalURL}
 		if target.upload.NativeDevnet {
-			if chainID.Uint64() != signerrpc.DevnetChainID {
+			if binding.ChainID != signerrpc.DevnetChainID {
 				return back, client, closeAll, errors.New("native Curio requires the disposable backend chain")
 			}
 			native, err := curio.NewDevnetOperations(curio.NewOperations(adapter, nil, p.RetrievalURL), bound,

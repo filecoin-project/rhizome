@@ -8,21 +8,22 @@ package transactions
 import (
 	"context"
 
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const claimFWSS = `-- name: ClaimFWSS :execrows
 INSERT INTO tx_fwss_nonce_claims (chain_id, fwss, payer, nonce, owner_module, operation_id, role, authorization_digest)
-VALUES ($1::text::bigint, $2, $3, $4::text::numeric,
+VALUES ($1::bigint, $2, $3, $4::"numeric",
     $5, $6, $7, $8)
 ON CONFLICT DO NOTHING
 `
 
 type ClaimFWSSParams struct {
-	ChainID             string
+	ChainID             int64
 	Fwss                string
 	Payer               string
-	Nonce               string
+	Nonce               uint256.Int
 	OwnerModule         string
 	OperationID         pgtype.UUID
 	Role                string
@@ -50,9 +51,8 @@ const enqueue = `-- name: Enqueue :one
 INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, sender, target,
     value, gas_limit, calldata, expected_entry_count, expected_dataset_id)
 VALUES ($1, $2, $3, $4, $5,
-    $6::text::bigint, $7, $8, $9::text::numeric,
-    $10::numeric, $11, $12,
-    nullif($13::text, '')::numeric)
+    $6::bigint, $7, $8, $9::"numeric",
+    $10::numeric, $11, $12, $13::numeric)
 ON CONFLICT (caller_module, caller_operation_id) DO NOTHING RETURNING id
 `
 
@@ -62,14 +62,14 @@ type EnqueueParams struct {
 	CallerScope        string
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
-	ChainID            string
+	ChainID            int64
 	Sender             string
 	Target             string
-	Value              string
-	GasLimit           pgtype.Numeric
+	Value              uint256.Int
+	GasLimit           uint64
 	Calldata           []byte
 	ExpectedEntryCount int32
-	ExpectedDatasetID  string
+	ExpectedDatasetID  *uint64
 }
 
 func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, error) {
@@ -95,15 +95,15 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 
 const fWSSOwner = `-- name: FWSSOwner :one
 SELECT owner_module, operation_id, role, authorization_digest FROM tx_fwss_nonce_claims
-WHERE chain_id = $1::text::bigint AND fwss = $2
-    AND payer = $3 AND nonce = $4::text::numeric
+WHERE chain_id = $1::bigint AND fwss = $2
+    AND payer = $3 AND nonce = $4::"numeric"
 `
 
 type FWSSOwnerParams struct {
-	ChainID string
+	ChainID int64
 	Fwss    string
 	Payer   string
-	Nonce   string
+	Nonce   uint256.Int
 }
 
 type FWSSOwnerRow struct {
@@ -135,11 +135,11 @@ SELECT id FROM tx_requests
 WHERE id = $1 AND caller_module = $2
     AND caller_scope = $3
     AND caller_operation_id = $4 AND wake_key = $5
-    AND chain_id = $6::text::bigint
-    AND sender = $7 AND target = $8 AND value = $9::text::numeric
+    AND chain_id = $6::bigint
+    AND sender = $7 AND target = $8 AND value = $9::"numeric"
     AND gas_limit = $10::numeric AND calldata = $11
     AND expected_entry_count = $12
-    AND expected_dataset_id IS NOT DISTINCT FROM nullif($13::text, '')::numeric
+    AND expected_dataset_id IS NOT DISTINCT FROM $13::numeric
 `
 
 type MatchEnqueueParams struct {
@@ -148,14 +148,14 @@ type MatchEnqueueParams struct {
 	CallerScope        string
 	CallerOperationID  pgtype.UUID
 	WakeKey            pgtype.UUID
-	ChainID            string
+	ChainID            int64
 	Sender             string
 	Target             string
-	Value              string
-	GasLimit           pgtype.Numeric
+	Value              uint256.Int
+	GasLimit           uint64
 	Calldata           []byte
 	ExpectedEntryCount int32
-	ExpectedDatasetID  string
+	ExpectedDatasetID  *uint64
 }
 
 func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgtype.UUID, error) {
@@ -180,16 +180,16 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 }
 
 const requiredScopes = `-- name: RequiredScopes :many
-SELECT DISTINCT a.chain_id::text AS chain_id, a.sender, a.target, c.fwss
+SELECT DISTINCT a.chain_id, a.sender, a.target, c.fwss
 FROM tx_requests a JOIN client_admissions c ON c.transaction_request_id = a.id
 UNION
-SELECT DISTINCT a.chain_id::text AS chain_id, a.sender, a.target, d.fwss
+SELECT DISTINCT a.chain_id, a.sender, a.target, d.fwss
 FROM tx_requests a JOIN fulfillment_actions p ON p.id = a.id
 JOIN fulfillment_datasets d ON d.id = p.dataset_id
 `
 
 type RequiredScopesRow struct {
-	ChainID string
+	ChainID int64
 	Sender  string
 	Target  string
 	Fwss    string

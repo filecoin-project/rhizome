@@ -36,12 +36,13 @@ type backendWork struct {
 func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, error) {
 	var work backendWork
 	var intent, outcome []byte
-	var nonce, provider string
-	err := s.pool.QueryRow(ctx, `SELECT op.kind, op.provider_id, op.nonce::text, op.intent, op.prepared,
+	var provider string
+	var nonce uint64
+	err := s.pool.QueryRow(ctx, `SELECT op.kind, op.provider_id, op.nonce::numeric, op.intent, op.prepared,
 		coalesce(b.dataset_id, op.id)::text, op.outcome_revision, op.current_inclusion_revision IS NOT NULL, o.observation,
 		coalesce(latest.attempt, 0), latest.issued_at, coalesce(known.tx_hash, ''),
 		coalesce(latest.attempt, 0) - coalesce(known.attempt, 0), clock_timestamp(),
-		coalesce(d.state = 'failed' OR d.state = 'accepting' AND d.dataset_id::text <> (op.intent #>> '{Creation,DataSetID}'), false)
+		coalesce(d.state = 'failed' OR d.state = 'accepting' AND d.dataset_id <> (op.intent #>> '{Creation,DataSetID}')::numeric, false)
 		FROM storage_backend_operations op LEFT JOIN storage_batches b ON b.id = op.id
 		LEFT JOIN storage_datasets d ON d.id = b.dataset_id
 		LEFT JOIN storage_backend_outcomes o ON o.operation_id = op.id AND o.revision = op.outcome_revision
@@ -57,7 +58,7 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	if err := json.Unmarshal(intent, &work.intent); err != nil {
 		return work, err
 	}
-	if work.intent.ID != id || work.intent.ProviderID != provider || number(work.intent.Nonce) != nonce || (work.kind == "create") != (work.intent.Creation == nil) {
+	if work.intent.ID != id || work.intent.ProviderID != provider || work.intent.Nonce != nonce || (work.kind == "create") != (work.intent.Creation == nil) {
 		return work, errors.New("backend operation disagrees with its frozen intent")
 	}
 	if len(outcome) != 0 {
@@ -391,27 +392,23 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 
 func applyCreation(ctx context.Context, tx pgx.Tx, id string, inclusion *Inclusion) error {
 	state := "pending"
-	var dataset any
+	var dataset *uint64
 	if inclusion.Finalized && inclusion.ProviderTracked {
-		state, dataset = "accepting", number(inclusion.DataSetID)
+		state, dataset = "accepting", &inclusion.DataSetID
 	}
-	_, err := tx.Exec(ctx, `UPDATE storage_datasets SET state = $2, dataset_id = $3::text::uint64 WHERE id = $1::text::uuid`, id, state, dataset)
+	_, err := tx.Exec(ctx, `UPDATE storage_datasets SET state = $2, dataset_id = $3::numeric WHERE id = $1::text::uuid`, id, state, dataset)
 	return err
 }
 
 func (w *Worker) applyAppend(ctx context.Context, tx pgx.Tx, work backendWork, revision int64, inclusion *Inclusion) error {
-	ids := make([]string, len(inclusion.PieceIDs))
-	for j, id := range inclusion.PieceIDs {
-		ids[j] = number(id)
-	}
 	tag, err := tx.Exec(ctx, `INSERT INTO storage_placement_memberships (dataset_id, piece_id, placement_id, batch_id, inclusion_revision)
-		SELECT $2::text::uint64, ids.piece_id::uint64, e.placement_id, e.batch_id, $4 FROM storage_batch_entries e
-		JOIN unnest($3::text[]) WITH ORDINALITY AS ids(piece_id, entry_index) ON ids.entry_index = e.entry_index + 1
-		WHERE e.batch_id = $1::text::uuid`, work.intent.ID, number(inclusion.DataSetID), ids, revision)
+		SELECT $2::numeric, ids.piece_id, e.placement_id, e.batch_id, $4 FROM storage_batch_entries e
+		JOIN unnest($3::numeric[]) WITH ORDINALITY AS ids(piece_id, entry_index) ON ids.entry_index = e.entry_index + 1
+		WHERE e.batch_id = $1::text::uuid`, work.intent.ID, inclusion.DataSetID, inclusion.PieceIDs, revision)
 	if err != nil {
 		return err
 	}
-	if int64(len(ids)) != tag.RowsAffected() {
+	if int64(len(inclusion.PieceIDs)) != tag.RowsAffected() {
 		return fmt.Errorf("backend outcome did not map every frozen entry")
 	}
 	if base := w.providers[work.intent.ProviderID].RetrievalURL; base != "" {

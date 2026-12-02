@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"math"
 	"math/big"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 type testChain struct {
@@ -25,6 +28,7 @@ type testChain struct {
 	value       *big.Int
 	reject      error
 	listenerErr error
+	datasetID   *big.Int
 	tx          map[string]any
 	receipt     map[string]any
 	broadcasted []byte
@@ -82,11 +86,15 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 	dataset := fwss.Methods["getDataSet"]
 	if call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, dataset.ID) && call.Value == nil {
 		zero := big.NewInt(0)
+		setID := s.datasetID
+		if setID == nil {
+			setID = big.NewInt(42)
+		}
 		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
 			PdpRailId: big.NewInt(1), CacheMissRailId: zero, CdnRailId: zero,
 			Payer: s.cfg.Sender, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Sender,
 			CommissionBps: zero, ClientDataSetId: big.NewInt(12345), PdpEndEpoch: zero, ProviderId: zero,
-			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: big.NewInt(42),
+			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: setID,
 		})
 	}
 	return nil, errors.New("unexpected eth_call")
@@ -117,7 +125,7 @@ func (e rejected) ErrorData() any { return string(e) }
 
 func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	cfg := fixtureConfig()
-	stub := &testChain{cfg: cfg, block: fixtureBlock(), value: big.NewInt(1_000_000)}
+	stub := &testChain{cfg: cfg, block: fixtureBlock(), value: new(big.Int).SetBit(big.NewInt(1_000_000), 255, 1)}
 	a := newTestAdapter(t, stub)
 	ctx := t.Context()
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
@@ -125,7 +133,7 @@ func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if auth.View.BlockHash != stub.block.Hash || auth.View.BlockNumber != 37 || auth.Value.Cmp(stub.value) != 0 {
+	if auth.View.BlockHash != stub.block.Hash || auth.View.BlockNumber != 37 || auth.Value.Big().Cmp(stub.value) != 0 {
 		t.Fatalf("wrong acceptance view or cleanup value: %+v", auth)
 	}
 	stub.calldata = auth.Calldata
@@ -143,9 +151,14 @@ func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	}
 
 	auth, err = a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg))
-	if err != nil || auth.Value.Sign() != 0 || auth.ClientDataSetID.Int64() != 12345 {
+	if err != nil || !auth.Value.IsZero() || auth.ClientDataSetID != uint256.FromUint64(12345) || auth.DataSetID == nil || *auth.DataSetID != 42 {
 		t.Fatalf("append did not use the configured FWSS dataset relation or zero value: %+v, %v", auth, err)
 	}
+	stub.datasetID = new(big.Int).SetBit(big.NewInt(42), 64, 1)
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("accepted out-of-range FWSS dataset ID matching the requested low bits: %v", err)
+	}
+	stub.datasetID = nil
 	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
 	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("deleted dataset must be invalid: %v", err)
@@ -203,7 +216,11 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	value := big.NewInt(1_000_000)
+	fullValue := new(big.Int).SetBit(big.NewInt(1_000_000), 255, 1)
+	value, ok := uint256.FromBig(fullValue)
+	if !ok {
+		t.Fatal("full-width transaction value did not fit uint256")
+	}
 	signed, err := a.Sign(ctx, 12, auth.Calldata, value, 1500)
 	if err != nil {
 		t.Fatal(err)
@@ -217,6 +234,9 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	var tx types.Transaction
 	if err := tx.UnmarshalBinary(signed.Raw); err != nil {
 		t.Fatal(err)
+	}
+	if tx.Value().Cmp(fullValue) != 0 {
+		t.Fatalf("signed value = %s; want %s", tx.Value(), fullValue)
 	}
 	stub.block.Transactions = []common.Hash{signed.Hash}
 	stub.tx = jsonFields(t, &tx)
@@ -256,11 +276,38 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	}
 	loadReceipt()
 	out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value)
-	if err != nil || out == nil || !out.Success || out.DataSetID.Int64() != 44 || fmt.Sprint(out.PieceIDs) != "[0 1 2]" {
+	if err != nil || out == nil || !out.Success || out.DataSetID == nil || *out.DataSetID != 44 || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
 		t.Fatalf("canonical combined operation did not yield ordered IDs: %+v, %v", out, err)
 	}
 
-	if _, err := a.Receipt(ctx, signed.Hash, auth.Calldata, new(big.Int)); err == nil {
+	// Consistently oversized IDs in both event streams must not be truncated.
+	oversizedSet := common.BigToHash(new(big.Int).SetBit(big.NewInt(44), 64, 1))
+	for _, event := range logs {
+		event.Topics[1] = oversizedSet
+	}
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+		t.Fatalf("accepted out-of-range dataset ID: %+v, %v", out, err)
+	}
+	for _, event := range logs {
+		event.Topics[1] = set
+	}
+	batchData := logs[2].Data
+	logs[2].Data = mustPack(t, batch.Inputs.NonIndexed(), new(big.Int).SetUint64(math.MaxUint64), packed[:2])
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil || !strings.Contains(err.Error(), "verifier packed piece IDs exceed uint64") {
+		t.Fatalf("accepted or misclassified a packed batch crossing uint64: %+v, %v", out, err)
+	}
+	logs[2].Data = batchData
+	logs[4].Topics[2] = common.BigToHash(new(big.Int).SetBit(new(big.Int), 64, 1))
+	loadReceipt()
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+		t.Fatalf("accepted oversized FWSS piece ID with matching low bits: %+v, %v", out, err)
+	}
+	logs[4].Topics[2] = common.Hash{}
+	loadReceipt()
+
+	if _, err := a.Receipt(ctx, signed.Hash, auth.Calldata, uint256.Int{}); err == nil {
 		t.Fatal("accepted a receipt for a different value")
 	}
 	index := logs[1].Index
@@ -287,7 +334,7 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	}
 	logs[4].Data = append(bytes.Clone(data), make([]byte, 32)...)
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); err != nil || out == nil || !out.Success || fmt.Sprint(out.PieceIDs) != "[0 1 2]" {
+	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); err != nil || out == nil || !out.Success || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
 		t.Fatalf("equivalent event encoding did not yield the saved outcomes: %+v, %v", out, err)
 	}
 	logs[4].Data = data

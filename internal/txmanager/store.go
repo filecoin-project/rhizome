@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
-	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
@@ -61,8 +60,8 @@ type Receipt struct {
 	BlockHash   string
 	BlockNumber uint64
 	Success     bool
-	DatasetID   string
-	PieceIDs    []string
+	DatasetID   *uint64
+	PieceIDs    []uint64
 	Raw         []byte
 }
 
@@ -82,7 +81,8 @@ type Claim struct {
 }
 
 type claimScope struct {
-	chainID, sender, target, fwss, proofScope string
+	chainID                          pgtype.Int8
+	sender, target, fwss, proofScope string
 }
 
 type receiptBlock struct {
@@ -115,13 +115,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 
 		c.requestID = row.ID
 		c.Generation = row.Generation
-		if row.SenderNonce.Valid {
-			n, err := postgres.NumericToUint64(row.SenderNonce)
-			if err != nil {
-				return fmt.Errorf("read assigned sender nonce: %w", err)
-			}
-			c.SenderNonce = &n
-		}
+		c.SenderNonce = row.SenderNonce
 
 		call, err := q.ReadRequest(ctx, row.ID)
 		if err != nil {
@@ -129,14 +123,9 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		}
 		c.ID = call.CallerOperationID.String()
 		c.operationID, c.caller, c.issued = call.CallerOperationID, call.CallerModule, call.Issued
-		gas, err := postgres.NumericToUint64(call.GasLimit)
-		if err != nil {
-			return fmt.Errorf("read gas limit: %w", err)
-		}
+		c.Call = readCall(call)
 		c.State = call.State
 		c.branch = call.Branch
-		c.Call = Call{ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value,
-			GasLimit: gas, Data: call.Calldata}
 
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
@@ -145,11 +134,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 			c.replacement = &SignedTx{Hash: call.ReplacementHash.String, Raw: call.ReplacementBytes}
 		}
 		if call.BlockHash.Valid {
-			number, err := postgres.NumericToUint64(call.BlockNumber)
-			if err != nil {
-				return fmt.Errorf("read receipt block number: %w", err)
-			}
-			c.Receipt = &receiptBlock{BlockHash: call.BlockHash.String, BlockNumber: number}
+			c.Receipt = &receiptBlock{BlockHash: call.BlockHash.String, BlockNumber: *call.BlockNumber}
 		}
 		return nil
 	})
@@ -175,12 +160,11 @@ func (s *Store) OldestDue(ctx context.Context) (time.Duration, error) {
 func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (uint64, error) {
 	var nonce uint64
 	err := s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce.Valid {
+		if w.SenderNonce != nil {
 			// Including a transaction retires its reservation, not its assignment.
 			// Orphaned signed transactions must keep the original nonce.
-			var err error
-			nonce, err = postgres.NumericToUint64(w.SenderNonce)
-			return err
+			nonce = *w.SenderNonce
+			return nil
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
 			return err
@@ -193,7 +177,7 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 		if err != nil {
 			return err
 		}
-		return q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: postgres.NumericFromUint64(nonce)})
+		return q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: nonce})
 	})
 	return nonce, err
 }
@@ -222,7 +206,7 @@ func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue 
 		basis = shareBranch
 	}
 	return s.withClaimLocks(ctx, c, issue, basis, func(q *transactions.Queries, w lockedWork) error {
-		if !w.SenderNonce.Valid || w.ReceiptBlockHash.Valid || w.HasCancellation ||
+		if w.SenderNonce == nil || w.ReceiptBlockHash.Valid || w.HasCancellation ||
 			(!issue && w.CallerModule == callerProving) {
 			return ErrInvalid
 		}
@@ -254,7 +238,7 @@ func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue 
 // accepted it. Do not retain an executable fence across external calls.
 func (s *Store) issue(ctx context.Context, c Claim, cancellation bool) error {
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if !w.SenderNonce.Valid || !w.Signed || w.ReceiptBlockHash.Valid || w.HasCancellation != cancellation {
+		if w.SenderNonce == nil || !w.Signed || w.ReceiptBlockHash.Valid || w.HasCancellation != cancellation {
 			return ErrInvalid
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
@@ -277,7 +261,7 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 		return ErrInvalid
 	}
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.CallerModule != callerProving || !w.SenderNonce.Valid || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
+		if w.CallerModule != callerProving || w.SenderNonce == nil || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
@@ -294,7 +278,7 @@ func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {
 		}
 		// The lane permits no newer assignment until its holder is consumed or
 		// released. Thus a never-issued holder can be released without a gap.
-		if w.SenderNonce.Valid {
+		if w.SenderNonce != nil {
 			if err := w.lane.Release(ctx, w.id); err != nil {
 				return err
 			}
@@ -358,26 +342,11 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			return err
 		}
 	}
-	if !receipt.Success && (receipt.DatasetID != "" || len(receipt.PieceIDs) != 0) {
+	if !receipt.Success && (receipt.DatasetID != nil || len(receipt.PieceIDs) != 0) {
 		return fmt.Errorf("%w: unsuccessful receipt carries admission IDs", ErrInvalid)
 	}
-	var dataset string
-	pieces := make([]string, len(receipt.PieceIDs))
-	if receipt.DatasetID != "" {
-		dataset, err = uint256(receipt.DatasetID)
-		if err != nil {
-			return err
-		}
-	}
-	for i, piece := range receipt.PieceIDs {
-		pieces[i], err = uint256(piece)
-		if err != nil {
-			return err
-		}
-	}
-
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if !w.SenderNonce.Valid || !w.Signed || (w.CallerModule == callerProving && hash == "") {
+		if w.SenderNonce == nil || !w.Signed || (w.CallerModule == callerProving && hash == "") {
 			return fmt.Errorf("%w: missing executed transaction identity", ErrInvalid)
 		}
 		attempt, err := q.ReceiptAttempt(ctx, transactions.ReceiptAttemptParams{ID: w.id, Hash: hash})
@@ -395,28 +364,33 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			state = "confirmed"
 		}
 		if w.CallerModule == callerProving {
-			if !w.Issued || dataset != "" || len(pieces) != 0 {
+			if !w.Issued || receipt.DatasetID != nil || len(receipt.PieceIDs) != 0 {
 				return fmt.Errorf("%w: receipt is not an outcome of an issued proving attempt", ErrInvalid)
 			}
-		} else if receipt.Success && (dataset == "" || len(pieces) != int(w.ExpectedEntryCount) ||
-			(w.DatasetID != "" && dataset != w.DatasetID)) {
-			return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
+		} else if receipt.Success {
+			expected := w.ExpectedDatasetID
+			if receipt.DatasetID == nil || len(receipt.PieceIDs) != int(w.ExpectedEntryCount) ||
+				(expected != nil && *receipt.DatasetID != *expected) {
+				return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
+			}
 		}
 		if w.ReceiptBlockHash.Valid && w.ReceiptBlockHash.String != block {
 			return ErrConflict
 		}
-		number := postgres.NumericFromUint64(receipt.BlockNumber)
+		if receipt.PieceIDs == nil {
+			receipt.PieceIDs = []uint64{}
+		}
 		count, err := q.InsertReceipt(ctx, transactions.InsertReceiptParams{
-			RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: number, Success: receipt.Success,
-			DatasetID: dataset, PieceIds: pieces, Raw: receipt.Raw,
+			RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: receipt.BlockNumber, Success: receipt.Success,
+			DatasetID: receipt.DatasetID, PieceIds: receipt.PieceIDs, Raw: receipt.Raw,
 		})
 		if err != nil {
 			return err
 		}
 		if count == 0 {
 			match, err := q.ReceiptMatches(ctx, transactions.ReceiptMatchesParams{
-				RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: number, Success: receipt.Success,
-				DatasetID: dataset, PieceIds: pieces,
+				RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: receipt.BlockNumber, Success: receipt.Success,
+				DatasetID: receipt.DatasetID, PieceIds: receipt.PieceIDs,
 			})
 			if err != nil {
 				return err
@@ -431,7 +405,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 				return err
 			}
 		}
-		if err := w.lane.Consume(ctx, w.id, w.SenderNonce); err != nil {
+		if err := w.lane.Consume(ctx, w.id, *w.SenderNonce); err != nil {
 			return err
 		}
 		changed := !w.ReceiptBlockHash.Valid || w.ValidatedBranch.Int64 != c.branch
@@ -578,19 +552,4 @@ func hexWord(s string, digits int) (string, error) {
 		return "", fmt.Errorf("%w: expected %d hex digits", ErrInvalid, digits)
 	}
 	return "0x" + strings.ToLower(s), nil
-}
-
-func uint256(s string) (string, error) {
-	if len(s) == 0 || len(s) > 78 || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
-		return "", fmt.Errorf("%w: expected unsigned 256-bit decimal", ErrInvalid)
-	}
-	const maxUint256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-	if len(s) == len(maxUint256) && s > maxUint256 {
-		return "", fmt.Errorf("%w: decimal exceeds 256 bits", ErrInvalid)
-	}
-	s = strings.TrimLeft(s, "0")
-	if s == "" {
-		return "0", nil
-	}
-	return s, nil
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 // Receipt returns canonical inclusion of the exact signed attempt. Success
@@ -77,7 +78,7 @@ func (a *Adapter) ReceiptCancellation(ctx context.Context, hash common.Hash, dat
 	if err != nil {
 		return nil, err
 	}
-	return a.receipt(ctx, hash, dataset, data, new(big.Int), func(_ context.Context, _ evm.View, logs []*types.Log) (bool, error) {
+	return a.receipt(ctx, hash, dataset, data, uint256.Int{}, func(_ context.Context, _ evm.View, logs []*types.Log) (bool, error) {
 		if len(logs) != 0 {
 			return false, errors.New("inert cancellation emitted logs")
 		}
@@ -87,7 +88,7 @@ func (a *Adapter) ReceiptCancellation(ctx context.Context, hash common.Hash, dat
 
 type effectChecker func(context.Context, evm.View, []*types.Log) (bool, error)
 
-func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64, data []byte, value *big.Int, effect effectChecker) (*evm.Inclusion, error) {
+func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64, data []byte, value uint256.Int, effect effectChecker) (*evm.Inclusion, error) {
 	if hash == (common.Hash{}) {
 		return nil, errors.New("a saved proving transaction hash is required")
 	}
@@ -132,14 +133,17 @@ func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64,
 	if err := json.Unmarshal(txRaw, &tx); err != nil {
 		return nil, fmt.Errorf("decode mined proving transaction: %w", err)
 	}
-	if tx.Hash() != hash || tx.Type() != types.DynamicFeeTxType || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier || tx.Value().Cmp(value) != 0 || !bytes.Equal(tx.Data(), data) {
+	if tx.Hash() != hash || tx.Type() != types.DynamicFeeTxType || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier || !bytes.Equal(tx.Data(), data) {
 		return nil, errors.New("mined transaction differs from the saved proving call")
+	}
+	if amount, ok := uint256.FromBig(tx.Value()); !ok || amount != value {
+		return nil, errors.New("mined transaction value differs from the saved proving call")
 	}
 	from, err := types.Sender(types.NewLondonSigner(tx.ChainId()), &tx)
 	if err != nil || from != a.cfg.Sender {
 		return nil, errors.New("mined proving transaction has an unexpected sender")
 	}
-	out := &evm.Inclusion{BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, DataSetID: uintArg(dataset), Raw: raw}
+	out := &evm.Inclusion{BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, DataSetID: &dataset, Raw: raw}
 	if uint64(*wire.Status) == types.ReceiptStatusSuccessful {
 		sequence := chainevidence.LogSequence{TxHash: hash, BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, TxIndex: index}
 		for _, log := range receipt.Logs {
@@ -175,7 +179,7 @@ func (a *Adapter) receiptBlock(ctx context.Context, view evm.View, hash common.H
 	return true, nil
 }
 
-func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, value *big.Int, logs []*types.Log) (bool, error) {
+func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, value uint256.Int, logs []*types.Log) (bool, error) {
 	set := uintArg(e.Dataset)
 	var paid, proven bool
 	match := true
@@ -186,8 +190,11 @@ func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, va
 		switch log.Topics[0] {
 		case contractevents.PDPProofFeePaid.ID:
 			event, err := contractevents.PDPProofFeePaid.Decode(log)
-			if err != nil || paid || event.SetId.Cmp(set) != 0 || event.Fee.Cmp(value) > 0 {
+			if err != nil || paid || event.SetId.Cmp(set) != 0 {
 				return false, errors.New("invalid proof fee event")
+			}
+			if fee, ok := uint256.FromBig(event.Fee); !ok || fee.Cmp(value) > 0 {
+				return false, errors.New("invalid proof fee event amount")
 			}
 			paid = true
 		case contractevents.PDPPossessionProven.ID:

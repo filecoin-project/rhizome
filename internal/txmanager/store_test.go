@@ -19,6 +19,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -47,7 +48,7 @@ func newTxStore(pool *pgxpool.Pool) *txmanager.Store {
 	})
 }
 
-var deployment = clientservice.Deployment{ChainID: "314159", FWSS: "0x" + strings.Repeat("a", 40)}
+var deployment = clientservice.Deployment{ChainID: 314159, FWSS: "0x" + strings.Repeat("a", 40)}
 
 func installDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fwss string) {
 	t.Helper()
@@ -80,7 +81,7 @@ func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.
 	return uploads
 }
 
-func acceptance(uploads [2]clientservice.Upload, nonce string) clientservice.Acceptance {
+func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acceptance {
 	observed := time.Now()
 	source := func(upload clientservice.Upload) clientservice.Entry {
 		return clientservice.Entry{
@@ -89,26 +90,26 @@ func acceptance(uploads [2]clientservice.Upload, nonce string) clientservice.Acc
 		}
 	}
 	first := source(uploads[0])
+	addNonce := uint256.FromUint64(nonce)
 	return clientservice.Acceptance{
 		Client:               uploads[0].Client,
 		Payee:                "0x" + strings.Repeat("e", 40),
-		ClientDatasetID:      "54",
-		DatasetID:            "21",
+		ClientDatasetID:      uint256.FromUint64(54),
+		DatasetID:            new(uint64(21)),
 		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
 		PreflightBlockNumber: 98,
 		AddNonce: clientservice.NonceKey{
 			ChainID: deployment.ChainID,
 			FWSS:    deployment.FWSS,
 			Payer:   "0x" + strings.Repeat("b", 40),
-			Nonce:   nonce,
+			Nonce:   addNonce,
 		},
-		Binding: []byte("authorized meaning for nonce " + nonce),
+		Binding: []byte("authorized meaning for nonce " + addNonce.String()),
 		Entries: []clientservice.Entry{first, source(uploads[1]), first},
-		Call: clientservice.Call{
+		Call: txmanager.Call{
 			ChainID:  deployment.ChainID,
 			Sender:   "0x" + strings.Repeat("c", 40),
 			Target:   "0x" + strings.Repeat("d", 40),
-			Value:    "0",
 			GasLimit: 100_000,
 			Data:     []byte{1, 2, 3, 4},
 		},
@@ -122,7 +123,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
 	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
 	uploads := scopedUploads(t, ctx, one)
-	input := acceptance(uploads, "81")
+	input := acceptance(uploads, 81)
+	input.DatasetID = new(uint64(math.MaxUint64))
 	input.Call.GasLimit = math.MaxUint64
 	input.PreflightBlockNumber = math.MaxUint64 - 1
 	a := must(one.Accept(ctx, input))(t)
@@ -150,7 +152,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	}
 	status := must(two.DeploymentStatusByHash(ctx, deployment, strings.ToUpper(signed.Hash)))(t)
 	if status.Hash != signed.Hash || status.Client != a.Client || status.Create ||
-		status.DatasetID != a.DatasetID || status.PieceCount != len(a.Entries) || status.Success != nil {
+		!reflect.DeepEqual(status.DatasetID, a.DatasetID) || status.PieceCount != len(a.Entries) || status.Success != nil {
 		t.Fatalf("unexpected pending append status: %+v", status)
 	}
 	byHash := must(two.GetAdmission(ctx, a.ID))(t)
@@ -168,7 +170,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workOne.SaveSigned(ctx, first, signed), txmanager.ErrLostClaim)
 	requireError(t, workTwo.SaveSigned(ctx, takeover, txmanager.SignedTx{Hash: signed.Hash, Raw: []byte{0xff}}), txmanager.ErrConflict)
 
-	b := must(one.Accept(ctx, acceptance(uploads, "82")))(t)
+	b := must(one.Accept(ctx, acceptance(uploads, 82)))(t)
 	second := must(workOne.ClaimDue(ctx, time.Minute))(t)
 	if second.ID != b.ID {
 		t.Fatalf("claim = %q, want independent work %q", second.ID, b.ID)
@@ -178,13 +180,13 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
 
 	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: math.MaxUint64 - 1, Success: true,
-		DatasetID: "21", PieceIDs: []string{"500", "501", "502"}, Raw: []byte("attributed receipt")}
+		DatasetID: new(uint64(math.MaxUint64)), PieceIDs: []uint64{500, math.MaxUint64, 0}, Raw: []byte("attributed receipt")}
 	wrongRoute := receipt
-	wrongRoute.DatasetID = "22"
+	wrongRoute.DatasetID = new(uint64(0))
 	requireError(t, workTwo.RecordReceipt(ctx, takeover, wrongRoute, time.Hour), txmanager.ErrInvalid)
 	requireError(t, workTwo.RecordReceipt(ctx, takeover, receipt, time.Hour), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash))(t)
-	if status.Success == nil || !*status.Success || status.DatasetID != receipt.DatasetID ||
+	if status.Success == nil || !*status.Success || !reflect.DeepEqual(status.DatasetID, receipt.DatasetID) ||
 		!reflect.DeepEqual(status.PieceIDs, receipt.PieceIDs) {
 		t.Fatalf("status lost the current receipt's dataset or ordered piece IDs: %+v", status)
 	}
@@ -207,11 +209,11 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		t.Fatalf("recheck lost the current receipt block: %+v", old)
 	}
 	conflicting := receipt
-	conflicting.PieceIDs = []string{"501", "502", "503"}
+	conflicting.PieceIDs = []uint64{math.MaxUint64, 500, 0}
 	requireError(t, workTwo.RecordReceipt(ctx, old, conflicting, time.Hour), txmanager.ErrConflict)
 	requireError(t, workTwo.ClearReceipt(ctx, old, 0), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash))(t)
-	if status.Success != nil || status.DatasetID != a.DatasetID || len(status.PieceIDs) != 0 {
+	if status.Success != nil || !reflect.DeepEqual(status.DatasetID, a.DatasetID) || len(status.PieceIDs) != 0 {
 		t.Fatalf("status lost the append target or still includes the orphaned outcome: %+v", status)
 	}
 	old = must(workTwo.ClaimDue(ctx, time.Minute))(t)
@@ -225,7 +227,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	reincluded.BlockHash = "0x" + strings.Repeat("2", 64)
 	reincluded.BlockNumber++
 	requireError(t, workTwo.RecordReceipt(ctx, old, reincluded, time.Hour), nil)
-	c := must(two.Accept(ctx, acceptance(uploads, "83")))(t)
+	c := must(two.Accept(ctx, acceptance(uploads, 83)))(t)
 	third := must(workTwo.ClaimDue(ctx, time.Minute))(t)
 	if third.ID != c.ID {
 		t.Fatalf("claim = %q, want third admission %q", third.ID, c.ID)
@@ -243,7 +245,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	reverted := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
 	requireError(t, workTwo.RecordReceipt(ctx, second, reverted, time.Hour), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signedB.Hash))(t)
-	if status.Success == nil || *status.Success || status.DatasetID != b.DatasetID {
+	if status.Success == nil || *status.Success || !reflect.DeepEqual(status.DatasetID, b.DatasetID) {
 		t.Fatalf("status did not report the reverted receipt: %+v", status)
 	}
 	failed := must(one.GetAdmission(ctx, b.ID))(t)
@@ -261,8 +263,8 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	work := newTxStore(pools[0])
 	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
-	input := acceptance(scopedUploads(t, ctx, admissions), "81")
-	input.DatasetID = ""
+	input := acceptance(scopedUploads(t, ctx, admissions), 81)
+	input.DatasetID = nil
 	createNonce := input.AddNonce
 	createNonce.Nonce = input.ClientDatasetID
 	input.CreateNonce = &createNonce
@@ -272,44 +274,44 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	must(work.ReserveNonce(ctx, claim, 1))(t)
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("a", 64), Raw: []byte{0x01}}
 	requireError(t, work.SaveSigned(ctx, claim, signed), nil)
-	assertStatus := func(dataset string, confirmed bool) {
+	assertStatus := func(dataset *uint64, confirmed bool) {
 		t.Helper()
 		status := must(admissions.DeploymentStatusByHash(ctx, deployment, signed.Hash))(t)
-		if !status.Create || status.DatasetID != dataset ||
+		if !status.Create || !reflect.DeepEqual(status.DatasetID, dataset) ||
 			(confirmed && (status.Success == nil || !*status.Success)) ||
 			(!confirmed && status.Success != nil) {
-			t.Fatalf("create status = %+v; want dataset %q and confirmed=%t", status, dataset, confirmed)
+			t.Fatalf("create status = %+v; want dataset %v and confirmed=%t", status, dataset, confirmed)
 		}
 	}
-	assertStatus("", false)
+	assertStatus(nil, false)
 
 	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
-		DatasetID: "21", PieceIDs: []string{"1", "2", "3"}}
+		DatasetID: new(uint64(0)), PieceIDs: []uint64{1, 2, 3}}
 	// A publisher missing the callback must leave both the live outcome and
 	// historical receipt unchanged, so the same claim can still publish.
 	withoutWake := txmanager.NewStore(pools[0], txmanager.Wakes{})
 	unpublished := receipt
 	unpublished.BlockHash = "0x" + strings.Repeat("3", 64)
 	requireError(t, withoutWake.RecordReceipt(ctx, claim, unpublished, 0), txmanager.ErrInvalid)
-	assertStatus("", false)
+	assertStatus(nil, false)
 
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, 0), nil)
-	assertStatus("21", true)
+	assertStatus(receipt.DatasetID, true)
 	current := must(admissions.GetAdmission(ctx, op.ID))(t)
-	if current.DatasetID != "" || !reflect.DeepEqual(current.Receipt, &receipt) {
+	if current.DatasetID != nil || !reflect.DeepEqual(current.Receipt, &receipt) {
 		t.Fatalf("inclusion changed the accepted target or lost receipt evidence: %+v", current)
 	}
 
 	claim = must(work.ClaimDue(ctx, time.Minute))(t)
 	requireError(t, work.ClearReceipt(ctx, claim, 0), nil)
-	assertStatus("", false)
+	assertStatus(nil, false)
 
 	claim = must(work.ClaimDue(ctx, time.Minute))(t)
 	reincluded := receipt
 	reincluded.BlockHash = "0x" + strings.Repeat("2", 64)
-	reincluded.DatasetID = "22"
+	reincluded.DatasetID = new(uint64(22))
 	requireError(t, work.RecordReceipt(ctx, claim, reincluded, time.Hour), nil)
-	assertStatus("22", true)
+	assertStatus(reincluded.DatasetID, true)
 
 	var history int
 	requireError(t, pools[0].QueryRow(ctx, `SELECT count(*) FROM tx_receipts r JOIN tx_requests a ON a.id = r.request_id

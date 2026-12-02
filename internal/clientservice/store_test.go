@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -58,7 +61,7 @@ const (
 )
 
 var (
-	testDeployment  = Deployment{ChainID: "314159", FWSS: "0x" + strings.Repeat("a", 40)}
+	testDeployment  = Deployment{ChainID: 314159, FWSS: "0x" + strings.Repeat("a", 40)}
 	testUploadRoute = ProviderRoute{ServiceURL: "http://curio/pdp", RetrievalURL: "http://curio/public", CreationURL: "http://curio/tus"}
 )
 
@@ -71,6 +74,7 @@ func TestPostgresRepeatedPreflightCreatesDistinctUploads(t *testing.T) {
 	size := uint64(128)
 	constraints := testUploadConstraints()
 	constraints.Size = &size
+	constraints.MaxSize = math.MaxUint64
 	first := must(one.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadRoute, constraints))(t)
 	second := must(two.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadRoute, constraints))(t)
 	if first.ID == second.ID {
@@ -78,6 +82,9 @@ func TestPostgresRepeatedPreflightCreatesDistinctUploads(t *testing.T) {
 	}
 
 	got := must(two.GetDeploymentUpload(ctx, testDeployment, "alice", first.ID))(t)
+	if got.Constraints.MaxSize != constraints.MaxSize {
+		t.Fatalf("stored upload size limit = %d, want %d", got.Constraints.MaxSize, constraints.MaxSize)
+	}
 	if !reflect.DeepEqual(got, first) {
 		t.Fatalf("second preflight changed the first upload: got %+v, want %+v", got, first)
 	}
@@ -86,7 +93,7 @@ func TestPostgresRepeatedPreflightCreatesDistinctUploads(t *testing.T) {
 		deployment Deployment
 	}{
 		{"bob", testDeployment},
-		{"alice", Deployment{ChainID: "1", FWSS: testDeployment.FWSS}},
+		{"alice", Deployment{ChainID: 1, FWSS: testDeployment.FWSS}},
 		{"alice", Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}},
 	} {
 		if _, err := two.GetDeploymentUpload(ctx, scope.deployment, scope.client, first.ID); !errors.Is(err, ErrNotFound) {
@@ -104,40 +111,44 @@ func acceptance(upload Upload, nonce string, pieces ...string) Acceptance {
 	for i, piece := range pieces {
 		entries[i] = Entry{UploadID: upload.ID, PieceCID: piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour), WitnessReady: true}
 	}
+	word, _ := new(big.Int).SetString(nonce, 10)
+	n, ok := uint256.FromBig(word)
+	if !ok {
+		panic("invalid test nonce")
+	}
 	return Acceptance{
 		Client:               upload.Client,
 		Payee:                "0x" + strings.Repeat("e", 40),
-		ClientDatasetID:      "54",
-		DatasetID:            "21",
+		ClientDatasetID:      uint256.FromUint64(54),
+		DatasetID:            new(uint64(21)),
 		PreflightBlockHash:   "0x" + strings.Repeat("c", 64),
 		PreflightBlockNumber: 98,
 		AddNonce: NonceKey{
 			ChainID: testDeployment.ChainID,
 			FWSS:    testDeployment.FWSS,
 			Payer:   "0x" + strings.Repeat("b", 40),
-			Nonce:   nonce,
+			Nonce:   n,
 		},
 		Binding:         []byte("authorized meaning for nonce " + nonce),
 		BackendFunding:  "unknown",
 		BackendCapacity: "unknown",
 		Entries:         entries,
-		Call: Call{
+		Call: txmanager.Call{
 			ChainID:  testDeployment.ChainID,
 			Sender:   "0x" + strings.Repeat("c", 40),
 			Target:   "0x" + strings.Repeat("d", 40),
-			Value:    "0",
 			GasLimit: 100_000,
 			Data:     []byte{1, 2, 3, 4},
 		},
 	}
 }
 
-func withCreate(a Acceptance, nonce string) Acceptance {
+func withCreate(a Acceptance, nonce uint256.Int) Acceptance {
 	key := a.AddNonce
 	key.Nonce = nonce
 	a.CreateNonce = &key
 	a.ClientDatasetID = nonce
-	a.DatasetID = ""
+	a.DatasetID = nil
 	return a
 }
 
@@ -147,11 +158,11 @@ func requireSameAdmission(t *testing.T, got, want Admission) {
 		return a.UploadID == b.UploadID && a.PieceCID == b.PieceCID && a.WitnessReady == b.WitnessReady &&
 			a.ObservedAt.Equal(b.ObservedAt) && a.RetainedUntil.Equal(b.RetainedUntil)
 	}) {
-		t.Fatalf("replayed entries = %+v; want %+v", got.Entries, want.Entries)
+		t.Fatalf("persisted entries = %+v; want %+v", got.Entries, want.Entries)
 	}
 	got.Entries, want.Entries = nil, nil
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("replayed admission = %+v; want %+v", got, want)
+		t.Fatalf("persisted admission = %+v; want %+v", got, want)
 	}
 }
 
@@ -207,8 +218,11 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	ctx, one, two := newAdmissionStores(t)
 	constraints := testUploadConstraints()
 	upload := must(one.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadRoute, constraints))(t)
-	a := withCreate(acceptance(upload, "11"), "10")
-	b := withCreate(acceptance(upload, "10"), "11")
+	maxNonce := strings.Repeat("f", 64)
+	word, _ := new(big.Int).SetString(maxNonce, 16)
+	max, _ := uint256.FromBig(word)
+	a := withCreate(acceptance(upload, max.String()), uint256.Int{})
+	b := withCreate(acceptance(upload, "0"), max)
 	start := make(chan struct{})
 	type result struct {
 		input     Acceptance
@@ -290,7 +304,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	requireError(t, err, ErrConflict)
 	requireAcceptanceWrites(t, ctx, one, 1, len(winner.input.Entries), 2)
 
-	otherChain := Deployment{ChainID: "1", FWSS: testDeployment.FWSS}
+	otherChain := Deployment{ChainID: 1, FWSS: testDeployment.FWSS}
 	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
 	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
 	testdb.Deployments(t, ctx, one.pool,
@@ -298,7 +312,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 		chainevidence.Deployment{ChainID: otherFWSS.ChainID, FWSS: common.HexToAddress(otherFWSS.FWSS), Verifier: verifier})
 	foreignChain := must(two.CreateDeploymentUpload(ctx, otherChain, "alice", "provider-A", testUploadRoute, constraints))(t)
 	foreignFWSS := must(two.CreateDeploymentUpload(ctx, otherFWSS, "alice", "provider-A", testUploadRoute, constraints))(t)
-	wrongSource := withCreate(acceptance(upload, "13"), "14")
+	wrongSource := withCreate(acceptance(upload, "13"), uint256.FromUint64(14))
 	for _, source := range []Upload{bob, foreignChain, foreignFWSS} {
 		wrongSource.Entries[1].UploadID = source.ID
 		if _, err := one.Accept(ctx, wrongSource); !errors.Is(err, ErrNotFound) {
@@ -314,7 +328,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	ctx, one, two := newAdmissionStores(t)
 	upload := must(one.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadRoute, testUploadConstraints()))(t)
-	input := withCreate(acceptance(upload, "21", testPieceA, testPieceA), "20")
+	input := withCreate(acceptance(upload, "21", testPieceA, testPieceA), uint256.Int{})
 	input.Call.Data = []byte{0xde, 0xad, 0xbe, 0xef}
 	input.Entries[0].ObservedAt = input.Entries[0].ObservedAt.Add(-time.Minute)
 	input.Entries[0].RetainedUntil = input.Entries[0].RetainedUntil.Add(-time.Minute)
@@ -376,7 +390,7 @@ func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
 
 func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	otherChain := Deployment{ChainID: "314160", FWSS: testDeployment.FWSS}
+	otherChain := Deployment{ChainID: 314160, FWSS: testDeployment.FWSS}
 	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
 	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
 	testdb.Deployments(t, ctx, writer.pool,
@@ -389,7 +403,7 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		u := must(writer.CreateDeploymentUpload(ctx, d, "alice", "provider-A", testUploadRoute, testUploadConstraints()))(t)
 		input := acceptance(u, "100", testPieceA)
 		input.AddNonce.ChainID, input.AddNonce.FWSS, input.Call.ChainID = d.ChainID, d.FWSS, d.ChainID
-		input = withCreate(input, "54")
+		input = withCreate(input, uint256.FromUint64(54))
 		op := must(writer.Accept(ctx, input))(t)
 		replayed := must(reader.LookupAcceptance(ctx, input))(t)
 		if op.ID != replayed.ID {
@@ -460,12 +474,12 @@ func TestRetainedUploadRequiresDeploymentAfterCreationDeadline(t *testing.T) {
 }
 
 func TestChainIDRange(t *testing.T) {
-	for _, invalid := range []string{"0", "9223372036854775808", "-1"} {
+	for _, invalid := range []int64{0, -1} {
 		if _, err := (Deployment{ChainID: invalid, FWSS: testDeployment.FWSS}).normalize(); err == nil {
-			t.Fatalf("accepted chain ID %q", invalid)
+			t.Fatalf("accepted chain ID %d", invalid)
 		}
 	}
-	if _, err := (Deployment{ChainID: "9223372036854775807", FWSS: testDeployment.FWSS}).normalize(); err != nil {
+	if _, err := (Deployment{ChainID: 1<<63 - 1, FWSS: testDeployment.FWSS}).normalize(); err != nil {
 		t.Fatal(err)
 	}
 }

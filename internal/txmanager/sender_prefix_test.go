@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"math/big"
 	"testing"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
@@ -32,7 +32,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	requireError(t, err, nil)
 	policy := &proofPolicyFixture{t: t, id: proofID, call: call, valid: true}
 	chain := &takeoverChain{t: t, nonce: 31,
-		sign: func(nonce uint64, _ []byte, _ *big.Int, _ uint64) evm.Signed {
+		sign: func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 			if nonce != 31 {
 				t.Fatalf("proof nonce = %d, want 31", nonce)
 			}
@@ -69,7 +69,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	pass()
 
 	admissions := clientservice.NewStore(pools[0], requests, storage.New(pools[0]))
-	input := acceptance(scopedUploads(t, ctx, admissions), "91")
+	input := acceptance(scopedUploads(t, ctx, admissions), 91)
 	input.Call.Sender, input.Call.Target = call.Sender, call.Target
 	admission := must(admissions.Accept(ctx, input))(t)
 	newer := must(requests.ClaimDue(ctx, time.Hour))(t)

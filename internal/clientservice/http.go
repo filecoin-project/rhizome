@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"math/big"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -110,12 +108,12 @@ func (a *httpAdapter) AddPieces(ctx context.Context, dataset uint64, req pdphttp
 	if dataset == 0 {
 		return "", apiError(http.StatusBadRequest, "invalid dataset ID")
 	}
-	return a.commitAdd(ctx, new(big.Int).SetUint64(dataset), req)
+	return a.commitAdd(ctx, &dataset, req)
 }
 
 const commitWait = 9 * time.Second
 
-func (a *httpAdapter) commitAdd(ctx context.Context, dataset *big.Int, body pdphttp.AddRequest) (string, error) {
+func (a *httpAdapter) commitAdd(ctx context.Context, dataset *uint64, body pdphttp.AddRequest) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, commitWait)
 	defer cancel()
 	req, err := addRequest(a.core.payer, dataset, body)
@@ -168,7 +166,7 @@ func admissionHTTPError(err error) error {
 	}
 }
 
-func addRequest(payer common.Address, dataset *big.Int, body pdphttp.AddRequest) (evm.Request, error) {
+func addRequest(payer common.Address, dataset *uint64, body pdphttp.AddRequest) (evm.Request, error) {
 	if len(body.Pieces) == 0 || len(body.Pieces) != len(body.UploadIDs) {
 		return evm.Request{}, apiError(http.StatusBadRequest, "expected one upload ID per ordered piece")
 	}
@@ -196,15 +194,7 @@ func (a *httpAdapter) CreateStatus(ctx context.Context, hash string) (pdphttp.Cr
 	}
 	out := pdphttp.CreateStatus{CreateMessageHash: op.Hash, Service: "rhizome", TxStatus: statusName(op.Success), OK: op.Success}
 	if op.Success != nil && *op.Success {
-		id, err := strconv.ParseUint(op.DatasetID, 10, 64)
-		if err != nil {
-			return out, err
-		}
-		pieces, err := parsePieceIDs(op.PieceIDs)
-		if err != nil {
-			return out, err
-		}
-		out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, &id, pieces, op.ConfirmedHash
+		out.DataSetCreated, out.DataSetID, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, op.DatasetID, op.PieceIDs, op.ConfirmedHash
 	}
 	return out, nil
 }
@@ -214,16 +204,12 @@ func (a *httpAdapter) AddStatus(ctx context.Context, dataset uint64, hash string
 	if err != nil {
 		return pdphttp.AddStatus{}, err
 	}
-	if op.Create || op.DatasetID != strconv.FormatUint(dataset, 10) {
+	if op.Create || op.DatasetID == nil || *op.DatasetID != dataset {
 		return pdphttp.AddStatus{}, apiError(http.StatusNotFound, "operation not found")
 	}
 	out := pdphttp.AddStatus{TxHash: op.Hash, DataSetID: dataset, PieceCount: op.PieceCount, TxStatus: statusName(op.Success), AddMessageOK: op.Success}
 	if op.Success != nil && *op.Success {
-		pieces, err := parsePieceIDs(op.PieceIDs)
-		if err != nil {
-			return out, err
-		}
-		out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, pieces, op.ConfirmedHash
+		out.PiecesAdded, out.ConfirmedPieceIDs, out.ConfirmedTxHash = true, op.PieceIDs, op.ConfirmedHash
 	}
 	return out, nil
 }
@@ -237,18 +223,6 @@ func (a *httpAdapter) status(ctx context.Context, hash string) (AdmissionStatus,
 		return op, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}
 	return op, nil
-}
-
-func parsePieceIDs(pieceIDs []string) ([]uint64, error) {
-	pieces := make([]uint64, len(pieceIDs))
-	for i, value := range pieceIDs {
-		id, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		pieces[i] = id
-	}
-	return pieces, nil
 }
 
 func statusName(success *bool) string {

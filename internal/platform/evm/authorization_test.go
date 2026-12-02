@@ -13,6 +13,8 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const (
@@ -33,7 +35,7 @@ const (
 
 func fixtureConfig() Config {
 	return Config{
-		ChainID:  big.NewInt(31415926),
+		ChainID:  31415926,
 		Verifier: common.HexToAddress("0x9d9"),
 		FWSS:     common.HexToAddress("0xf055"),
 		Sender:   common.HexToAddress("0x2e988A386a799F506693793c6A5AF6B54dfAaBfB"),
@@ -59,12 +61,12 @@ func sdkCombined(t *testing.T, cfg Config, sig []byte) Request {
 
 func sdkAppend(t *testing.T, cfg Config) Request {
 	t.Helper()
-	return Request{Payer: cfg.Sender, DataSetID: big.NewInt(42), PieceCIDs: []string{cidB}, ExtraData: mustPack(t, contractevents.FWSSAdd, big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(fixtureAppend))}
+	return Request{Payer: cfg.Sender, DataSetID: new(uint64(42)), PieceCIDs: []string{cidB}, ExtraData: mustPack(t, contractevents.FWSSAdd, big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(fixtureAppend))}
 }
 
 func TestSynapseAuthorizations(t *testing.T) {
 	cfg := fixtureConfig()
-	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
 	auth, err := a.VerifySignedRequest(combined, nil)
 	if err != nil {
@@ -73,7 +75,9 @@ func TestSynapseAuthorizations(t *testing.T) {
 	if got := crypto.Keccak256Hash(auth.Calldata).Hex(); got != "0x57330dfe463200835b52b4392b6661dd81f9fca6ed5077fcf1e9fb46b2ac5a2d" {
 		t.Fatalf("calldata differs from viem: %s", got)
 	}
-	if auth.ClientDataSetID.Int64() != 12345 || auth.CreateNonce.Int64() != 12345 || auth.AddNonce.Int64() != 1 || auth.DataSetID != nil {
+	wantClientID := uint256.FromUint64(12345)
+	if auth.ClientDataSetID != wantClientID || auth.CreateNonce == nil || *auth.CreateNonce != wantClientID ||
+		auth.AddNonce != uint256.FromUint64(1) || auth.DataSetID != nil {
 		t.Fatalf("incorrect combined nonce roles: %+v", auth)
 	}
 	for i, want := range []struct {
@@ -106,26 +110,76 @@ func TestSynapseAuthorizations(t *testing.T) {
 	a.cfg.Payee = cfg.Payee
 
 	appendReq := sdkAppend(t, cfg)
-	if _, err := a.VerifySignedRequest(appendReq, big.NewInt(12346)); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifySignedRequest(appendReq, new(uint256.FromUint64(12346))); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("wrong retained client dataset ID was accepted: %v", err)
 	}
-	appendAuth, err := a.VerifySignedRequest(appendReq, big.NewInt(12345))
+	appendAuth, err := a.VerifySignedRequest(appendReq, &wantClientID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if appendAuth.CreateNonce != nil || appendAuth.ClientDataSetID != wantClientID || appendAuth.AddNonce != uint256.FromUint64(2) {
+		t.Fatalf("incorrect append nonce roles: %+v", appendAuth)
 	}
 	if got := crypto.Keccak256Hash(appendAuth.Calldata).Hex(); got != "0x915095621a224611d491b5ae1bfff659afeed33b5531fb9a404dd0b6b835e1e4" {
 		t.Fatalf("append calldata differs from viem: %s", got)
 	}
-	appendReq.DataSetID = big.NewInt(43)
-	differentRoute, err := a.VerifySignedRequest(appendReq, big.NewInt(12345))
-	if err != nil || bytes.Equal(differentRoute.Binding, appendAuth.Binding) {
+	maxID := ^uint64(0)
+	appendReq.DataSetID = &maxID
+	differentRoute, err := a.VerifySignedRequest(appendReq, &wantClientID)
+	datasetWord := common.BigToHash(new(big.Int).SetUint64(maxID))
+	if err != nil || differentRoute.DataSetID == nil || *differentRoute.DataSetID != maxID ||
+		len(differentRoute.Calldata) < 36 || !bytes.Equal(differentRoute.Calldata[4:36], datasetWord[:]) ||
+		bytes.Equal(differentRoute.Binding, appendAuth.Binding) {
 		t.Fatalf("append replay did not bind the on-chain dataset target: %v", err)
+	}
+	appendReq.DataSetID = new(uint64)
+	if _, err := a.VerifySignedRequest(appendReq, &wantClientID); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("zero append target treated as a valid dataset ID: %v", err)
+	}
+}
+
+func TestFullWidthAuthorizationNonces(t *testing.T) {
+	cfg := fixtureConfig()
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}
+	key, err := crypto.HexToECDSA(fixtureKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payer := crypto.PubkeyToAddress(key.PublicKey)
+	sign := func(hash common.Hash) []byte {
+		digest := fwsshash.Digest(a.domain, hash)
+		sig, err := crypto.Sign(digest[:], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sig
+	}
+	piece, err := piececid.ParseText(cidA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both values have the same low bits but claim distinct FWSS nonces.
+	clientID := new(big.Int).SetBit(big.NewInt(17), 255, 1)
+	addNonce := new(big.Int).SetBit(big.NewInt(17), 254, 1)
+	createHash := fwsshash.CreateDataSet(clientID, cfg.Payee, fwsshash.Metadata(0, nil))
+	addHash := fwsshash.AddPieces(clientID, addNonce, 1, func(int) []byte { return piece.Bytes }, 0, nil)
+	created := mustPack(t, contractevents.FWSSCreate, payer, clientID, []string(nil), []string(nil), sign(createHash))
+	added := mustPack(t, contractevents.FWSSAdd, addNonce, [][]string(nil), [][]string(nil), sign(addHash))
+	req := Request{Payer: payer, PieceCIDs: []string{cidA}, ExtraData: mustPack(t, contractevents.PDPCreateAndAdd, created, added)}
+	nonce, err := req.ExtractAddNonce()
+	if err != nil || nonce.Big().Cmp(addNonce) != 0 {
+		t.Fatalf("extracted nonce = %s, %v; want %s", nonce, err, addNonce)
+	}
+	auth, err := a.VerifySignedRequest(req, nil)
+	if err != nil || auth.ClientDataSetID.Big().Cmp(clientID) != 0 || auth.CreateNonce == nil ||
+		auth.CreateNonce.Big().Cmp(clientID) != 0 || auth.AddNonce != nonce {
+		t.Fatalf("signed nonces did not retain all 256 bits: %+v, %v", auth, err)
 	}
 }
 
 func TestCreateExtraDataVariant(t *testing.T) {
 	cfg := fixtureConfig()
-	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}
 	req := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
 	create, add, err := payloadWires(true, req.ExtraData)
 	if err != nil {
@@ -164,7 +218,7 @@ func TestCreateExtraDataVariant(t *testing.T) {
 		if got := crypto.Keccak256Hash(auth.Calldata).Hex(); got != tt.calldataHash {
 			t.Fatalf("%s: calldata differs from viem: %s", tt.name, got)
 		}
-		if auth.CreateNonce.Int64() != 12345 || auth.AddNonce.Int64() != 1 {
+		if auth.CreateNonce == nil || *auth.CreateNonce != uint256.FromUint64(12345) || auth.AddNonce != uint256.FromUint64(1) {
 			t.Fatalf("%s: incorrect nonce roles: %+v", tt.name, auth)
 		}
 		if prior, exists := bindings[string(auth.Binding)]; exists {
@@ -220,12 +274,12 @@ func TestRejectABIAliasingAndNonminimalPiece(t *testing.T) {
 		t.Fatalf("accepted aliased authorization: %v", err)
 	}
 	cfg := fixtureConfig()
-	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS)}
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}
 	appendReq = sdkAppend(t, cfg)
 	encoding := base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 	nonminimal := common.FromHex("0x01559120227f03642a607ef886b004bf2c1978463ae1d4693ac0f410eb2d1b7a47fe205e5e750f")
 	appendReq.PieceCIDs[0] = "b" + encoding.EncodeToString(nonminimal) // Height 3, only 127 raw bytes.
-	if _, err := a.VerifySignedRequest(appendReq, big.NewInt(12345)); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "nonminimal PieceCIDv2 tree") {
+	if _, err := a.VerifySignedRequest(appendReq, new(uint256.FromUint64(12345))); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "nonminimal PieceCIDv2 tree") {
 		t.Fatalf("nonminimal PieceCID error = %v", err)
 	}
 }

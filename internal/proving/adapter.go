@@ -18,6 +18,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 type Config struct {
@@ -62,10 +63,10 @@ type Plan struct {
 }
 
 // Call is the exact verifier call retained alongside the action preconditions.
-// Its data and value are borrowed and must not be modified.
+// Its data is borrowed and must not be modified.
 type Call struct {
 	Data     []byte
-	Value    *big.Int
+	Value    uint256.Int
 	GasLimit uint64
 }
 
@@ -228,9 +229,8 @@ func (e *expected) key() common.Hash {
 	return crypto.Keccak256Hash([]byte("rhizome:pdp:action:"), encoded)
 }
 
-func callHash(calldata []byte, value *big.Int) common.Hash {
-	var amount [32]byte
-	return crypto.Keccak256Hash(value.FillBytes(amount[:]), calldata)
+func callHash(calldata []byte, value uint256.Int) common.Hash {
+	return crypto.Keccak256Hash(value[:], calldata)
 }
 
 // RestoreAction authenticates the retained call against the preconditions and
@@ -257,8 +257,7 @@ func RestoreAction(key common.Hash, state []byte, call Call) (*Action, error) {
 	var dataset [32]byte
 	binary.BigEndian.PutUint64(dataset[24:], e.Dataset)
 	if e.Version != 1 || e.Dataset == 0 || len(call.Data) < 4+len(dataset) || !bytes.HasPrefix(call.Data, contractevents.PDPABI.Methods[method].ID) ||
-		!bytes.Equal(call.Data[4:36], dataset[:]) || call.Value == nil || call.Value.Sign() < 0 || call.Value.BitLen() > 256 ||
-		e.CallHash != callHash(call.Data, call.Value) || e.key() != key {
+		!bytes.Equal(call.Data[4:36], dataset[:]) || e.CallHash != callHash(call.Data, call.Value) || e.key() != key {
 		return nil, errors.New("invalid persisted proving action identity")
 	}
 	return &Action{state: e, call: call}, nil
@@ -307,11 +306,11 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 
 	e.NextChallenge, e.NextDeadline = challenge, deadline
 	data := pdp.PackNextProvingPeriod(uintArg(dataset), uintArg(challenge), nil)
-	plan.Action, err = a.preflight(ctx, kind, e, view, data, new(big.Int))
+	plan.Action, err = a.preflight(ctx, kind, e, view, data, uint256.Int{})
 	return plan, err
 }
 
-func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm.View, calldata []byte, value *big.Int) (*Action, error) {
+func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm.View, calldata []byte, value uint256.Int) (*Action, error) {
 	gas, err := a.simulate(ctx, view, calldata, value, 0)
 	if err != nil {
 		return nil, err
@@ -380,6 +379,14 @@ func (a *Adapter) finality(ctx context.Context, view evm.View) (uint64, error) {
 	return finality, nil
 }
 
-func (a *Adapter) proofFee(ctx context.Context, view evm.View, dataset uint64) (*big.Int, error) {
-	return readAt(ctx, a, view, a.cfg.Verifier, pdp.PackCalculateProofFee(uintArg(dataset)), pdp.UnpackCalculateProofFee)
+func (a *Adapter) proofFee(ctx context.Context, view evm.View, dataset uint64) (uint256.Int, error) {
+	fee, err := readAt(ctx, a, view, a.cfg.Verifier, pdp.PackCalculateProofFee(uintArg(dataset)), pdp.UnpackCalculateProofFee)
+	if err != nil {
+		return uint256.Int{}, err
+	}
+	value, ok := uint256.FromBig(fee)
+	if !ok {
+		return uint256.Int{}, errors.New("invalid verifier proof fee")
+	}
+	return value, nil
 }

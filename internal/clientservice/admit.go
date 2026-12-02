@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math/big"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 var (
@@ -73,18 +74,16 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	}
 
 	accept := Acceptance{
-		Client: a.client, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID.String(), AddNonce: key, Binding: intent.Binding, Entries: entries,
+		Client: a.client, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID, AddNonce: key, Binding: intent.Binding, Entries: entries,
 		PreflightBlockHash: intent.View.BlockHash.Hex(), PreflightBlockNumber: intent.View.BlockNumber,
 		BackendFunding: string(evidence.Funding), BackendCapacity: string(evidence.Capacity),
-		Call: Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value.String(), Data: intent.Calldata, GasLimit: gas},
+		Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
 	}
 	if intent.CreateNonce != nil {
-		createKey := a.nonceKey(intent.CreateNonce)
+		createKey := a.nonceKey(*intent.CreateNonce)
 		accept.CreateNonce = &createKey
 	}
-	if req.DataSetID != nil {
-		accept.DatasetID = req.DataSetID.String()
-	}
+	accept.DatasetID = req.DataSetID
 	// Accept atomically saves the intent and claims its nonces. After a
 	// uniqueness rollback it returns the equivalent winner, or ErrConflict.
 	stepCtx, stepDone = a.obs.StartStep(ctx, "persist_commit")
@@ -109,8 +108,8 @@ func acceptedIdentity(op Admission) acceptedOperation {
 	return accepted
 }
 
-func (a *service) nonceKey(nonce *big.Int) NonceKey {
-	return NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce.String()}
+func (a *service) nonceKey(nonce uint256.Int) NonceKey {
+	return NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce}
 }
 
 func (a *service) checkBackendEvidence() (BackendEvidence, error) {
@@ -144,16 +143,12 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 	if err != nil {
 		return acceptedOperation{}, errUnavailable
 	}
-	var retained *big.Int
+	var retained *uint256.Int
 	if req.DataSetID != nil {
-		var ok bool
-		retained, ok = new(big.Int).SetString(prior.ClientDatasetID, 10)
-		if !ok {
-			return acceptedOperation{}, errors.New("invalid retained dataset identity")
-		}
+		retained = &prior.ClientDatasetID
 	}
 	intent, err := a.chain.VerifySignedRequest(req, retained)
-	if errors.Is(err, evm.ErrInvalidRequest) && req.DataSetID != nil && prior.DatasetID != req.DataSetID.String() {
+	if errors.Is(err, evm.ErrInvalidRequest) && req.DataSetID != nil && !sameDataset(prior.DatasetID, req.DataSetID) {
 		// A different route can have a different client-chosen identifier.
 		// Only expose the collision to a caller who also authorized that request.
 		intent, err = a.chain.VerifyAuthorizationAgainstChain(ctx, req)

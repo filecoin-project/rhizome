@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,11 +28,15 @@ func (op Operation) recoverOutcome(word *big.Int) (outcome, error) {
 	} else {
 		var packed [32]byte
 		word.FillBytes(packed[:])
-		if binary.BigEndian.Uint64(packed[:8]) == 0 && binary.BigEndian.Uint64(packed[16:24]) == 0 {
-			next := binary.BigEndian.Uint64(packed[8:16])
-			dataset := binary.BigEndian.Uint64(packed[24:])
-			if dataset == op.DataSetID && next >= uint64(len(op.PieceCIDs)) {
-				return outcome{dataset: dataset, first: next - uint64(len(op.PieceCIDs))}, nil
+		if binary.BigEndian.Uint64(packed[16:24]) == 0 && binary.BigEndian.Uint64(packed[24:]) == op.DataSetID {
+			high, low := binary.BigEndian.Uint64(packed[:8]), binary.BigEndian.Uint64(packed[8:16])
+			count := uint64(len(op.PieceCIDs))
+			switch {
+			case high == 0 && low >= count:
+				return outcome{dataset: op.DataSetID, first: low - count}, nil
+			case high == 1 && low == 0:
+				// The exclusive next ID can exceed uint64 by one; the assigned IDs cannot.
+				return outcome{dataset: op.DataSetID, first: math.MaxUint64 - (count - 1)}, nil
 			}
 		}
 	}

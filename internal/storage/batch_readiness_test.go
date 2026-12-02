@@ -19,7 +19,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer, freezer := New(pools[0]), New(pools[1])
-	binding := Binding{ChainID: "314159", FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
+	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	w, err := NewWorker(freezer, Config{

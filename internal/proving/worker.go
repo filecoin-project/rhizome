@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -33,7 +34,8 @@ type Worker struct {
 
 func NewWorker(saved *Store, admission *clientservice.Store, transactions *txmanager.Store, prover *Adapter, cfg evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
 	scopeHash := sha256.New()
-	for _, item := range []string{cfg.ChainID.String(), cfg.Verifier.Hex(), cfg.FWSS.Hex(), cfg.Sender.Hex()} {
+	// Retained scopes use the decimal chain ID and checksummed addresses.
+	for _, item := range []string{strconv.FormatInt(cfg.ChainID, 10), cfg.Verifier.Hex(), cfg.FWSS.Hex(), cfg.Sender.Hex()} {
 		_, _ = scopeHash.Write([]byte(item))
 		_, _ = scopeHash.Write([]byte{0})
 	}

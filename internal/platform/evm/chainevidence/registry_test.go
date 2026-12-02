@@ -13,7 +13,7 @@ import (
 
 func TestPostgresNetworkBindingCannotBeRetargeted(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
-	first := chainevidence.Deployment{ChainID: "42",
+	first := chainevidence.Deployment{ChainID: 42,
 		Verifier: common.HexToAddress("0x12"), FilecoinPay: common.HexToAddress("0x34"), FWSS: common.HexToAddress("0x56")}
 	second := first
 	second.FWSS = common.HexToAddress("0x78")

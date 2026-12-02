@@ -3,23 +3,44 @@ package proving
 import (
 	"bytes"
 	"errors"
+	"math"
+	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+func TestProofScopeRetainsLegacyEncoding(t *testing.T) {
+	cfg := evm.Config{
+		ChainID:  math.MaxInt64,
+		Verifier: common.HexToAddress("0x52908400098527886e0f7030069857d2e4169ee7"),
+		FWSS:     common.HexToAddress("0x0000000000000000000000000000000000000002"),
+		Sender:   common.HexToAddress("0x0000000000000000000000000000000000000003"),
+	}
+	const retained = "devnet-proof/65e6e4dd873a343a8d16ddd703451ec9ad977e8ceebf811fcfda8b877a019a3b"
+	if got := NewWorker(nil, nil, nil, nil, cfg, nil, nil).ProofScope(); got != retained {
+		t.Fatalf("proof scope = %s, want retained scope %s", got, retained)
+	}
+}
 
 func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	first, next := NewStore(pools[0]), NewStore(pools[1])
 	requests := txmanager.NewStore(pools[1], txmanager.Wakes{Proving: WakeProofOutcome})
-	call := txmanager.Call{ChainID: "314159", Value: "9", GasLimit: 110_000, Data: []byte{5, 6, 7, 8},
+	value, ok := uint256.FromBig(new(big.Int).Lsh(big.NewInt(9), 128))
+	if !ok {
+		t.Fatal("invalid fixture call value")
+	}
+	call := txmanager.Call{ChainID: 314159, Value: value, GasLimit: 110_000, Data: []byte{5, 6, 7, 8},
 		Sender: "0x0000000000000000000000000000000000000001", Target: "0x0000000000000000000000000000000000000002"}
 	if err := postgres.Migrate(ctx, pools[0]); err != nil {
 		t.Fatal(err)

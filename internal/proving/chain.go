@@ -12,6 +12,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 var pdp, fwss, fwssView = contractevents.PDP, contractevents.FWSS, contractevents.FWSSView
@@ -125,8 +126,8 @@ func (a *Adapter) beacon(ctx context.Context, view evm.View, epoch uint64) (comm
 
 const maxFEVMGas = 10_000_000_000
 
-func (a *Adapter) simulate(ctx context.Context, view evm.View, data []byte, value *big.Int, gasLimit uint64) (uint64, error) {
-	arg := call{From: a.cfg.Sender, To: a.cfg.Verifier, Data: data, Value: (*hexutil.Big)(value)}
+func (a *Adapter) simulate(ctx context.Context, view evm.View, data []byte, value uint256.Int, gasLimit uint64) (uint64, error) {
+	arg := call{From: a.cfg.Sender, To: a.cfg.Verifier, Data: data, Value: (*hexutil.Big)(value.Big())}
 	if gasLimit != 0 {
 		limit := hexutil.Uint64(gasLimit)
 		arg.Gas = &limit

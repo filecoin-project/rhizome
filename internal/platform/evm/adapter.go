@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 var (
@@ -23,7 +24,7 @@ var (
 )
 
 type Config struct {
-	ChainID  *big.Int
+	ChainID  int64
 	Verifier common.Address
 	FWSS     common.Address
 	Sender   common.Address
@@ -49,14 +50,13 @@ type Adapter struct {
 }
 
 func New(cfg Config, client RPC, signer Signer) (*Adapter, error) {
-	if cfg.ChainID == nil || cfg.ChainID.Sign() <= 0 || !cfg.ChainID.IsUint64() || cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) || cfg.Sender == (common.Address{}) || cfg.Payee == (common.Address{}) {
+	if cfg.ChainID <= 0 || cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) || cfg.Sender == (common.Address{}) || cfg.Payee == (common.Address{}) {
 		return nil, errors.New("chain ID, verifier, FWSS, sender and payee are required")
 	}
 	if client == nil || signer == nil {
 		return nil, errors.New("EVM client and transaction signer are required")
 	}
-	cfg.ChainID = new(big.Int).Set(cfg.ChainID)
-	return &Adapter{cfg: cfg, domain: fwsshash.Domain(cfg.ChainID, cfg.FWSS), client: client, signer: signer}, nil
+	return &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS), client: client, signer: signer}, nil
 }
 
 func Dial(ctx context.Context, url string, cfg Config, signer Signer) (*Adapter, error) {
@@ -70,8 +70,8 @@ func Dial(ctx context.Context, url string, cfg Config, signer Signer) (*Adapter,
 		chain, err = client.ChainID(ctx)
 		if err != nil {
 			err = fmt.Errorf("read RPC chain ID: %w", err)
-		} else if chain.Cmp(adapter.cfg.ChainID) != 0 {
-			err = fmt.Errorf("RPC chain ID %s does not match configured chain ID %s", chain, adapter.cfg.ChainID)
+		} else if !adapter.matchesChainID(chain) {
+			err = fmt.Errorf("RPC chain ID %s does not match configured chain ID %d", chain, cfg.ChainID)
 		}
 	}
 	if err != nil {
@@ -105,15 +105,12 @@ const maxFEVMGas = 10_000_000_000
 
 // EstimateGasLimit simulates the exact verifier call at the same canonical view
 // used to verify authorization and returns the RPC's gas estimate.
-func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value *big.Int, view View) (uint64, error) {
-	if !validUint256(value) {
-		return 0, errors.New("invalid verifier call value")
-	}
+func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value uint256.Int, view View) (uint64, error) {
 	if view.BlockHash == (common.Hash{}) {
 		return 0, errors.New("missing preflight block hash")
 	}
 
-	call := callArgs{From: a.cfg.Sender, To: a.cfg.Verifier, Value: (*hexutil.Big)(value), Data: calldata}
+	call := callArgs{From: a.cfg.Sender, To: a.cfg.Verifier, Value: (*hexutil.Big)(value.Big()), Data: calldata}
 	block := rpc.BlockNumberOrHashWithHash(view.BlockHash, true)
 	var gas hexutil.Uint64
 	if err := a.client.Client().CallContext(ctx, &gas, "eth_estimateGas", call, block); err != nil {
@@ -156,7 +153,7 @@ type Signed struct {
 
 // Sign builds and verifies one EIP-1559 attempt using the accepted gas limit.
 // It never broadcasts; callers must make the returned hash and bytes durable.
-func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64) (Signed, error) {
+func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (Signed, error) {
 	return a.signWithFees(ctx, nonce, calldata, value, gas, nil)
 }
 
@@ -170,12 +167,12 @@ func (a *Adapter) SignReplacement(ctx context.Context, original []byte, calldata
 	if err := a.checkTransaction(&tx, tx.Data(), tx.Value()); err != nil {
 		return Signed{}, err
 	}
-	return a.signWithFees(ctx, tx.Nonce(), calldata, new(big.Int), gas, &tx)
+	return a.signWithFees(ctx, tx.Nonce(), calldata, uint256.Int{}, gas, &tx)
 }
 
-func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64, prior *types.Transaction) (Signed, error) {
-	if !validUint256(value) || gas == 0 || gas > maxFEVMGas {
-		return Signed{}, errors.New("invalid verifier transaction value or gas limit")
+func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64, prior *types.Transaction) (Signed, error) {
+	if gas == 0 || gas > maxFEVMGas {
+		return Signed{}, errors.New("invalid verifier transaction gas limit")
 	}
 	price, err := a.client.SuggestGasPrice(ctx)
 	if err != nil {
@@ -201,15 +198,17 @@ func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byt
 	if !validUint256(cap) || !validUint256(tip) {
 		return Signed{}, errors.New("gas fee cap exceeds uint256")
 	}
+	chainID := big.NewInt(a.cfg.ChainID)
+	callValue := value.Big()
 	unsigned := types.NewTx(&types.DynamicFeeTx{
-		ChainID: a.cfg.ChainID, Nonce: nonce, GasTipCap: tip, GasFeeCap: cap, Gas: gas,
-		To: &a.cfg.Verifier, Value: value, Data: calldata,
+		ChainID: chainID, Nonce: nonce, GasTipCap: tip, GasFeeCap: cap, Gas: gas,
+		To: &a.cfg.Verifier, Value: callValue, Data: calldata,
 	})
-	tx, err := a.signer.SignTransaction(ctx, unsigned, new(big.Int).Set(a.cfg.ChainID))
+	tx, err := a.signer.SignTransaction(ctx, unsigned, chainID)
 	if err != nil {
 		return Signed{}, fmt.Errorf("sign verifier transaction: %w", err)
 	}
-	if err := a.checkTransaction(tx, calldata, value); err != nil {
+	if err := a.checkTransaction(tx, calldata, callValue); err != nil {
 		return Signed{}, fmt.Errorf("signer returned an invalid transaction: %w", err)
 	}
 	if tx.Nonce() != nonce || tx.Gas() != gas || tx.GasFeeCap().Cmp(cap) != 0 || tx.GasTipCap().Cmp(tip) != 0 {
@@ -222,6 +221,8 @@ func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byt
 	return Signed{Hash: tx.Hash(), Raw: raw}, nil
 }
 
+func validUint256(n *big.Int) bool { return n != nil && n.Sign() >= 0 && n.BitLen() <= 256 }
+
 func largerFee(current, previous *big.Int) *big.Int {
 	bump := new(big.Int).Rsh(previous, 2)
 	bump.Add(bump, previous).Add(bump, big.NewInt(1))
@@ -231,8 +232,12 @@ func largerFee(current, previous *big.Int) *big.Int {
 	return bump
 }
 
+func (a *Adapter) matchesChainID(id *big.Int) bool {
+	return id.IsInt64() && id.Int64() == a.cfg.ChainID
+}
+
 func (a *Adapter) checkTransaction(tx *types.Transaction, calldata []byte, value *big.Int) error {
-	if tx == nil || tx.Type() != types.DynamicFeeTxType || tx.ChainId().Cmp(a.cfg.ChainID) != 0 || len(tx.AccessList()) != 0 {
+	if tx == nil || tx.Type() != types.DynamicFeeTxType || !a.matchesChainID(tx.ChainId()) || len(tx.AccessList()) != 0 {
 		return errors.New("unexpected transaction type, chain or access list")
 	}
 	if to := tx.To(); to == nil || *to != a.cfg.Verifier || tx.Value().Cmp(value) != 0 || !bytes.Equal(tx.Data(), calldata) {
@@ -242,7 +247,7 @@ func (a *Adapter) checkTransaction(tx *types.Transaction, calldata []byte, value
 }
 
 func (a *Adapter) checkSender(tx *types.Transaction) error {
-	from, err := types.Sender(types.NewLondonSigner(a.cfg.ChainID), tx)
+	from, err := types.Sender(types.NewLondonSigner(big.NewInt(a.cfg.ChainID)), tx)
 	if err != nil || from != a.cfg.Sender {
 		return errors.New("unexpected transaction signature or sender")
 	}
@@ -256,7 +261,7 @@ func (a *Adapter) Broadcast(ctx context.Context, raw []byte) error {
 	if err := tx.UnmarshalBinary(raw); err != nil {
 		return fmt.Errorf("decode saved transaction: %w", err)
 	}
-	if tx.Type() != types.DynamicFeeTxType || tx.ChainId().Cmp(a.cfg.ChainID) != 0 || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier {
+	if tx.Type() != types.DynamicFeeTxType || !a.matchesChainID(tx.ChainId()) || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier {
 		return errors.New("unexpected saved transaction route")
 	}
 	if err := a.checkSender(&tx); err != nil {

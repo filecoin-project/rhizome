@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,8 +32,8 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 	var wake, id pgtype.UUID
 	requireError(t, pool.QueryRow(ctx, `SELECT id FROM fulfillment_datasets WHERE scope = $1 AND dataset = 21`, testProofScope).Scan(&wake), nil)
 	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&id), nil)
-	call := txmanager.Call{ChainID: "314159", Sender: "0x0000000000000000000000000000000000000001",
-		Target: "0x" + strings.Repeat("d", 40), Value: "9", GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
+	call := txmanager.Call{ChainID: deployment.ChainID, Sender: "0x0000000000000000000000000000000000000001",
+		Target: "0x" + strings.Repeat("d", 40), Value: uint256.FromUint64(9), GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return store.EnqueueProof(ctx, tx, id, wake, call, testProofScope)
 	}), nil)
@@ -86,8 +86,8 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	defer loseOwner()
 	chain := &proofTransportFixture{takeoverChain: &takeoverChain{
 		t: t, nonce: 31,
-		sign: func(nonce uint64, data []byte, value *big.Int, gas uint64) evm.Signed {
-			if nonce != 31 || !bytes.Equal(data, call.Data) || value.String() != call.Value || gas != call.GasLimit {
+		sign: func(nonce uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
+			if nonce != 31 || !bytes.Equal(data, call.Data) || value != call.Value || gas != call.GasLimit {
 				t.Fatalf("original proof call changed: nonce=%d data=%x value=%v gas=%d", nonce, data, value, gas)
 			}
 			return original
@@ -217,7 +217,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	policy := &proofPolicyFixture{t: t, id: id, call: call, valid: true}
 	signed := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	chain := &takeoverChain{t: t, nonce: 31, want: []string{"sender nonce", "sign"},
-		sign: func(nonce uint64, _ []byte, _ *big.Int, _ uint64) evm.Signed {
+		sign: func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 			if nonce != 31 {
 				t.Fatalf("signed with nonce %d; want 31", nonce)
 			}
@@ -236,7 +236,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	policy.id, _ = enqueueProof(t, ctx, pools[0], store)
 	policy.valid = true
 	chain.want = []string{"sender nonce", "sign", "broadcast"}
-	chain.sign = func(nonce uint64, _ []byte, _ *big.Int, _ uint64) evm.Signed {
+	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 		if nonce != 31 {
 			t.Fatalf("replacement plan could not reuse unissued nonce 31: %d", nonce)
 		}
@@ -254,7 +254,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 }
 
 func proofConfig(call txmanager.Call) evm.Config {
-	return evm.Config{ChainID: big.NewInt(314159), Sender: common.HexToAddress(call.Sender), Verifier: common.HexToAddress(call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
+	return evm.Config{ChainID: call.ChainID, Sender: common.HexToAddress(call.Sender), Verifier: common.HexToAddress(call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
 }
 
 type proofTransportFixture struct {

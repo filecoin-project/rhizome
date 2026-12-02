@@ -5,10 +5,8 @@ package senderlane
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 
-	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/sender"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -20,7 +18,7 @@ var (
 )
 
 // Ensure installs a lane key that work records can reference without reserving it.
-func Ensure(ctx context.Context, tx pgx.Tx, chainID, address string) error {
+func Ensure(ctx context.Context, tx pgx.Tx, chainID int64, address string) error {
 	return sender.New(tx).EnsureLane(ctx, sender.EnsureLaneParams{ChainID: chainID, Sender: address})
 }
 
@@ -28,25 +26,22 @@ func Ensure(ctx context.Context, tx pgx.Tx, chainID, address string) error {
 // Mutations must run under the caller's work fence and in the transaction
 // that records the corresponding work transition.
 type Locked struct {
-	queries         sender.Queries
-	chainID, sender string
-	floor           uint64
-	owner           pgtype.UUID
+	queries sender.Queries
+	chainID int64
+	sender  string
+	floor   uint64
+	owner   pgtype.UUID
 }
 
-func Lock(ctx context.Context, tx pgx.Tx, chainID, address string) (*Locked, error) {
+func Lock(ctx context.Context, tx pgx.Tx, chainID int64, address string) (*Locked, error) {
 	lane := Locked{queries: *sender.New(tx), chainID: chainID, sender: address}
 	row, err := lane.queries.LockLane(ctx, sender.LockLaneParams{ChainID: chainID, Sender: address})
 	if err != nil {
 		return nil, err
 	}
 	lane.owner = row.HolderID
-	if row.NonceFloor.Valid {
-		n, err := postgres.NumericToUint64(row.NonceFloor)
-		if err != nil {
-			return nil, fmt.Errorf("read sender nonce floor: %w", err)
-		}
-		lane.floor = n
+	if row.NonceFloor != nil {
+		lane.floor = *row.NonceFloor
 	}
 	return &lane, nil
 }
@@ -73,18 +68,14 @@ func (l *Locked) Reserve(ctx context.Context, owner pgtype.UUID, chainNext uint6
 // Consume retires an included owner's reservation and records the next nonce
 // floor. A historical attempt can be included again after a reorg, but it
 // already advanced the floor and must not clear the current holder.
-func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce pgtype.Numeric) error {
+func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce uint64) error {
 	if l.owner != owner {
 		return nil
 	}
-	n, err := postgres.NumericToUint64(nonce)
-	if err != nil {
-		return fmt.Errorf("read assigned sender nonce: %w", err)
-	}
-	err = l.queries.ConsumeLane(ctx, sender.ConsumeLaneParams{ChainID: l.chainID, Sender: l.sender, Nonce: nonce})
+	err := l.queries.ConsumeLane(ctx, sender.ConsumeLaneParams{ChainID: l.chainID, Sender: l.sender, Nonce: nonce})
 	if err == nil {
 		l.owner = pgtype.UUID{}
-		l.floor = max(l.floor, n+1)
+		l.floor = max(l.floor, nonce+1)
 	}
 	return err
 }

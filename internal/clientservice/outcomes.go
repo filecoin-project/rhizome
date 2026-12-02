@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -125,11 +126,14 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 		}
 		if outcome.InclusionRevision != 0 && !current.CurrentInclusionRevision.Valid {
 			receipt := outcome.Receipt
-			if len(receipt.PieceIDs) != int(current.EntryCount) || current.DatasetID != "" && current.DatasetID != receipt.DatasetID {
+			assert.That(ctx, receipt != nil && receipt.DatasetID != nil,
+				"published client inclusion must have a dataset ID", "admission", work.AdmissionID, "revision", outcome.InclusionRevision)
+			dataset := current.DatasetID
+			if len(receipt.PieceIDs) != int(current.EntryCount) || dataset != nil && *dataset != *receipt.DatasetID {
 				return errors.New("admission outcome does not match the admitted entries or dataset")
 			}
 			if err := q.InsertInclusion(ctx, admission.InsertInclusionParams{AdmissionID: work.AdmissionID,
-				InclusionRevision: outcome.InclusionRevision, DatasetID: receipt.DatasetID, BlockHash: receipt.BlockHash}); err != nil {
+				InclusionRevision: outcome.InclusionRevision, DatasetID: *receipt.DatasetID, BlockHash: receipt.BlockHash}); err != nil {
 				return err
 			}
 			if err := q.InstallMemberships(ctx, admission.InstallMembershipsParams{AdmissionID: work.AdmissionID,

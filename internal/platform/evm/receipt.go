@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 
@@ -16,14 +17,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 type Inclusion struct {
 	BlockHash   common.Hash
 	BlockNumber uint64
 	Success     bool
-	DataSetID   *big.Int
-	PieceIDs    []*big.Int
+	DataSetID   *uint64
+	PieceIDs    []uint64
 	Raw         []byte
 }
 
@@ -55,10 +57,7 @@ func (a *Adapter) Canonical(ctx context.Context, blockNumber uint64, blockHash c
 
 // Receipt verifies this exact signed attempt and its canonical, ordered
 // effects. A missing or orphaned receipt is unresolved, not a failure.
-func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte, value *big.Int) (*Inclusion, error) {
-	if !validUint256(value) {
-		return nil, errors.New("invalid saved verifier call value")
-	}
+func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte, value uint256.Int) (*Inclusion, error) {
 	var raw json.RawMessage
 	if err := a.client.Client().CallContext(ctx, &raw, "eth_getTransactionReceipt", hash); err != nil {
 		return nil, fmt.Errorf("read transaction receipt: %w", err)
@@ -94,7 +93,7 @@ func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte
 	if tx == nil || tx.Hash() != hash {
 		return nil, errors.New("receipt transaction hash does not match the signed attempt")
 	}
-	if err := a.checkTransaction(tx, calldata, value); err != nil {
+	if err := a.checkTransaction(tx, calldata, value.Big()); err != nil {
 		return nil, fmt.Errorf("receipt transaction differs from accepted call: %w", err)
 	}
 
@@ -125,10 +124,14 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 	if err != nil {
 		return fmt.Errorf("decode saved verifier call: %w", err)
 	}
-	setID, listener := fields[0].(*big.Int), fields[1].(common.Address)
+	rawSetID, listener := fields[0].(*big.Int), fields[1].(common.Address)
+	if !rawSetID.IsUint64() {
+		return errors.New("saved call dataset ID exceeds uint64")
+	}
+	setID := rawSetID.Uint64()
 	cids := *abi.ConvertType(fields[2], new([]contractevents.CidsCid)).(*[]contractevents.CidsCid)
-	combined := setID.Sign() == 0
-	if len(cids) == 0 || combined && listener != a.cfg.FWSS || !combined && (!validID(setID) || listener != (common.Address{})) {
+	combined := setID == 0
+	if len(cids) == 0 || combined && listener != a.cfg.FWSS || !combined && listener != (common.Address{}) {
 		return errors.New("unexpected saved call route or piece count")
 	}
 	create, add, err := decodePayloads(combined, fields[3].([]byte))
@@ -139,8 +142,8 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 		return errors.New("invalid saved authorization metadata")
 	}
 
-	var pdpSet, fwssSet *big.Int
-	var pdpPieces, fwssPieces = make([]*big.Int, 0, len(cids)), make([]*big.Int, 0, len(cids))
+	var pdpSet, fwssSet uint64
+	pdpPieces, fwssPieces := make([]uint64, 0, len(cids)), make([]uint64, 0, len(cids))
 	sequence := chainevidence.LogSequence{TxHash: receipt.TxHash, BlockHash: receipt.BlockHash, BlockNumber: out.BlockNumber, TxIndex: uint64(receipt.TransactionIndex)}
 	for _, log := range receipt.Logs {
 		if !sequence.Accept(log) {
@@ -153,29 +156,29 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 		switch {
 		case log.Address == a.cfg.Verifier && topic == contractevents.PDPDataSetCreated.ID:
 			event, err := contractevents.PDPDataSetCreated.Decode(log)
-			if err != nil || !combined || pdpSet != nil || log.Topics[2] != common.BytesToHash(a.cfg.Sender[:]) {
+			if err != nil || !combined || pdpSet != 0 || log.Topics[2] != common.BytesToHash(a.cfg.Sender[:]) {
 				return errors.New("unexpected verifier dataset creation event")
 			}
-			if !validID(event.SetId) {
+			if !event.SetId.IsUint64() || event.SetId.Sign() == 0 {
 				return errors.New("verifier created an invalid dataset ID")
 			}
-			pdpSet = event.SetId
+			pdpSet = event.SetId.Uint64()
 		case log.Address == a.cfg.FWSS && topic == contractevents.FWSSDataSetCreated.ID:
 			event, err := contractevents.FWSSDataSetCreated.Decode(log)
-			if err != nil || !combined || fwssSet != nil {
+			if err != nil || !combined || fwssSet != 0 {
 				return errors.New("unexpected FWSS dataset creation event")
 			}
-			if !validID(event.DataSetId) || event.Payer != create.payer || event.ServiceProvider != a.cfg.Sender || event.Payee != a.cfg.Payee ||
+			if !event.DataSetId.IsUint64() || event.DataSetId.Sign() == 0 || event.Payer != create.payer || event.ServiceProvider != a.cfg.Sender || event.Payee != a.cfg.Payee ||
 				!slices.Equal(event.MetadataKeys, create.keys) || !slices.Equal(event.MetadataValues, create.values) {
 				return errors.New("FWSS dataset creation contradicts the saved authorization")
 			}
-			fwssSet = event.DataSetId
+			fwssSet = event.DataSetId.Uint64()
 		case log.Address == a.cfg.Verifier && topic == contractevents.PDPPiecesAddedV2.ID:
 			expectedSet := setID
 			if combined {
 				expectedSet = pdpSet
 			}
-			if expectedSet == nil || len(pdpPieces) == len(cids) {
+			if expectedSet == 0 || len(pdpPieces) == len(cids) {
 				return errors.New("unexpected verifier piece event")
 			}
 			pdpPieces, err = matchPackedPieces(log, expectedSet, cids, pdpPieces)
@@ -188,15 +191,18 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 				expectedSet = fwssSet
 			}
 			i := len(fwssPieces)
-			if expectedSet == nil || i >= len(cids) {
+			if expectedSet == 0 || i >= len(cids) {
 				return errors.New("unexpected FWSS piece event")
 			}
 			event, err := contractevents.FWSSPieceAdded.Decode(log)
 			if err != nil {
 				return fmt.Errorf("decode FWSS piece event: %w", err)
 			}
-			if event.DataSetId.Cmp(expectedSet) != 0 {
+			if !matchesUint64(event.DataSetId, expectedSet) {
 				return errors.New("unexpected FWSS piece dataset")
+			}
+			if !event.PieceId.IsUint64() {
+				return errors.New("FWSS piece ID exceeds uint64")
 			}
 			var keys, metadata []string
 			if len(add.keys) != 0 {
@@ -205,11 +211,11 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 			if !bytes.Equal(event.PieceCid.Data, cids[i].Data) || !slices.Equal(event.Keys, keys) || !slices.Equal(event.Values, metadata) {
 				return errors.New("FWSS piece event contradicts the saved ordered content")
 			}
-			fwssPieces = append(fwssPieces, event.PieceId)
+			fwssPieces = append(fwssPieces, event.PieceId.Uint64())
 		}
 	}
 	if combined {
-		if pdpSet == nil || fwssSet == nil || pdpSet.Cmp(fwssSet) != 0 {
+		if pdpSet == 0 || pdpSet != fwssSet {
 			return errors.New("missing or contradictory dataset creation events")
 		}
 		setID = pdpSet
@@ -217,46 +223,40 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 	if len(pdpPieces) != len(cids) || len(fwssPieces) != len(cids) {
 		return errors.New("missing ordered piece events")
 	}
-	if combined && pdpPieces[0].Sign() != 0 {
+	if combined && pdpPieces[0] != 0 {
 		return errors.New("new dataset must start at piece zero")
 	}
-	next := new(big.Int).Set(pdpPieces[0])
-	one := big.NewInt(1)
 	for i, id := range pdpPieces {
-		if id.Cmp(next) != 0 || id.Cmp(fwssPieces[i]) != 0 {
+		if id != fwssPieces[i] || i > 0 && (id == 0 || id-1 != pdpPieces[i-1]) {
 			return errors.New("contradictory or noncontiguous piece IDs")
 		}
-		next.Add(next, one)
 	}
-	if next.BitLen() > 128 {
-		return errors.New("piece IDs cannot be represented in the FWSS nonce outcome")
-	}
-	out.DataSetID, out.PieceIDs = setID, pdpPieces
+	out.DataSetID, out.PieceIDs = &setID, pdpPieces
 	return nil
 }
 
-func matchPackedPieces(log *types.Log, setID *big.Int, expected []contractevents.CidsCid, ids []*big.Int) ([]*big.Int, error) {
+func matchPackedPieces(log *types.Log, setID uint64, expected []contractevents.CidsCid, ids []uint64) ([]uint64, error) {
 	event, err := contractevents.PDPPiecesAddedV2.Decode(log)
 	if err != nil {
 		return nil, fmt.Errorf("decode verifier packed piece event: %w", err)
 	}
-	if event.SetId.Cmp(setID) != 0 {
+	if !matchesUint64(event.SetId, setID) {
 		return nil, errors.New("unexpected verifier packed piece dataset")
 	}
-	first, cids := event.FirstPieceId, event.PieceCids
+	cids := event.PieceCids
 	if len(cids) == 0 || len(cids) > len(expected)-len(ids) {
 		return nil, errors.New("unexpected verifier packed piece count")
 	}
-	one := big.NewInt(1)
+	if !event.FirstPieceId.IsUint64() || uint64(len(cids)-1) > math.MaxUint64-event.FirstPieceId.Uint64() {
+		return nil, errors.New("verifier packed piece IDs exceed uint64")
+	}
+	first := event.FirstPieceId.Uint64()
 	for i, cid := range cids {
 		piece := expected[len(ids)].Data
 		if len(piece) < 33 || len(piece) > 64 || common.Hash(cid.Header) != common.BytesToHash(piece[:len(piece)-32]) || !bytes.Equal(cid.Root[:], piece[len(piece)-32:]) {
 			return nil, errors.New("verifier packed event does not match the saved ordered content")
 		}
-		ids = append(ids, first)
-		if i+1 < len(cids) {
-			first = new(big.Int).Add(first, one)
-		}
+		ids = append(ids, first+uint64(i))
 	}
 	return ids, nil
 }

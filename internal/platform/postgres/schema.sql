@@ -47,7 +47,7 @@ CREATE TABLE client_admissions (
     add_nonce uint256 NOT NULL,
     create_nonce uint256,
     client_dataset_id uint256 NOT NULL,
-    dataset_id uint256,
+    dataset_id uint64,
     binding bytea NOT NULL CHECK (octet_length(binding) > 0),
     preflight_block_hash text NOT NULL,
     preflight_block_number uint64 NOT NULL,
@@ -92,7 +92,7 @@ CREATE INDEX due_client_admission_work ON client_admission_work (due_at, admissi
 CREATE TABLE client_inclusions (
     admission_id uuid NOT NULL REFERENCES client_admissions (id),
     inclusion_revision bigint NOT NULL CHECK (inclusion_revision > 0),
-    dataset_id uint256 NOT NULL,
+    dataset_id uint64 NOT NULL,
     block_hash text NOT NULL,
     PRIMARY KEY (admission_id, inclusion_revision)
 );
@@ -102,8 +102,8 @@ ALTER TABLE client_admissions ADD FOREIGN KEY (id, current_inclusion_revision)
 
 CREATE TABLE client_memberships (
     chain_id bigint NOT NULL,
-    dataset_id uint256 NOT NULL,
-    piece_id uint256 NOT NULL,
+    dataset_id uint64 NOT NULL,
+    piece_id uint64 NOT NULL,
     admission_id uuid NOT NULL,
     entry_index integer NOT NULL,
     inclusion_revision bigint NOT NULL,
@@ -132,7 +132,7 @@ CREATE TABLE tx_requests (
     gas_limit uint64 NOT NULL CHECK (gas_limit > 0),
     calldata bytea NOT NULL CHECK (octet_length(calldata) > 0),
     expected_entry_count integer NOT NULL CHECK (expected_entry_count >= 0),
-    expected_dataset_id uint256,
+    expected_dataset_id uint64,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     state text NOT NULL DEFAULT 'accepted'
         CHECK (state IN ('accepted', 'signed', 'submitted', 'confirmed', 'reverted', 'stopped', 'canceled')),
@@ -200,8 +200,8 @@ CREATE TABLE tx_receipts (
     block_hash text NOT NULL,
     block_number uint64 NOT NULL,
     success boolean NOT NULL,
-    dataset_id uint256,
-    piece_ids text[] NOT NULL,
+    dataset_id uint64,
+    piece_ids uint64[] NOT NULL CHECK (array_position(piece_ids, NULL) IS NULL),
     raw bytea,
     PRIMARY KEY (request_id, block_hash),
     FOREIGN KEY (request_id, attempt_number) REFERENCES tx_attempts (request_id, attempt_number),

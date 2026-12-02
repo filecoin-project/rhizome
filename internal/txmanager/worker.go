@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math/big"
 	"strings"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -26,10 +26,10 @@ const (
 type transactionChain interface {
 	Canonical(ctx context.Context, blockNumber uint64, blockHash common.Hash) (bool, error)
 	SenderNonce(ctx context.Context) (uint64, error)
-	Sign(ctx context.Context, nonce uint64, calldata []byte, value *big.Int, gas uint64) (evm.Signed, error)
+	Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (evm.Signed, error)
 	SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (evm.Signed, error)
 	Broadcast(ctx context.Context, raw []byte) error
-	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value *big.Int) (*evm.Inclusion, error)
+	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value uint256.Int) (*evm.Inclusion, error)
 }
 
 // ProofPolicy interprets retained Proving actions. All calls run outside
@@ -99,7 +99,7 @@ func (a *Worker) ReconcileOne(claimCtx, drainCtx context.Context) error {
 	if a.proof != nil {
 		proofScope = a.proof.ProofScope()
 	}
-	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: a.scope.ChainID.String(),
+	claim, err := a.db.claimDue(ctx, workLease, claimScope{chainID: pgtype.Int8{Int64: a.scope.ChainID, Valid: true},
 		sender: strings.ToLower(a.scope.Sender.Hex()), target: strings.ToLower(a.scope.Verifier.Hex()),
 		fwss: strings.ToLower(a.scope.FWSS.Hex()), proofScope: proofScope})
 	cancel()
@@ -140,9 +140,8 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 
 func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	call := &claim.Call
-	value, ok := new(big.Int).SetString(call.Value, 10)
-	if !ok || value.Sign() < 0 || !common.IsHexAddress(call.Sender) || common.HexToAddress(call.Sender) != a.scope.Sender ||
-		!common.IsHexAddress(call.Target) || common.HexToAddress(call.Target) != a.scope.Verifier || call.ChainID != a.scope.ChainID.String() {
+	if !common.IsHexAddress(call.Sender) || common.HexToAddress(call.Sender) != a.scope.Sender ||
+		!common.IsHexAddress(call.Target) || common.HexToAddress(call.Target) != a.scope.Verifier || call.ChainID != a.scope.ChainID {
 		return errors.New("durable transaction does not match configured execution scope")
 	}
 
@@ -158,7 +157,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	}
 
 	if claim.issued {
-		found, err := a.reconcileReceipts(ctx, claim, value)
+		found, err := a.reconcileReceipts(ctx, claim)
 		if err != nil || found {
 			return err
 		}
@@ -185,7 +184,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		}
 	}
 	if claim.Signed == nil {
-		signed, err := a.sign(ctx, claim, value)
+		signed, err := a.sign(ctx, claim)
 		if err != nil {
 			return err
 		}
@@ -237,7 +236,7 @@ func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
 	return a.broadcast(ctx, claim, signed.Raw)
 }
 
-func (a *Worker) sign(ctx context.Context, claim Claim, value *big.Int) (_ SignedTx, err error) {
+func (a *Worker) sign(ctx context.Context, claim Claim) (_ SignedTx, err error) {
 	signingCtx, done := a.obs.StartStep(ctx, "sign_transaction")
 	defer func() { done(err) }()
 	var assigned uint64
@@ -254,14 +253,14 @@ func (a *Worker) sign(ctx context.Context, claim Claim, value *big.Int) (_ Signe
 		}
 	}
 
-	tx, err := a.chain.Sign(signingCtx, assigned, claim.Call.Data, value, claim.Call.GasLimit)
+	tx, err := a.chain.Sign(signingCtx, assigned, claim.Call.Data, claim.Call.Value, claim.Call.GasLimit)
 	if err != nil {
 		return SignedTx{}, err
 	}
 	return SignedTx{Raw: tx.Raw, Hash: tx.Hash.Hex()}, nil
 }
 
-func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim, value *big.Int) (found bool, err error) {
+func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool, err error) {
 	receiptCtx, done := a.obs.StartStep(ctx, "reconcile_receipt")
 	defer func() { done(err) }()
 	signed := claim.Signed
@@ -272,7 +271,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim, value *big.
 	if isProof {
 		included, originalErr = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, hash, false)
 	} else {
-		included, originalErr = a.chain.Receipt(receiptCtx, hash, claim.Call.Data, value)
+		included, originalErr = a.chain.Receipt(receiptCtx, hash, claim.Call.Data, claim.Call.Value)
 	}
 	if originalErr != nil || included == nil {
 		if claim.replacement == nil {
@@ -289,11 +288,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim, value *big.
 	result := Receipt{TxHash: signed.Hash, BlockHash: included.BlockHash.Hex(), BlockNumber: included.BlockNumber,
 		Success: included.Success, Raw: included.Raw}
 	if result.Success && !isProof {
-		result.DatasetID = included.DataSetID.String()
-		result.PieceIDs = make([]string, len(included.PieceIDs))
-		for i, id := range included.PieceIDs {
-			result.PieceIDs[i] = id.String()
-		}
+		result.DatasetID, result.PieceIDs = included.DataSetID, included.PieceIDs
 	}
 	err = a.db.RecordReceipt(receiptCtx, claim, result, recheckAfter)
 	if err == nil {

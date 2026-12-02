@@ -9,24 +9,27 @@ import (
 	"slices"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
-	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // Call is the exact unsigned transaction retained for execution.
 type Call struct {
-	ChainID, Sender, Target, Value string
-	GasLimit                       uint64
-	Data                           []byte
+	ChainID        int64
+	Sender, Target string
+	Value          uint256.Int
+	GasLimit       uint64
+	Data           []byte
 }
 
 // ExecutionScope is a retained transaction's configured deployment and
 // signing identity. Changing a sender would strand its durable attempts.
 type ExecutionScope struct {
-	ChainID, FWSS, Sender, Target string
+	ChainID              int64
+	FWSS, Sender, Target string
 }
 
 func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
@@ -43,19 +46,19 @@ func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
 
 // Enqueue persists or recovers an exact call in the caller's acceptance transaction.
 func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, operation, wake pgtype.UUID, call Call,
-	entryCount int32, datasetID string) (pgtype.UUID, error) {
+	entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
 	return s.enqueue(ctx, tx, id, caller, "", operation, wake, call, entryCount, datasetID)
 }
 
 // EnqueueProof retains the original Proving call in its action transaction.
 // The action and the request share a stable ID; wake identifies the dataset.
 func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, scope string) error {
-	_, err := s.enqueue(ctx, tx, id, callerProving, scope, id, wake, call, 0, "")
+	_, err := s.enqueue(ctx, tx, id, callerProving, scope, id, wake, call, 0, nil)
 	return err
 }
 
 func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, scope string, operation, wake pgtype.UUID,
-	call Call, entryCount int32, datasetID string) (pgtype.UUID, error) {
+	call Call, entryCount int32, datasetID *uint64) (pgtype.UUID, error) {
 	q := s.q.WithTx(tx)
 	if err := chainevidence.EnsureBasis(ctx, tx, call.ChainID); err != nil {
 		return pgtype.UUID{}, err
@@ -65,7 +68,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 	}
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerScope: scope, CallerOperationID: operation, WakeKey: wake,
 		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
-		GasLimit: postgres.NumericFromUint64(call.GasLimit), ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
+		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	retained, err := q.Enqueue(ctx, args)
 	if errors.Is(err, pgx.ErrNoRows) {
 		retained, err = q.MatchEnqueue(ctx, transactions.MatchEnqueueParams(args))
@@ -78,8 +81,10 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 
 // FWSSClaim binds an on-chain nonce to the exact authorized create or add role.
 type FWSSClaim struct {
-	ChainID, FWSS, Payer, Nonce, Role string
-	AuthorizationDigest               []byte
+	ChainID             int64
+	FWSS, Payer, Role   string
+	Nonce               uint256.Int
+	AuthorizationDigest []byte
 }
 
 // ClaimFWSS claims the shared on-chain FWSS nonce space in key order. The
@@ -87,10 +92,6 @@ type FWSSClaim struct {
 func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.UUID, claims []FWSSClaim) error {
 	ordered := make([]transactions.ClaimFWSSParams, len(claims))
 	for i, claim := range claims {
-		chain, err := uint256(claim.ChainID)
-		if err != nil {
-			return err
-		}
 		fwss, err := hexWord(claim.FWSS, 40)
 		if err != nil {
 			return err
@@ -99,15 +100,11 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 		if err != nil {
 			return err
 		}
-		nonce, err := uint256(claim.Nonce)
-		if err != nil {
-			return err
-		}
-		ordered[i] = transactions.ClaimFWSSParams{ChainID: chain, Fwss: fwss, Payer: payer, Nonce: nonce,
+		ordered[i] = transactions.ClaimFWSSParams{ChainID: claim.ChainID, Fwss: fwss, Payer: payer, Nonce: claim.Nonce,
 			OwnerModule: owner, OperationID: operationID, Role: claim.Role, AuthorizationDigest: claim.AuthorizationDigest}
 	}
 	slices.SortFunc(ordered, func(a, b transactions.ClaimFWSSParams) int {
-		if n := compareDecimal(a.ChainID, b.ChainID); n != 0 {
+		if n := cmp.Compare(a.ChainID, b.ChainID); n != 0 {
 			return n
 		}
 		if n := cmp.Compare(a.Fwss, b.Fwss); n != 0 {
@@ -116,7 +113,7 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 		if n := cmp.Compare(a.Payer, b.Payer); n != 0 {
 			return n
 		}
-		return compareDecimal(a.Nonce, b.Nonce)
+		return a.Nonce.Cmp(b.Nonce)
 	})
 	q := transactions.New(tx)
 	for _, claim := range ordered {
@@ -142,15 +139,8 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 	return nil
 }
 
-func compareDecimal(a, b string) int {
-	if n := cmp.Compare(len(a), len(b)); n != 0 {
-		return n
-	}
-	return cmp.Compare(a, b)
-}
-
 // FWSSOwner resolves a normalized nonce key without changing the owner.
-func (s *Store) FWSSOwner(ctx context.Context, chainID, fwss, payer, nonce string) (string, pgtype.UUID, error) {
+func (s *Store) FWSSOwner(ctx context.Context, chainID int64, fwss, payer string, nonce uint256.Int) (string, pgtype.UUID, error) {
 	row, err := s.q.FWSSOwner(ctx, transactions.FWSSOwnerParams{ChainID: chainID, Fwss: fwss, Payer: payer, Nonce: nonce})
 	return row.OwnerModule, row.OperationID, err
 }
@@ -170,19 +160,19 @@ type Outcome struct {
 
 // Basis is the chain reconciliation token locked for an outcome application.
 type Basis struct {
-	chainID string
+	chainID int64
 	branch  int64
 }
 
 // CurrentBasis captures a branch token before external planning. LockBasis
 // must return the same token before the caller persists its plan.
-func (s *Store) CurrentBasis(ctx context.Context, chainID string) (Basis, error) {
+func (s *Store) CurrentBasis(ctx context.Context, chainID int64) (Basis, error) {
 	branch, err := s.q.CurrentBasis(ctx, chainID)
 	return Basis{chainID: chainID, branch: branch}, err
 }
 
 // LockBasis must precede caller domain locks and the request lock.
-func (s *Store) LockBasis(ctx context.Context, tx pgx.Tx, chainID string) (Basis, error) {
+func (s *Store) LockBasis(ctx context.Context, tx pgx.Tx, chainID int64) (Basis, error) {
 	branch, err := chainevidence.ShareBasis(ctx, tx, chainID)
 	return Basis{chainID: chainID, branch: branch}, err
 }
@@ -199,7 +189,7 @@ func (s *Store) ReadOutcome(ctx context.Context, tx pgx.Tx, id pgtype.UUID, basi
 	if row.ChainID != basis.chainID || row.Branch != basis.branch {
 		return Outcome{}, fmt.Errorf("%w: request does not match the locked chain basis", ErrInvalid)
 	}
-	return readOutcome(row)
+	return readOutcome(row), nil
 }
 
 // Request projects the exact call, original hash and current applicable outcome.
@@ -217,27 +207,19 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
-	gas, err := postgres.NumericToUint64(row.GasLimit)
-	if err != nil {
-		return Request{}, fmt.Errorf("read gas limit: %w", err)
-	}
-	outcome, err := readOutcome(row)
-	if err != nil {
-		return Request{}, err
-	}
+	outcome := readOutcome(row)
 	state := row.State
 	if outcome.RevalidationRequired {
 		state = "submitted"
 	}
-	req := Request{CallerModule: row.CallerModule, OperationID: row.CallerOperationID, State: state, Outcome: outcome,
-		Call: Call{ChainID: row.ChainID, Sender: row.Sender, Target: row.Target, Value: row.Value, GasLimit: gas, Data: row.Calldata}}
+	req := Request{CallerModule: row.CallerModule, OperationID: row.CallerOperationID, State: state, Outcome: outcome, Call: readCall(row)}
 	if row.SignedHash.Valid {
 		req.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
 	return req, nil
 }
 
-func (s *Store) RequestByHash(ctx context.Context, chainID, hash string) (Request, error) {
+func (s *Store) RequestByHash(ctx context.Context, chainID int64, hash string) (Request, error) {
 	id, err := s.q.FindRequestByHash(ctx, transactions.FindRequestByHashParams{ChainID: chainID, Hash: hash})
 	if err != nil {
 		return Request{}, err
@@ -245,20 +227,21 @@ func (s *Store) RequestByHash(ctx context.Context, chainID, hash string) (Reques
 	return s.GetRequest(ctx, id)
 }
 
-func readOutcome(row transactions.ReadRequestRow) (Outcome, error) {
+func readCall(row transactions.ReadRequestRow) Call {
+	return Call{ChainID: row.ChainID, Sender: row.Sender, Target: row.Target, Value: row.Value,
+		GasLimit: row.GasLimit, Data: row.Calldata}
+}
+
+func readOutcome(row transactions.ReadRequestRow) Outcome {
 	o := Outcome{Revision: row.OutcomeRevision, InclusionRevision: row.InclusionRevision.Int64, Stopped: row.State == "stopped"}
 	if !row.BlockHash.Valid {
-		return o, nil
+		return o
 	}
 	if row.ValidatedBranch.Int64 != row.Branch {
-		return Outcome{RevalidationRequired: true}, nil
-	}
-	number, err := postgres.NumericToUint64(row.BlockNumber)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("read receipt block number: %w", err)
+		return Outcome{RevalidationRequired: true}
 	}
 	o.Canceled = row.State == "canceled"
-	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash.String, BlockHash: row.BlockHash.String, BlockNumber: number, Success: row.Success.Bool,
+	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash.String, BlockHash: row.BlockHash.String, BlockNumber: *row.BlockNumber, Success: row.Success.Bool,
 		DatasetID: row.DatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
-	return o, nil
+	return o
 }
