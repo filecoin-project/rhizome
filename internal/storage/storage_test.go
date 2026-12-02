@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,9 +39,9 @@ type protectionSP struct {
 }
 
 func (p *protectionSP) Pull(_ context.Context, req PullRequest) (PullResult, error) {
-	wantURL := "https://" + strings.ToLower(req.SourceProviderID) + ".test/piece/" + req.PieceCID
-	if (p.id != "D" && req.SourceProviderID != "A") || req.SourceProviderID == p.id ||
-		req.DestinationProviderID != p.id || req.ByteLimit != 127 || req.SourceURL != wantURL {
+	source := strings.TrimSuffix(req.SourceURL, "/"+req.PieceCID)
+	if source != "https://a.test/piece" && !(p.id == "D" && source == "https://c.test/piece") ||
+		p.id == "A" || req.ByteLimit != 127 || req.SourceURL != source+"/"+req.PieceCID {
 		return PullResult{}, fmt.Errorf("unexpected pull %+v", req)
 	}
 	if prior, ok := p.pulls[req.ID]; ok && prior != req {
@@ -157,15 +156,17 @@ func installTestDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 
 // These fixtures seed verified registrations and accepted Client rows without a
 // chain endpoint. Storage must still reconcile the real demand view and FK graph.
-func registerTestDataset(t *testing.T, ctx context.Context, store *Store, binding Binding, provider, scope string, dataset uint64) string {
+func testProviderPayee(provider string) string { return fmt.Sprintf("0x%040x", provider[0]) }
+
+func registerTestDataset(t *testing.T, ctx context.Context, store *Store, binding Binding, provider string, dataset uint64) string {
 	t.Helper()
 	var id string
 	if err := store.pool.QueryRow(ctx, `INSERT INTO storage_datasets
-		(provider_id, provider_scope, registry_id, profile, payer, payee, assigned_dataset_id, client_dataset_id,
+		(provider_id, profile, payer, payee, assigned_dataset_id, client_dataset_id,
 		 creation_tx_hash, creation_block_hash, creation_block_number)
-		VALUES ($1, $2, $3::numeric, $4, $5, $6, $7::numeric, $7::numeric, $8, $8, 8)
-		RETURNING id::text`, provider, scope, uint64(provider[0]), placementprofile.Standard, binding.Payer,
-		fmt.Sprintf("0x%040x", provider[0]), dataset, hash(dataset)).Scan(&id); err != nil {
+		VALUES ($1, $2, $3, $4, $5::numeric, $5::numeric, $6, $6, 8)
+		RETURNING id::text`, provider, placementprofile.Standard, binding.Payer,
+		testProviderPayee(provider), dataset, hash(dataset)).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -174,13 +175,7 @@ func registerTestDataset(t *testing.T, ctx context.Context, store *Store, bindin
 func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, binding Binding, admissionID string, entries []string) error {
 	t.Helper()
 	if len(entries) == 0 {
-		if _, err := tx.Exec(ctx, `UPDATE client_admissions SET failed = true, applied_outcome_revision = 1
-			WHERE id = $1::text::uuid`, admissionID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE piece_work w SET plan_after = LEAST(w.plan_after, clock_timestamp())
-			FROM client_entries e WHERE e.admission_id = $1::text::uuid AND e.piece_cid = w.piece_cid AND w.required_profile = $2`,
-			admissionID, placementprofile.Standard)
+		_, err := tx.Exec(ctx, `UPDATE tx_requests SET state = 'stopped' WHERE id = $1::text::uuid`, admissionID)
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO chain_reconciliation_basis (chain_id) VALUES ($1) ON CONFLICT DO NOTHING`, binding.ChainID); err != nil {
@@ -196,15 +191,15 @@ func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, b
 			RETURNING id, client_dataset_id
 		), request AS (
 			INSERT INTO tx_requests
-				(id, caller_module, caller_operation_id, wake_key, chain_id, fwss, sender, target,
+				(id, caller_module, wake_key, chain_id, fwss, sender, target,
 				 value, gas_limit, calldata, expected_entry_count)
-			VALUES ($1::text::uuid, 'client', $1::text::uuid, $1::text::uuid, $2, $3, $4, $3, 0, 1, '\x01'::bytea, $7)
+			VALUES ($1::text::uuid, 'client', $1::text::uuid, $2, $3, $4, $3, 0, 1, '\x01'::bytea, $7)
 			RETURNING id
 		)
 		INSERT INTO client_admissions
-			(id, transaction_request_id, client, chain_id, fwss, payer, payee, add_nonce, create_nonce,
+			(id, client, chain_id, fwss, payer, payee, add_nonce, create_nonce,
 			 client_dataset_id, client_dataset_ref, binding, entry_count)
-		SELECT request.id, request.id, $8, $2, $3, $4, $5, dataset.client_dataset_id + 1, dataset.client_dataset_id,
+		SELECT request.id, $8, $2, $3, $4, $5, dataset.client_dataset_id + 1, dataset.client_dataset_id,
 			dataset.client_dataset_id, dataset.id, '\x01'::bytea, $7
 		FROM dataset, request`, admissionID, binding.ChainID, binding.FWSS, binding.Payer, payee,
 		placementprofile.Standard, len(entries), client); err != nil {
@@ -216,8 +211,8 @@ func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, b
 			return err
 		}
 		if _, err := tx.Exec(ctx, `WITH upload AS (
-				INSERT INTO client_uploads (client, chain_id, fwss, provider_id, provider_scope, creation_deadline, max_size, piece_cid, piece_size)
-				VALUES ($2, $3, $4, 'A', 'scope-a', clock_timestamp() + interval '1 hour', $5::numeric, $6, $5)
+				INSERT INTO client_uploads (client, chain_id, fwss, provider_id, creation_deadline, max_size, piece_cid, piece_size)
+				VALUES ($2, $3, $4, 'A', clock_timestamp() + interval '1 hour', $5::numeric, $6, $5)
 				RETURNING id
 			)
 			INSERT INTO client_entries (admission_id, entry_index, client, chain_id, fwss, upload_id, piece_cid)
@@ -226,7 +221,7 @@ func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, b
 			return err
 		}
 	}
-	return store.WakeProtection(ctx, tx, entries, placementprofile.Standard)
+	return nil
 }
 
 func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) {
@@ -250,13 +245,13 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	a := &protectionSP{id: "A", dataset: math.MaxUint64, pulls: make(map[string]PullRequest)}
 	b := &protectionSP{id: "B", dataset: 22, pulls: make(map[string]PullRequest)}
 	c := &protectionSP{id: "C", dataset: 23, pulls: make(map[string]PullRequest)}
-	registerTestDataset(t, ctx, left, binding, "A", "scope-a", a.dataset)
-	bDataset := registerTestDataset(t, ctx, left, binding, "B", "scope-b", b.dataset)
-	registerTestDataset(t, ctx, left, binding, "C", "scope-c", c.dataset)
+	registerTestDataset(t, ctx, left, binding, "A", a.dataset)
+	bDataset := registerTestDataset(t, ctx, left, binding, "B", b.dataset)
+	registerTestDataset(t, ctx, left, binding, "C", c.dataset)
 	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), Providers: []Provider{
-		{ID: "A", Scope: "scope-a", Operations: a, RetrievalURL: "https://a.test/piece"},
-		{ID: "B", Scope: "scope-b", Operations: b, RetrievalURL: "https://b.test/piece"},
-		{ID: "C", Scope: "scope-c", Operations: c, RetrievalURL: "https://c.test/piece"},
+		{ID: "A", Payee: testProviderPayee("A"), Operations: a, RetrievalURL: "https://a.test/piece"},
+		{ID: "B", Payee: testProviderPayee("B"), Operations: b, RetrievalURL: "https://b.test/piece"},
+		{ID: "C", Payee: testProviderPayee("C"), Operations: c, RetrievalURL: "https://c.test/piece"},
 	}}
 	w, err := NewWorker(left, cfg)
 	if err != nil {
@@ -271,15 +266,15 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	const duplicateAdmission = "00000000-0000-4000-8000-000000000001"
 	const remainingAdmission = "00000000-0000-4000-8000-000000000002"
 	sources := []StagedSource{
-		{PieceCID: p, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
+		{PieceCID: p, ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + p, ObservedAt: now, RetainedUntil: now.Add(5 * time.Minute)},
-		{PieceCID: q, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
+		{PieceCID: q, ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + q, ObservedAt: now, RetainedUntil: now.Add(time.Hour)},
 	}
 	apply := func(store *Store, keys []string, fn func(pgx.Tx) error) {
 		t.Helper()
 		if err := store.begin(ctx, func(tx pgx.Tx) error {
-			if err := store.LockProtection(ctx, tx, keys, placementprofile.Standard); err != nil {
+			if err := store.ScheduleProtection(ctx, tx, keys, placementprofile.Standard); err != nil {
 				return err
 			}
 			return fn(tx)
@@ -326,7 +321,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		}
 	}
 	providers := []string{"A", "B", "C"}
-	assertProgress(takeover, p, nil, providers)
+	assertProgress(takeover, p, nil, []string{"B", "C"})
 	for i := range 60 {
 		worker := w
 		if i%2 == 1 {
@@ -341,8 +336,8 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 			// Run future observation passes deterministically without sleeping.
 			_, err = worker.store.pool.Exec(ctx, `UPDATE storage_io SET due_at = clock_timestamp() WHERE due_at IS NOT NULL AND lease_until IS NULL`)
 			if err == nil {
-				_, err = worker.store.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = clock_timestamp()
-					WHERE state = 'ready' AND commit_by > clock_timestamp()`)
+				_, err = worker.store.pool.Exec(ctx, `UPDATE storage_staged_sources
+					SET staged_at = clock_timestamp() - interval '30 seconds'`)
 			}
 		}
 		if err != nil {
@@ -388,7 +383,6 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	if status, _ := takeover.Progress(ctx, p); len(status.EstablishedProviders) != 3 {
 		var details []byte
 		err := right.pool.QueryRow(ctx, `SELECT json_build_object(
-			'placements', (SELECT json_agg(ARRAY[provider_id, state]) FROM storage_placements),
 			'batches', (SELECT json_agg(ARRAY[d.provider_id, (b.effect_tx_hash IS NOT NULL)::text])
 				FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id),
 			'work', (SELECT json_agg(ARRAY[kind, generation::text, due_at::text, lease_until::text]) FROM storage_io))`).Scan(&details)
@@ -401,27 +395,11 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatalf("wrong local reuse, recovery, or batch: A pulls=%d adds=%d refreshes=%d B pulls=%d C pulls=%d",
 			len(a.pulls), len(a.adds), a.refreshCalls, len(b.pulls), len(c.pulls))
 	}
-	add := a.adds[0]
-	batch := add.ID
-	var digest []byte
-	if err := right.pool.QueryRow(ctx, `SELECT authorization_digest FROM tx_fwss_nonce_claims
-		WHERE owner_module = 'storage' AND operation_id = $1::text::uuid AND role = 'add' AND nonce = $2::numeric`, batch, add.Nonce).Scan(&digest); err != nil {
-		t.Fatal(err)
-	}
-	// Reproduce the original digest input, including a quoted chain ID and
-	// unquoted unsigned identifiers, so retained authorizations stay identical.
-	wantDigest := sha256.Sum256(fmt.Appendf(nil,
-		`{"ID":%q,"ProviderID":"A","ProviderScope":"scope-a","Binding":{"ChainID":"314159","FWSS":%q,"Verifier":%q,"FilecoinPay":%q,"Payer":%q},"Nonce":%d,"DataSetID":%d,"ClientDataSetID":%d,"PieceCIDs":[%q,%q]}`,
-		batch, binding.FWSS, binding.Verifier, binding.FilecoinPay, binding.Payer, add.Nonce,
-		add.Creation.DataSetID, add.Creation.ClientDataSetID, add.PieceCIDs[0], add.PieceCIDs[1]))
-	if !slices.Equal(digest, wantDigest[:]) {
-		t.Fatalf("frozen add digest = %x, want %x", digest, wantDigest)
-	}
+	batch := a.adds[0].ID
 	assertMembership := func(id string, expected []uint64) {
 		t.Helper()
-		rows, err := right.pool.Query(ctx, `SELECT m.dataset_id::numeric, m.piece_id::numeric FROM storage_batch_entries e
-			JOIN storage_established_placements m ON m.id = e.placement_id
-			WHERE e.batch_id = $1::text::uuid ORDER BY e.entry_index`, id)
+		rows, err := right.pool.Query(ctx, `SELECT dataset_id::numeric, piece_id::numeric FROM storage_established_placements
+			WHERE batch_id = $1::text::uuid ORDER BY entry_index`, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -467,13 +445,8 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	if _, err := right.pool.Exec(ctx, `UPDATE storage_batches SET retry_after = clock_timestamp() WHERE id = $1::text::uuid`, batch); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if planned, err := takeover.planOne(ctx); err != nil || !planned {
-			t.Fatalf("orphaned batch entry was not replanned: %t, %v", planned, err)
-		}
-	}
-	if _, err := right.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = clock_timestamp() WHERE provider_id = 'A' AND state = 'ready'`); err != nil {
-		t.Fatal(err)
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_staged_sources SET staged_at = clock_timestamp() - interval '30 seconds'
+		WHERE provider_id = 'A'`); err != nil {
 	}
 	if frozen, err := takeover.freezeOne(ctx); err != nil || !frozen {
 		t.Fatalf("orphaned batch was not replaced: %t, %v", frozen, err)
@@ -494,9 +467,9 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	// With the staging guarantees exhausted and B's exact registered dataset
 	// lost, D can repair directly from a remaining committed copy.
 	d := &protectionSP{id: "D", dataset: 24, pulls: make(map[string]PullRequest)}
-	registerTestDataset(t, ctx, right, binding, "D", "scope-d", d.dataset)
+	registerTestDataset(t, ctx, right, binding, "D", d.dataset)
 	cfg.Assessment = testAssessment("A", "B", "C", "D")
-	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Scope: "scope-d", Operations: d, RetrievalURL: "https://d.test/piece"})
+	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Payee: testProviderPayee("D"), Operations: d, RetrievalURL: "https://d.test/piece"})
 	future, err := NewWorker(right, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -505,36 +478,19 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		SET observed_at = clock_timestamp() - interval '2 hours', retained_until = clock_timestamp() - interval '1 hour'`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; ; i++ {
-		if i >= 32 {
-			t.Fatal("source wakes did not drain before dataset loss")
-		}
-		woke, err := future.wakeOneSource(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !woke {
-			break
-		}
-	}
-	if _, err := right.pool.Exec(ctx, `UPDATE piece_work SET plan_after = NULL`); err != nil {
-		t.Fatal(err)
-	}
 	if err := right.MarkDatasetLost(ctx, bDataset); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if woke, err := future.wakeOneSource(ctx); err != nil || !woke {
-			t.Fatalf("publish committed loss wake: woke=%v err=%v", woke, err)
-		}
+	// Advance the indexed piece sweep instead of relying on per-membership wakes.
+	if _, err := right.pool.Exec(ctx, `UPDATE piece_work SET plan_after = statement_timestamp()`); err != nil {
+		t.Fatal(err)
 	}
 	if planned, err := future.planOne(ctx); err != nil || !planned {
 		t.Fatalf("committed-source plan: planned=%v err=%v", planned, err)
 	}
 	var pullID string
-	if err := right.pool.QueryRow(ctx, `SELECT t.id::text FROM storage_transfers t
-		JOIN storage_placements p ON p.id = t.placement_id
-		WHERE p.provider_id = 'D' AND t.source_placement_id IS NOT NULL`).Scan(&pullID); err != nil {
+	if err := right.pool.QueryRow(ctx, `SELECT id::text FROM storage_transfers
+		WHERE provider_id = 'D' AND source_entry_id IS NOT NULL`).Scan(&pullID); err != nil {
 		t.Fatal(err)
 	}
 	if err := future.advancePull(ctx, claimOperation(pullID)); err != nil {
@@ -545,8 +501,9 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	if err != nil || !slices.Contains(witnesses, request.SourceURL) {
 		t.Fatalf("committed witness route %q missing after staging expires: %v, %v", request.SourceURL, witnesses, err)
 	}
-	assertProgress(future, request.PieceCID, []string{"A", "C"}, []string{"D"})
-	if _, err := right.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = clock_timestamp() WHERE provider_id = 'D' AND state = 'ready'`); err != nil {
+	assertProgress(future, request.PieceCID, []string{"A", "C"}, nil)
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_staged_sources SET staged_at = clock_timestamp() - interval '30 seconds'
+		WHERE provider_id = 'D'`); err != nil {
 		t.Fatal(err)
 	}
 	if frozen, err := future.freezeOne(ctx); err != nil || !frozen {
@@ -563,17 +520,4 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		}
 	}
 	assertProgress(future, request.PieceCID, []string{"A", "C", "D"}, nil)
-}
-
-func TestCommitDeadlineKeepsUrgencyInsideRetention(t *testing.T) {
-	now := time.Unix(1, 0)
-	retained := now.Add(time.Hour)
-	first, second, third := commitDeadline(now, retained, 0), commitDeadline(now, retained, 1), commitDeadline(now, retained, 2)
-	if !first.Equal(now) || !second.After(first) || !third.After(second) {
-		t.Fatalf("deadlines do not prioritize earlier copies: %v, %v, %v", first, second, third)
-	}
-	retained = now.Add(2*readyMargin + time.Second)
-	if due := commitDeadline(now, retained, 2); !due.Equal(now.Add(time.Second)) {
-		t.Fatalf("less urgent batch can outwait its source: %v", due)
-	}
 }

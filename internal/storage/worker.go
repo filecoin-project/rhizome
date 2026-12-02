@@ -11,6 +11,7 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -24,11 +25,9 @@ const (
 	checkInclusion   = 30 * time.Second
 	planRetry        = time.Minute
 	readyMargin      = 30 * time.Second
-	secondCopyWindow = 5 * time.Second
-	thirdCopyWindow  = 20 * time.Second
 	refreshMargin    = 10 * time.Minute
 	refreshFor       = 2 * time.Hour
-	prebatchBudget   = 10 * time.Minute
+	pullPlanBudget   = 10 * time.Minute
 )
 
 // Operations executes exact provider effects and observes their attributed
@@ -48,9 +47,9 @@ type Operations interface {
 
 type Provider struct {
 	ID           string
+	Payee        string // Verified configured backend payee; not a URL-derived identity.
 	Operations   Operations
 	RetrievalURL string // Trusted base, without a PieceCID appended.
-	Scope        string // Exact operator-bound service and payee identity, stable across retries.
 }
 
 type Config struct {
@@ -61,10 +60,8 @@ type Config struct {
 }
 
 type PullRequest struct {
-	ID, SourceProviderID, SourceURL, DestinationProviderID, PieceCID string
-	SourceScope, SourceAccessMode, SourceAccessScope                  string
-	DestinationScope, DestinationAccessMode, DestinationAccessScope  string
-	ByteLimit                                                        uint64
+	ID, SourceURL, PieceCID string
+	ByteLimit               uint64
 }
 
 type PullResult struct {
@@ -83,21 +80,21 @@ type RefreshResult struct {
 	DefinitiveFailure bool
 }
 
-// Intent freezes the unsigned authorization. Creation is nil for standalone
-// dataset creation; for an addition it identifies the exact finalized dataset.
+// Intent identifies the unsigned authorization for a frozen backend addition.
 type Intent struct {
-	ID, ProviderID, ProviderScope string
-	Binding                       Binding
-	Nonce                         uint64
-	Creation                      *Inclusion
-	PieceCIDs                     []string
+	ID, ProviderID string
+	Binding        Binding
+	Nonce          uint64
+	Creation       *Inclusion
+	PieceCIDs      []string
 }
 
 type Inclusion struct {
-	TxHash, BlockHash                       string
-	BlockNumber, DataSetID, ClientDataSetID uint64
-	PieceIDs                                []uint64
-	Success, Finalized                      bool
+	TxHash, BlockHash      string
+	BlockNumber, DataSetID uint64
+	ClientDataSetID        uint256.Int
+	PieceIDs               []uint64
+	Success, Finalized     bool
 }
 
 type Observation struct {
@@ -116,10 +113,9 @@ type Worker struct {
 	binding        Binding
 	providers      map[string]Provider
 	providerIDs    []string
-	providerScopes []string
 	routeBases     []string
 	eligible       []string
-	eligibleScopes []string
+	eligiblePayees []string
 	logger         *slog.Logger
 }
 
@@ -136,10 +132,10 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 		logger = slog.Default()
 	}
 	w := &Worker{store: s, binding: binding, logger: logger,
-		providers: make(map[string]Provider, len(cfg.Providers)),
+		providers:   make(map[string]Provider, len(cfg.Providers)),
 		providerIDs: make([]string, 0, len(cfg.Providers))}
 	for _, p := range cfg.Providers {
-		if p.ID == "" || p.Scope == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
+		if p.ID == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
 			return nil, fmt.Errorf("invalid or duplicate storage provider %q", p.ID)
 		}
 		if p.RetrievalURL != "" {
@@ -148,26 +144,22 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 			}
 			p.RetrievalURL = strings.TrimRight(p.RetrievalURL, "/")
 		}
+		p.Payee = strings.ToLower(p.Payee)
 		w.providers[p.ID] = p
 		w.providerIDs = append(w.providerIDs, p.ID)
 	}
 	slices.Sort(w.providerIDs)
-	w.providerScopes = make([]string, 0, len(w.providerIDs))
 	w.routeBases = make([]string, 0, len(w.providerIDs))
 	for _, id := range w.providerIDs {
 		p := w.providers[id]
-		w.providerScopes = append(w.providerScopes, p.Scope)
 		w.routeBases = append(w.routeBases, p.RetrievalURL)
 		if cfg.Assessment.EligibleReplica(provider.ID(id)) {
 			w.eligible = append(w.eligible, id)
-			w.eligibleScopes = append(w.eligibleScopes, p.Scope)
+			w.eligiblePayees = append(w.eligiblePayees, p.Payee)
 		}
 	}
 	return w, nil
 }
-
-// The provider list and configured eligibility are immutable after startup.
-func (w *Worker) eligibleIDs() []string { return w.eligible }
 
 func (w *Worker) isEligible(providerID string) bool {
 	_, ok := slices.BinarySearch(w.eligible, providerID)
@@ -194,27 +186,31 @@ func (w *Worker) Run(claimCtx, drainCtx context.Context) error {
 func (w *Worker) runPlanning(claimCtx context.Context) {
 	idle := time.NewTicker(idlePoll)
 	defer idle.Stop()
+	var nextFreeze time.Time
 	for claimCtx.Err() == nil {
 		ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
-		woke, wakeErr := w.wakeOneSource(ctx)
-		cancel()
-		if claimCtx.Err() != nil {
-			return
-		}
-		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
 		planned, planErr := w.planOne(ctx)
 		cancel()
 		if claimCtx.Err() != nil {
 			return
 		}
-		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
-		frozen, freezeErr := w.freezeOne(ctx)
-		cancel()
-		if err := errors.Join(wakeErr, planErr, freezeErr); err != nil {
+		var frozen bool
+		var freezeErr error
+		if !time.Now().Before(nextFreeze) {
+			ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
+			frozen, freezeErr = w.freezeOne(ctx)
+			cancel()
+			// Drain available batches, but don't rescan all staged sources for
+			// every due planning key when no destination is ready.
+			if !frozen || freezeErr != nil {
+				nextFreeze = time.Now().Add(idlePoll)
+			}
+		}
+		if err := errors.Join(planErr, freezeErr); err != nil {
 			if claimCtx.Err() == nil {
 				w.logger.Warn("storage planning remains due", "error_class", fmt.Sprintf("%T", err))
 			}
-		} else if woke || planned || frozen {
+		} else if planned || frozen {
 			continue
 		}
 		select {

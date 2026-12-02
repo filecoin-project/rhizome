@@ -11,14 +11,12 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// DatasetIncarnation is the currently applicable creation of a stable Client
-// dataset, as published by the local creation's applied outcome.
+// DatasetIncarnation is the applicable creation of a stable Client dataset.
 type DatasetIncarnation struct {
-	DatasetID                 pgtype.UUID
-	VerifierDatasetID         uint64
-	CreationInclusionRevision int64
-	CreationBlock             uint64
-	CreationHash, CreationTx  string
+	DatasetID                pgtype.UUID
+	VerifierDatasetID        uint64
+	CreationBlock            uint64
+	CreationHash, CreationTx string
 }
 
 func (s *Store) CurrentDataset(ctx context.Context, chainID int64, id pgtype.UUID) (DatasetIncarnation, error) {
@@ -39,7 +37,7 @@ func currentDataset(ctx context.Context, q *admission.Queries, chainID int64, id
 	if err != nil {
 		return DatasetIncarnation{}, notFound(err)
 	}
-	return DatasetIncarnation{DatasetID: id, VerifierDatasetID: row.DatasetID, CreationInclusionRevision: row.InclusionRevision,
+	return DatasetIncarnation{DatasetID: id, VerifierDatasetID: row.DatasetID,
 		CreationBlock: row.CreationBlock, CreationHash: row.CreationHash, CreationTx: row.CreationTx}, nil
 }
 
@@ -59,8 +57,8 @@ func (s *Store) TrackedCreation(ctx context.Context, deployment Deployment, clie
 	if err != nil {
 		return pgtype.UUID{}, nil, "", err
 	}
-	inclusion, err := s.transactions.ResolveCreation(ctx, row.TransactionRequestID, view, chain)
-	return row.TransactionRequestID, inclusion, row.RequiredProfile, err
+	inclusion, err := s.transactions.ResolveCreation(ctx, row.CreationRequestID, view, chain)
+	return row.CreationRequestID, inclusion, row.RequiredProfile, err
 }
 
 func bindDataset(ctx context.Context, q *admission.Queries, a Acceptance) (pgtype.UUID, error) {

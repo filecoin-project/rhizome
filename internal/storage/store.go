@@ -31,14 +31,14 @@ const (
 // StagedSource is an attributed observation of an exact parked copy. An empty
 // Reference identifies a direct upload by PieceCID at that provider and access binding.
 type StagedSource struct {
-	PieceCID, ProviderID, ProviderScope, Reference, RetrievalURL string
-	AccessMode, AccessScope                                     string
-	ObservedAt, RetainedUntil                                   time.Time
+	PieceCID, ProviderID, Reference, RetrievalURL string
+	AccessMode, AccessScope                      string
+	ObservedAt, RetainedUntil                    time.Time
 }
 
 // Binding identifies the single deployment against which this store protects pieces.
 type Binding struct {
-	// Keep the decimal string in frozen intent and authorization digest JSON.
+	// Use a decimal string in the authorization digest JSON.
 	ChainID                            int64 `json:",string"`
 	FWSS, Verifier, FilecoinPay, Payer string
 }
@@ -114,28 +114,16 @@ func verifyBinding(ctx context.Context, q *storagesql.Queries, b Binding) error 
 	return err
 }
 
-// LockProtection creates and locks work for one profile in canonical CID order.
-// Call before mutating Client demand, locking sources, or claiming FWSS nonces.
-func (s *Store) LockProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
+// ScheduleProtection creates or wakes keys and locks them in canonical CID order.
+// Call before locking sources or claiming FWSS nonces in the same transaction.
+func (s *Store) ScheduleProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
 	keys, err := protectionKeys(cids)
 	if err != nil || len(keys) == 0 {
 		return err
 	}
-	if err := storagesql.New(tx).EnsureProtectionWork(ctx, storagesql.EnsureProtectionWorkParams{
+	return storagesql.New(tx).ScheduleProtectionWork(ctx, storagesql.ScheduleProtectionWorkParams{
 		PieceCids: keys, RequiredProfile: profile,
-	}); err != nil {
-		return err
-	}
-	return lockProtection(ctx, tx, keys, profile)
-}
-
-// WakeProtection schedules the already locked work in the caller's transaction.
-func (s *Store) WakeProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
-	keys, err := protectionKeys(cids)
-	if err != nil || len(keys) == 0 {
-		return err
-	}
-	return wakeProtectionKeys(ctx, tx, keys, profile)
+	})
 }
 
 func protectionKeys(cids []string) ([][]byte, error) {
@@ -160,17 +148,13 @@ func lockProtection(ctx context.Context, tx pgx.Tx, keys [][]byte, profile strin
 	})
 }
 
-func wakeProtection(ctx context.Context, tx pgx.Tx, key []byte, profile string) error {
-	return wakeProtectionKeys(ctx, tx, [][]byte{key}, profile)
-}
-
 func wakeProtectionKeys(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
 	return storagesql.New(tx).WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
 		PieceCids: keys, RequiredProfile: profile,
 	})
 }
 
-// RecordStagedSources durably publishes observations and any resulting source wakes.
+// RecordStagedSources durably publishes observations for the next piece-key revisit.
 func (s *Store) RecordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource) error {
 	return recordStagedSources(ctx, tx, sources, nil)
 }
@@ -192,7 +176,7 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 		if err != nil {
 			return err
 		}
-		if source.ProviderID == "" || source.ProviderScope == "" || !validURL(source.RetrievalURL) ||
+		if source.ProviderID == "" || !validURL(source.RetrievalURL) ||
 			source.ObservedAt.IsZero() || !source.RetainedUntil.After(source.ObservedAt) ||
 			!(source.AccessMode == PublicSource && source.AccessScope == "" || source.AccessMode == RestrictedSource && source.AccessScope != "") {
 			return errors.New("staged source requires provider binding, read access, retrieval URL, and retention evidence")
@@ -208,8 +192,8 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 		if n := bytes.Compare(a.cid, b.cid); n != 0 {
 			return n
 		}
-		left := [...]string{a.ProviderID, a.ProviderScope, a.Reference, a.AccessMode, a.AccessScope}
-		right := [...]string{b.ProviderID, b.ProviderScope, b.Reference, b.AccessMode, b.AccessScope}
+		left := [...]string{a.ProviderID, a.Reference, a.AccessMode, a.AccessScope}
+		right := [...]string{b.ProviderID, b.Reference, b.AccessMode, b.AccessScope}
 		for i, value := range left {
 			if n := strings.Compare(value, right[i]); n != 0 {
 				return n
@@ -229,7 +213,7 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 	// An upsert can discard stale evidence; HEAD does not prove retention.
 	for _, source := range ordered {
 		usable, err := q.LockExactSource(ctx, storagesql.LockExactSourceParams{
-			PieceCid: source.cid, ProviderID: source.ProviderID, ProviderScope: source.ProviderScope,
+			PieceCid: source.cid, ProviderID: source.ProviderID,
 			Reference: source.Reference, AccessMode: source.AccessMode, AccessScope: source.AccessScope,
 			RetrievalUrl: source.RetrievalURL, MinRetention: timestamp(*minimum),
 		})
@@ -251,7 +235,7 @@ func validURL(text string) bool {
 
 func saveSource(ctx context.Context, q *storagesql.Queries, cid []byte, source StagedSource) error {
 	return q.SaveSource(ctx, storagesql.SaveSourceParams{
-		PieceCid: cid, ProviderID: source.ProviderID, ProviderScope: source.ProviderScope, Reference: source.Reference,
+		PieceCid: cid, ProviderID: source.ProviderID, Reference: source.Reference,
 		AccessMode: source.AccessMode, AccessScope: source.AccessScope, RetrievalUrl: source.RetrievalURL,
 		ObservedAt: timestamp(source.ObservedAt), RetainedUntil: timestamp(source.RetainedUntil),
 	})
@@ -269,12 +253,12 @@ func (w *Worker) WitnessSources(ctx context.Context, pieceCID string) ([]string,
 	}
 	return w.store.q.WitnessRoutes(ctx, storagesql.WitnessRoutesParams{
 		PieceCid: piece.Bytes, PieceText: piece.String(),
-		ProviderIds: w.providerIDs, ProviderScopes: w.providerScopes, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
+		ProviderIds: w.providerIDs, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
 	})
 }
 
-// Progress reports current placement work by distinct SP using a representative
-// provider name. Physical sources alone and canceled placements never count.
+// Progress reports current established and reserved protection by SP.
+// Retained staging alone is not protection or in-flight work.
 type Progress struct {
 	EstablishedProviders []string `json:"establishedProviders"`
 	PlannedProviders     []string `json:"plannedProviders"`

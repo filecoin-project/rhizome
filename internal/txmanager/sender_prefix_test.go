@@ -87,7 +87,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 
 	requireError(t, requests.RecordReceipt(ctx, older, txmanager.Receipt{TxHash: original.Hash.Hex(),
 		BlockHash: common.HexToHash("0x22").Hex(), BlockNumber: 101, Success: true}, time.Hour), nil)
-	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, admission.ID)
+	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, admission.ID)
 	requireError(t, err, nil)
 	chain.broadcast = func(_ context.Context, raw []byte) error {
 		if !bytes.Equal(raw, admissionSigned.Raw) {

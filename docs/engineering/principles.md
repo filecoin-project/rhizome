@@ -23,13 +23,9 @@ The architecture's [recoverable external operations](../architecture.md#recovera
 
 After crashes, failover, temporary outages, or uncertain outcomes, automatically rediscover, reconcile, and resume unfinished work when dependencies and capacity return. Reserve operator intervention for exceptional judgment or remediation, and for deliberate business approvals such as client termination.
 
-## Support rolling updates without stranding durable work
+## Recover within the current version
 
-Rolling deployments must allow overlapping supported versions to share PostgreSQL and durable work safely, without switching every instance together.
-
-Stage schema and durable-record changes so both versions can operate correctly during the transition. Do not let an instance claim work whose format or semantics it cannot safely handle. Existing operation identities and already-authorized payloads must retain their meaning across an upgrade.
-
-Remove obsolete schema and compatibility paths once no supported running version or outstanding work needs them. Verify version overlap and recovery of pre-update work; compatibility does not extend to every historical format.
+All instances sharing a database run the current baseline. During early development, recreate disposable databases when the schema changes; do not carry compatibility shims or old work formats. Within that baseline, process restart, takeover, and ambiguous external effects must preserve durable work.
 
 ## Cancellation and shutdown
 

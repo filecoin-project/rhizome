@@ -11,23 +11,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const closeWaitingPlacement = `-- name: CloseWaitingPlacement :exec
-UPDATE storage_placements SET state = $1::text WHERE id = $2::text::uuid AND state = 'waiting'
-`
-
-type CloseWaitingPlacementParams struct {
-	State string
-	ID    string
-}
-
-func (q *Queries) CloseWaitingPlacement(ctx context.Context, arg CloseWaitingPlacementParams) error {
-	_, err := q.db.Exec(ctx, closeWaitingPlacement, arg.State, arg.ID)
-	return err
-}
-
 const extendSourceGuarantee = `-- name: ExtendSourceGuarantee :exec
 UPDATE storage_staged_sources SET retained_until = GREATEST(retained_until, $1::timestamptz),
-    observed_at = $2::timestamptz, wake_due = true
+    observed_at = $2::timestamptz
 WHERE id = $3::text::uuid AND unavailable_at IS NULL AND observed_at <= $2::timestamptz
 `
 
@@ -43,50 +29,47 @@ func (q *Queries) ExtendSourceGuarantee(ctx context.Context, arg ExtendSourceGua
 }
 
 const finishPull = `-- name: FinishPull :exec
-UPDATE storage_transfers SET finished_at = clock_timestamp(), failed = $1,
-    result_source_id = NULLIF($2::text, '')::uuid WHERE id = $3::text::uuid
+UPDATE storage_transfers SET finished_at = clock_timestamp(), failed = $1 WHERE id = $2::text::uuid
 `
 
 type FinishPullParams struct {
-	Failed   bool
-	SourceID string
-	ID       string
-}
-
-func (q *Queries) FinishPull(ctx context.Context, arg FinishPullParams) error {
-	_, err := q.db.Exec(ctx, finishPull, arg.Failed, arg.SourceID, arg.ID)
-	return err
-}
-
-const finishRefresh = `-- name: FinishRefresh :exec
-UPDATE storage_refreshes SET finished_at = clock_timestamp(), failed = $1
-WHERE id = $2::text::uuid
-`
-
-type FinishRefreshParams struct {
 	Failed bool
 	ID     string
 }
 
-func (q *Queries) FinishRefresh(ctx context.Context, arg FinishRefreshParams) error {
-	_, err := q.db.Exec(ctx, finishRefresh, arg.Failed, arg.ID)
+func (q *Queries) FinishPull(ctx context.Context, arg FinishPullParams) error {
+	_, err := q.db.Exec(ctx, finishPull, arg.Failed, arg.ID)
+	return err
+}
+
+const finishRefresh = `-- name: FinishRefresh :exec
+UPDATE storage_refreshes SET finished_at = clock_timestamp()
+WHERE id = $1::text::uuid
+`
+
+func (q *Queries) FinishRefresh(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, finishRefresh, id)
 	return err
 }
 
 const lockPullDatasets = `-- name: LockPullDatasets :many
 SELECT d.id::text AS id FROM storage_transfers t
-JOIN storage_placements p ON p.id = t.placement_id
-LEFT JOIN storage_batch_entries e ON e.placement_id = t.source_placement_id
+LEFT JOIN storage_batch_entries e ON e.id = t.source_entry_id
 LEFT JOIN storage_batches b ON b.id = e.batch_id
 JOIN storage_datasets d ON d.id = b.dataset_id OR (
-    (d.provider_id, d.provider_scope, d.registry_id, d.profile) = (p.provider_id, p.provider_scope, p.registry_id, p.required_profile)
-        AND d.new_work_after IS NOT NULL)
-WHERE t.id = $1::text::uuid AND t.issued_at IS NULL
+    (d.provider_id, d.profile) = (t.provider_id, t.required_profile)
+        AND d.payee = $1::text AND d.new_work_after IS NOT NULL)
+WHERE t.id = $2::text::uuid AND t.issued_at IS NULL
 ORDER BY d.id FOR SHARE OF d
 `
 
-func (q *Queries) LockPullDatasets(ctx context.Context, id string) ([]string, error) {
-	rows, err := q.db.Query(ctx, lockPullDatasets, id)
+type LockPullDatasetsParams struct {
+	Payee string
+	ID    string
+}
+
+func (q *Queries) LockPullDatasets(ctx context.Context, arg LockPullDatasetsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockPullDatasets, arg.Payee, arg.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -138,24 +121,19 @@ func (q *Queries) MarkPullIssued(ctx context.Context, id string) (pgtype.Timesta
 }
 
 const markRefreshIssued = `-- name: MarkRefreshIssued :one
-UPDATE storage_refreshes SET issued_at = clock_timestamp(), provider_scope = $1::text
-WHERE id = $2::text::uuid RETURNING issued_at
+UPDATE storage_refreshes SET issued_at = clock_timestamp()
+WHERE id = $1::text::uuid RETURNING issued_at
 `
 
-type MarkRefreshIssuedParams struct {
-	ProviderScope string
-	ID            string
-}
-
-func (q *Queries) MarkRefreshIssued(ctx context.Context, arg MarkRefreshIssuedParams) (pgtype.Timestamptz, error) {
-	row := q.db.QueryRow(ctx, markRefreshIssued, arg.ProviderScope, arg.ID)
+func (q *Queries) MarkRefreshIssued(ctx context.Context, id string) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, markRefreshIssued, id)
 	var issued_at pgtype.Timestamptz
 	err := row.Scan(&issued_at)
 	return issued_at, err
 }
 
 const markSourceUnavailable = `-- name: MarkSourceUnavailable :exec
-UPDATE storage_staged_sources SET unavailable_at = $1::timestamptz, wake_due = true
+UPDATE storage_staged_sources SET unavailable_at = $1::timestamptz
 WHERE id = $2::text::uuid AND observed_at <= $1::timestamptz AND unavailable_at IS NULL
 `
 
@@ -170,39 +148,35 @@ func (q *Queries) MarkSourceUnavailable(ctx context.Context, arg MarkSourceUnava
 }
 
 const pullIssueState = `-- name: PullIssueState :one
-SELECT t.issued_at, coalesce(p.state = 'waiting' AND p.plan_until > statement_timestamp() AND
-    (p.provider_id, p.provider_scope) = ($1::text, $2::text) AND
-    EXISTS (SELECT 1 FROM storage_eligible_destinations d
-        WHERE d.id = ANY($3::text[]::uuid[])
-            AND (d.provider_id, d.provider_scope, d.registry_id, d.profile) = (p.provider_id, p.provider_scope, p.registry_id, p.required_profile)) AND
+SELECT t.issued_at, coalesce(t.plan_until > clock_timestamp() AND
+    EXISTS (SELECT 1 FROM storage_datasets d
+        WHERE d.id = ANY($1::text[]::uuid[]) AND d.new_work_after IS NOT NULL
+            AND d.payee = $2::text AND (d.provider_id, d.profile) = (t.provider_id, t.required_profile)) AND
     CASE WHEN t.source_id IS NOT NULL THEN
-        s.piece_cid = p.piece_cid AND
-        (s.provider_id, s.provider_scope) = ($4::text, $5::text) AND
-        s.access_mode = 'public' AND s.access_scope = '' AND s.unavailable_at IS NULL AND
-        s.retained_until > clock_timestamp() + $6::bigint * interval '1 millisecond'
-        AND s.retrieval_url = $7::text
-    ELSE $8::boolean AND committed.piece_cid = p.piece_cid AND
-        (committed.provider_id, committed.provider_scope) = ($4::text, $5::text) AND
-        committed.registry_id <> p.registry_id AND
-        committed.access_mode = 'public' AND committed.access_scope = ''
+        s.provider_id <> t.provider_id AND s.access_mode = 'public' AND s.unavailable_at IS NULL AND
+        s.retained_until > clock_timestamp() + $3::bigint * interval '1 millisecond'
+        AND t.source_url = coalesce(nullif($4::text, ''), s.retrieval_url)
+    ELSE t.source_url = $4::text AND
+        committed.provider_id <> t.provider_id AND committed.access_mode = 'public'
     END AND EXISTS (SELECT 1 FROM client_protection_demand demand
-        WHERE demand.piece_cid = p.piece_cid AND demand.required_profile = p.required_profile), false)::boolean AS can_issue
-FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
+        WHERE (demand.piece_cid, demand.required_profile) = (t.piece_cid, t.required_profile))
+    AND (SELECT count(*) FILTER (WHERE c.established) FROM storage_coverage c
+        WHERE (c.piece_cid, c.required_profile) = (t.piece_cid, t.required_profile)
+        HAVING NOT coalesce(bool_or(c.established AND c.provider_id = t.provider_id), false)) < $5::bigint,
+    false)::boolean AS can_issue
+FROM storage_transfers t
 LEFT JOIN storage_staged_sources s ON s.id = t.source_id
-LEFT JOIN storage_established_placements committed ON committed.id = t.source_placement_id
-WHERE t.id = $9::text::uuid
+LEFT JOIN storage_established_placements committed ON committed.id = t.source_entry_id
+WHERE t.id = $6::text::uuid
 `
 
 type PullIssueStateParams struct {
-	DestinationProvider string
-	DestinationScope    string
-	LockedDatasetIds    []string
-	SourceProvider      string
-	SourceScope         string
-	ReadyMarginMs       int64
-	SourceUrl           string
-	RouteCurrent        bool
-	ID                  string
+	LockedDatasetIds []string
+	Payee            string
+	ReadyMarginMs    int64
+	CurrentRoute     string
+	ProtectionTarget int64
+	ID               string
 }
 
 type PullIssueStateRow struct {
@@ -212,14 +186,11 @@ type PullIssueStateRow struct {
 
 func (q *Queries) PullIssueState(ctx context.Context, arg PullIssueStateParams) (PullIssueStateRow, error) {
 	row := q.db.QueryRow(ctx, pullIssueState,
-		arg.DestinationProvider,
-		arg.DestinationScope,
 		arg.LockedDatasetIds,
-		arg.SourceProvider,
-		arg.SourceScope,
+		arg.Payee,
 		arg.ReadyMarginMs,
-		arg.SourceUrl,
-		arg.RouteCurrent,
+		arg.CurrentRoute,
+		arg.ProtectionTarget,
 		arg.ID,
 	)
 	var i PullIssueStateRow
@@ -227,66 +198,23 @@ func (q *Queries) PullIssueState(ctx context.Context, arg PullIssueStateParams) 
 	return i, err
 }
 
-const pulledSource = `-- name: PulledSource :one
-SELECT s.id::text AS source_id, (s.unavailable_at IS NULL)::boolean AS available, s.retained_until,
-    statement_timestamp()::timestamptz AS checked_at,
-    (SELECT count(DISTINCT p.registry_id) FROM storage_established_placements p
-        WHERE p.piece_cid = $1 AND p.required_profile = $2::text)::bigint AS established
-FROM storage_staged_sources s
-WHERE s.piece_cid = $1 AND s.provider_id = $3 AND s.reference = $4
-    AND s.provider_scope = $5 AND s.access_mode = $6 AND s.access_scope = $7
-`
-
-type PulledSourceParams struct {
-	PieceCid        []byte
-	RequiredProfile string
-	ProviderID      string
-	Reference       string
-	ProviderScope   string
-	AccessMode      string
-	AccessScope     string
-}
-
-type PulledSourceRow struct {
-	SourceID      string
-	Available     bool
-	RetainedUntil pgtype.Timestamptz
-	CheckedAt     pgtype.Timestamptz
-	Established   int64
-}
-
-func (q *Queries) PulledSource(ctx context.Context, arg PulledSourceParams) (PulledSourceRow, error) {
-	row := q.db.QueryRow(ctx, pulledSource,
-		arg.PieceCid,
-		arg.RequiredProfile,
-		arg.ProviderID,
-		arg.Reference,
-		arg.ProviderScope,
-		arg.AccessMode,
-		arg.AccessScope,
-	)
-	var i PulledSourceRow
-	err := row.Scan(
-		&i.SourceID,
-		&i.Available,
-		&i.RetainedUntil,
-		&i.CheckedAt,
-		&i.Established,
-	)
-	return i, err
-}
-
 const readPull = `-- name: ReadPull :one
-SELECT p.piece_cid, p.required_profile, p.id::text AS placement_id, t.intent
-FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
+SELECT t.piece_cid, t.required_profile, t.provider_id, t.source_url,
+    coalesce(s.provider_id, d.provider_id, '')::text AS source_provider
+FROM storage_transfers t
+LEFT JOIN storage_staged_sources s ON s.id = t.source_id
+LEFT JOIN storage_batch_entries e ON e.id = t.source_entry_id
+LEFT JOIN storage_batches b ON b.id = e.batch_id
+LEFT JOIN storage_datasets d ON d.id = b.dataset_id
 WHERE t.id = $1::text::uuid
 `
 
 type ReadPullRow struct {
 	PieceCid        []byte
 	RequiredProfile string
-	PlacementID     string
-	Intent          []byte
+	ProviderID      string
+	SourceUrl       string
+	SourceProvider  string
 }
 
 func (q *Queries) ReadPull(ctx context.Context, id string) (ReadPullRow, error) {
@@ -295,24 +223,24 @@ func (q *Queries) ReadPull(ctx context.Context, id string) (ReadPullRow, error) 
 	err := row.Scan(
 		&i.PieceCid,
 		&i.RequiredProfile,
-		&i.PlacementID,
-		&i.Intent,
+		&i.ProviderID,
+		&i.SourceUrl,
+		&i.SourceProvider,
 	)
 	return i, err
 }
 
 const readRefresh = `-- name: ReadRefresh :one
-SELECT s.piece_cid, s.id::text AS source_id, s.provider_id, s.provider_scope, s.reference, r.retain_until
+SELECT s.piece_cid, s.id::text AS source_id, s.provider_id, s.reference, r.retain_until
 FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $1::text::uuid
 `
 
 type ReadRefreshRow struct {
-	PieceCid      []byte
-	SourceID      string
-	ProviderID    string
-	ProviderScope string
-	Reference     string
-	RetainUntil   pgtype.Timestamptz
+	PieceCid    []byte
+	SourceID    string
+	ProviderID  string
+	Reference   string
+	RetainUntil pgtype.Timestamptz
 }
 
 func (q *Queries) ReadRefresh(ctx context.Context, id string) (ReadRefreshRow, error) {
@@ -322,7 +250,6 @@ func (q *Queries) ReadRefresh(ctx context.Context, id string) (ReadRefreshRow, e
 		&i.PieceCid,
 		&i.SourceID,
 		&i.ProviderID,
-		&i.ProviderScope,
 		&i.Reference,
 		&i.RetainUntil,
 	)
@@ -330,59 +257,29 @@ func (q *Queries) ReadRefresh(ctx context.Context, id string) (ReadRefreshRow, e
 }
 
 const refreshIssueState = `-- name: RefreshIssueState :one
-SELECT r.issued_at, r.provider_scope,
-    (s.access_mode = 'public' AND s.access_scope = '' AND s.unavailable_at IS NULL AND s.retained_until < r.retain_until AND
+SELECT r.issued_at,
+    (s.access_mode = 'public' AND s.unavailable_at IS NULL AND s.retained_until < r.retain_until AND
     EXISTS (SELECT 1 FROM client_protection_demand demand
-        WHERE demand.piece_cid = s.piece_cid AND demand.required_profile = ANY($1::text[])
-        AND (SELECT count(DISTINCT p.registry_id) FROM storage_established_placements p
-            WHERE p.piece_cid = s.piece_cid AND p.required_profile = demand.required_profile) < $2::bigint))::boolean AS needed
-FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $3::text::uuid
+        WHERE demand.piece_cid = s.piece_cid
+        AND (SELECT count(*) FROM storage_coverage c
+            WHERE (c.piece_cid, c.required_profile) = (s.piece_cid, demand.required_profile) AND c.established)
+            < $1::bigint))::boolean AS needed
+FROM storage_refreshes r JOIN storage_staged_sources s ON s.id = r.source_id WHERE r.id = $2::text::uuid
 `
 
 type RefreshIssueStateParams struct {
-	RequiredProfiles []string
 	ProtectionTarget int64
 	ID               string
 }
 
 type RefreshIssueStateRow struct {
-	IssuedAt      pgtype.Timestamptz
-	ProviderScope pgtype.Text
-	Needed        bool
+	IssuedAt pgtype.Timestamptz
+	Needed   bool
 }
 
 func (q *Queries) RefreshIssueState(ctx context.Context, arg RefreshIssueStateParams) (RefreshIssueStateRow, error) {
-	row := q.db.QueryRow(ctx, refreshIssueState, arg.RequiredProfiles, arg.ProtectionTarget, arg.ID)
+	row := q.db.QueryRow(ctx, refreshIssueState, arg.ProtectionTarget, arg.ID)
 	var i RefreshIssueStateRow
-	err := row.Scan(&i.IssuedAt, &i.ProviderScope, &i.Needed)
+	err := row.Scan(&i.IssuedAt, &i.Needed)
 	return i, err
-}
-
-const setPlacementReady = `-- name: SetPlacementReady :execrows
-UPDATE storage_placements p SET state = 'ready', source_id = s.id, commit_by = $1
-FROM storage_staged_sources s
-WHERE p.id = $2::text::uuid AND p.state = 'waiting' AND p.plan_until > statement_timestamp()
-    AND s.id = $3::text::uuid AND s.piece_cid = p.piece_cid
-    AND (s.provider_id, s.provider_scope) = (p.provider_id, p.provider_scope)
-    AND s.access_mode = 'public' AND s.access_scope = '' AND s.unavailable_at IS NULL AND s.retained_until > statement_timestamp()
-    AND EXISTS (SELECT 1 FROM storage_eligible_destinations d
-        WHERE (d.provider_id, d.provider_scope, d.registry_id, d.profile) = (p.provider_id, p.provider_scope, p.registry_id, p.required_profile))
-    AND EXISTS (SELECT 1 FROM client_protection_demand demand
-        WHERE demand.piece_cid = p.piece_cid AND demand.required_profile = p.required_profile)
-    AND NOT EXISTS (SELECT 1 FROM storage_established_placements x
-        WHERE x.piece_cid = p.piece_cid AND x.required_profile = p.required_profile AND x.registry_id = p.registry_id)
-`
-
-type SetPlacementReadyParams struct {
-	CommitBy pgtype.Timestamptz
-	ID       string
-	SourceID string
-}
-
-func (q *Queries) SetPlacementReady(ctx context.Context, arg SetPlacementReadyParams) (int64, error) {
-	result, err := q.db.Exec(ctx, setPlacementReady, arg.CommitBy, arg.ID, arg.SourceID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }

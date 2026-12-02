@@ -12,34 +12,43 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const applyReceipt = `-- name: ApplyReceipt :exec
+const applyReceipt = `-- name: ApplyReceipt :execrows
 UPDATE tx_requests SET state = $1, receipt_block_hash = $2::text,
-    outcome_revision = outcome_revision + (receipt_block_hash IS DISTINCT FROM $2::text)::integer,
-    inclusion_revision = CASE WHEN $1::text = 'confirmed'
-        THEN CASE WHEN receipt_block_hash IS NOT DISTINCT FROM $2::text
-            THEN inclusion_revision ELSE outcome_revision + 1 END END,
-    validated_branch = $3::bigint,
-    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($4::bigint * interval '1 microsecond'))
-WHERE id = $5
+    receipt_block_number = $3::numeric, receipt_dataset_id = $4::numeric,
+    receipt_first_piece_id = $5::numeric, validated_branch = $6::bigint,
+    lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($7::bigint * interval '1 microsecond'))
+WHERE id = $8 AND (receipt_block_hash IS NULL OR
+    (state, receipt_block_hash, receipt_block_number, receipt_dataset_id, receipt_first_piece_id)
+        IS NOT DISTINCT FROM ($1::text, $2::text, $3::numeric,
+                              $4::numeric, $5::numeric))
 `
 
 type ApplyReceiptParams struct {
-	State     string
-	BlockHash string
-	Branch    int64
-	DelayUs   int64
-	ID        pgtype.UUID
+	State        string
+	BlockHash    string
+	BlockNumber  uint64
+	DatasetID    *uint64
+	FirstPieceID *uint64
+	Branch       int64
+	DelayUs      int64
+	ID           pgtype.UUID
 }
 
-func (q *Queries) ApplyReceipt(ctx context.Context, arg ApplyReceiptParams) error {
-	_, err := q.db.Exec(ctx, applyReceipt,
+func (q *Queries) ApplyReceipt(ctx context.Context, arg ApplyReceiptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, applyReceipt,
 		arg.State,
 		arg.BlockHash,
+		arg.BlockNumber,
+		arg.DatasetID,
+		arg.FirstPieceID,
 		arg.Branch,
 		arg.DelayUs,
 		arg.ID,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const assignSenderNonce = `-- name: AssignSenderNonce :exec
@@ -59,13 +68,12 @@ func (q *Queries) AssignSenderNonce(ctx context.Context, arg AssignSenderNoncePa
 const claimDue = `-- name: ClaimDue :one
 WITH due AS (
     SELECT a.id FROM tx_requests a JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
-    WHERE a.format = 1
-      AND (a.claim_at <= statement_timestamp()
+    WHERE (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND ($2::bigint IS NULL OR
            a.chain_id = $2::bigint AND a.sender = $3::text
            AND a.target = $4::text AND a.fwss = $5::text
-           AND a.caller_module IN ('client', 'proving') AND a.caller_scope IN ('', $6::text))
+           AND (a.caller_module = 'client' OR $6::boolean))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -82,7 +90,7 @@ type ClaimDueParams struct {
 	ScopeSender string
 	ScopeTarget string
 	ScopeFwss   string
-	ProofScope  string
+	CanProve    bool
 }
 
 type ClaimDueRow struct {
@@ -98,7 +106,7 @@ func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow
 		arg.ScopeSender,
 		arg.ScopeTarget,
 		arg.ScopeFwss,
-		arg.ProofScope,
+		arg.CanProve,
 	)
 	var i ClaimDueRow
 	err := row.Scan(&i.ID, &i.Generation, &i.SenderNonce)
@@ -106,8 +114,8 @@ func (q *Queries) ClaimDue(ctx context.Context, arg ClaimDueParams) (ClaimDueRow
 }
 
 const clearReceipt = `-- name: ClearReceipt :exec
-UPDATE tx_requests SET state = 'submitted', receipt_block_hash = NULL, inclusion_revision = NULL,
-    outcome_revision = outcome_revision + 1, validated_branch = NULL,
+UPDATE tx_requests SET state = 'pending', receipt_block_hash = NULL, receipt_block_number = NULL,
+    receipt_dataset_id = NULL, receipt_first_piece_id = NULL, validated_branch = NULL,
     lease_until = NULL, due_at = least(due_at, clock_timestamp() + ($1::bigint * interval '1 microsecond'))
 WHERE id = $2
 `
@@ -209,41 +217,6 @@ func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (FirstHashRow, 
 	return i, err
 }
 
-const insertReceipt = `-- name: InsertReceipt :execrows
-INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids, raw)
-VALUES ($1, $2, $3, $4::numeric,
-        $5, $6::numeric, $7::numeric[]::uint64[], $8)
-ON CONFLICT (request_id, block_hash) DO NOTHING
-`
-
-type InsertReceiptParams struct {
-	RequestID     pgtype.UUID
-	AttemptNumber int32
-	BlockHash     string
-	BlockNumber   uint64
-	Success       bool
-	DatasetID     *uint64
-	PieceIds      []uint64
-	Raw           []byte
-}
-
-func (q *Queries) InsertReceipt(ctx context.Context, arg InsertReceiptParams) (int64, error) {
-	result, err := q.db.Exec(ctx, insertReceipt,
-		arg.RequestID,
-		arg.AttemptNumber,
-		arg.BlockHash,
-		arg.BlockNumber,
-		arg.Success,
-		arg.DatasetID,
-		arg.PieceIds,
-		arg.Raw,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
 const lockClaim = `-- name: LockClaim :one
 WITH locked AS MATERIALIZED (
     SELECT id, caller_module, wake_key, sender_nonce, receipt_block_hash, validated_branch,
@@ -294,16 +267,6 @@ func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaim
 	return i, err
 }
 
-const lockOutcomeRequest = `-- name: LockOutcomeRequest :one
-SELECT id FROM tx_requests WHERE id = $1 FOR SHARE
-`
-
-func (q *Queries) LockOutcomeRequest(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, lockOutcomeRequest, id)
-	err := row.Scan(&id)
-	return id, err
-}
-
 const markAttemptIssued = `-- name: MarkAttemptIssued :exec
 UPDATE tx_attempts SET issued = true
 WHERE request_id = $1 AND attempt_number = $2 AND NOT issued
@@ -319,25 +282,9 @@ func (q *Queries) MarkAttemptIssued(ctx context.Context, arg MarkAttemptIssuedPa
 	return err
 }
 
-const markSubmitted = `-- name: MarkSubmitted :exec
-UPDATE tx_requests SET state = 'submitted', lease_until = NULL,
-    due_at = least(due_at, clock_timestamp() + ($1::bigint * interval '1 microsecond'))
-WHERE id = $2
-`
-
-type MarkSubmittedParams struct {
-	DelayUs int64
-	ID      pgtype.UUID
-}
-
-func (q *Queries) MarkSubmitted(ctx context.Context, arg MarkSubmittedParams) error {
-	_, err := q.db.Exec(ctx, markSubmitted, arg.DelayUs, arg.ID)
-	return err
-}
-
 const oldestDue = `-- name: OldestDue :one
 SELECT claim_at, statement_timestamp()::timestamptz AS now FROM tx_requests
-WHERE format = 1 AND receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
+WHERE receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
 ORDER BY claim_at LIMIT 1
 `
 
@@ -354,28 +301,25 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 }
 
 const readRequest = `-- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
-       a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
+SELECT a.id, a.caller_module, a.chain_id, a.fwss, a.sender, a.target, a.value,
+       a.gas_limit, a.calldata, a.state, a.validated_branch,
        a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
        a.append_client_dataset_id, a.append_payer, a.append_payee,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
-       mined.signed_hash AS receipt_tx_hash,
-       r.block_hash, r.block_number, r.success, r.dataset_id, r.piece_ids::numeric[] AS piece_ids, r.raw
+       coalesce(CASE WHEN a.state = 'canceled' THEN replacement.signed_hash ELSE s.signed_hash END, '')::text AS receipt_tx_hash,
+       a.receipt_block_hash AS block_hash, a.receipt_block_number AS block_number,
+       a.receipt_dataset_id AS dataset_id, a.receipt_first_piece_id, a.expected_entry_count
 FROM tx_requests a
 JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
 LEFT JOIN tx_attempts replacement ON replacement.request_id = a.id AND replacement.attempt_number = 2
-LEFT JOIN tx_receipts r ON r.request_id = a.id AND r.block_hash = a.receipt_block_hash
-LEFT JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
 WHERE a.id = $1
 `
 
 type ReadRequestRow struct {
 	ID                      pgtype.UUID
 	CallerModule            string
-	CallerScope             string
-	CallerOperationID       pgtype.UUID
 	ChainID                 int64
 	Fwss                    string
 	Sender                  string
@@ -384,8 +328,6 @@ type ReadRequestRow struct {
 	GasLimit                uint64
 	Calldata                []byte
 	State                   string
-	OutcomeRevision         int64
-	InclusionRevision       pgtype.Int8
 	ValidatedBranch         pgtype.Int8
 	ExpectedDatasetID       *uint64
 	AppendCreationRequestID pgtype.UUID
@@ -400,13 +342,12 @@ type ReadRequestRow struct {
 	Issued                  bool
 	ReplacementHash         pgtype.Text
 	ReplacementBytes        []byte
-	ReceiptTxHash           pgtype.Text
+	ReceiptTxHash           string
 	BlockHash               pgtype.Text
 	BlockNumber             *uint64
-	Success                 pgtype.Bool
 	DatasetID               *uint64
-	PieceIds                []uint64
-	Raw                     []byte
+	ReceiptFirstPieceID     *uint64
+	ExpectedEntryCount      int32
 }
 
 func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestRow, error) {
@@ -415,8 +356,6 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 	err := row.Scan(
 		&i.ID,
 		&i.CallerModule,
-		&i.CallerScope,
-		&i.CallerOperationID,
 		&i.ChainID,
 		&i.Fwss,
 		&i.Sender,
@@ -425,8 +364,6 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 		&i.GasLimit,
 		&i.Calldata,
 		&i.State,
-		&i.OutcomeRevision,
-		&i.InclusionRevision,
 		&i.ValidatedBranch,
 		&i.ExpectedDatasetID,
 		&i.AppendCreationRequestID,
@@ -444,10 +381,9 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 		&i.ReceiptTxHash,
 		&i.BlockHash,
 		&i.BlockNumber,
-		&i.Success,
 		&i.DatasetID,
-		&i.PieceIds,
-		&i.Raw,
+		&i.ReceiptFirstPieceID,
+		&i.ExpectedEntryCount,
 	)
 	return i, err
 }
@@ -467,38 +403,6 @@ func (q *Queries) ReceiptAttempt(ctx context.Context, arg ReceiptAttemptParams) 
 	var attempt_number int32
 	err := row.Scan(&attempt_number)
 	return attempt_number, err
-}
-
-const receiptMatches = `-- name: ReceiptMatches :one
-SELECT (attempt_number = $1 AND block_number = $2::numeric AND success = $3::boolean
-    AND dataset_id IS NOT DISTINCT FROM $4::numeric
-    AND piece_ids::numeric[] = $5::numeric[])::boolean AS matches
-FROM tx_receipts WHERE request_id = $6 AND block_hash = $7
-`
-
-type ReceiptMatchesParams struct {
-	AttemptNumber int32
-	BlockNumber   uint64
-	Success       bool
-	DatasetID     *uint64
-	PieceIds      []uint64
-	RequestID     pgtype.UUID
-	BlockHash     string
-}
-
-func (q *Queries) ReceiptMatches(ctx context.Context, arg ReceiptMatchesParams) (bool, error) {
-	row := q.db.QueryRow(ctx, receiptMatches,
-		arg.AttemptNumber,
-		arg.BlockNumber,
-		arg.Success,
-		arg.DatasetID,
-		arg.PieceIds,
-		arg.RequestID,
-		arg.BlockHash,
-	)
-	var matches bool
-	err := row.Scan(&matches)
-	return matches, err
 }
 
 const renew = `-- name: Renew :exec
@@ -550,11 +454,8 @@ func (q *Queries) SaveCancellation(ctx context.Context, arg SaveCancellationPara
 }
 
 const saveSigned = `-- name: SaveSigned :exec
-WITH signed AS (
-    UPDATE tx_requests SET state = 'signed' WHERE id = $3 RETURNING id, chain_id
-)
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 1, chain_id, $1::text, $2::bytea FROM signed
+SELECT id, 1, chain_id, $1::text, $2::bytea FROM tx_requests WHERE id = $3
 `
 
 type SaveSignedParams struct {
@@ -587,8 +488,7 @@ func (q *Queries) SignedMatches(ctx context.Context, arg SignedMatchesParams) (b
 }
 
 const stopBeforeIssue = `-- name: StopBeforeIssue :exec
-UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL,
-    outcome_revision = outcome_revision + 1, lease_until = NULL, due_at = NULL
+UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL, lease_until = NULL, due_at = NULL
 WHERE id = $1
 `
 

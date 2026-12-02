@@ -36,14 +36,6 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		requireProofError(t, err)
 		return lease
 	}
-	reconcile := func() {
-		t.Helper()
-		allowed, err := saved.ReconcileOutcome(ctx, claimWork(), requests)
-		requireProofError(t, err)
-		if allowed {
-			t.Fatal("expected an outcome to apply")
-		}
-	}
 	claimRequest := func(id pgtype.UUID) txmanager.Claim {
 		t.Helper()
 		forceProofRequestDue(t, ctx, pool, id)
@@ -58,28 +50,19 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		t.Helper()
 		requireProofError(t, requests.RecordReceipt(ctx, claimRequest(id), receipt, time.Hour))
 	}
-	include := func(key string, n uint64) (pgtype.UUID, txmanager.Receipt) {
+	include := func(preconditions string, n uint64) (pgtype.UUID, txmanager.Receipt) {
 		t.Helper()
 		basis, err := requests.CurrentBasis(ctx, cfg.ChainID)
 		requireProofError(t, err)
 		incarnation, err := admissions.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
 		requireProofError(t, err)
 		requireProofError(t, saved.EnqueueAction(ctx, claimWork(), admissions, requests, basis, incarnation, worker.fwss,
-			worker.scope, key, []byte(key), true, call))
+			[]byte(preconditions), true, call))
 		claim, err := requests.ClaimDue(ctx, time.Minute)
 		requireProofError(t, err)
 		var id pgtype.UUID
 		requireProofError(t, id.Scan(claim.ID))
-		_, err = requests.ReserveNonce(ctx, claim, 1)
-		requireProofError(t, err)
-		hash := common.BigToHash(uintArg(n)).Hex()
-		// Seed the possibly issued transaction without starting the external sender.
-		_, err = pool.Exec(ctx, `WITH saved AS (
-			INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
-			VALUES ($1, 1, $2, $3, '\x01', true) RETURNING request_id
-		) UPDATE tx_requests SET state = 'signed' WHERE id = (SELECT request_id FROM saved)`, id, cfg.ChainID, hash)
-		requireProofError(t, err)
-		receipt := txmanager.Receipt{TxHash: hash, BlockHash: hash, BlockNumber: n, Success: true}
+		receipt := issueProofFixture(t, ctx, pool, requests, claim, id, n)
 		requireProofError(t, requests.RecordReceipt(ctx, claim, receipt, time.Hour))
 		return id, receipt
 	}
@@ -93,12 +76,18 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	}
 
 	old, oldReceipt := include("old action", 41)
-	reconcile()
 	oldProof := proofStatus{DatasetID: "72", TxHash: oldReceipt.TxHash}
 	newer, newReceipt := include("new action", 42)
-	assertStatus("new receipt is not yet applied", oldProof)
-	reconcile()
-	assertStatus("latest applied proof", proofStatus{DatasetID: "72", TxHash: newReceipt.TxHash})
+	assertStatus("latest applicable proof is visible before a dataset worker runs",
+		proofStatus{DatasetID: "72", TxHash: newReceipt.TxHash})
+	otherCfg := cfg
+	otherCfg.ChainID++
+	otherWorker := NewWorker(saved, admissions, nil, requests, nil, otherCfg, nil, nil)
+	otherStatus, err := otherWorker.readStatus(ctx)
+	requireProofError(t, err)
+	if len(otherStatus.Proofs) != 0 {
+		t.Fatalf("status on chain %d includes proofs from chain %d: %+v", otherCfg.ChainID, cfg.ChainID, otherStatus.Proofs)
+	}
 
 	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
@@ -107,16 +96,14 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	assertStatus("neither proof is validated on the current branch")
 	record(old, oldReceipt)
 	assertStatus("older proof remains usable when the newest is stale", oldProof)
-	reconcile()
 
 	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(newer), time.Hour))
 	cancelHash := common.BigToHash(uintArg(43)).Hex()
-	_, err := pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
+	_, err = pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
 		VALUES ($1, 2, $2, $3, '\x02', true)`, newer, cfg.ChainID, cancelHash)
 	requireProofError(t, err)
 	canceled := txmanager.Receipt{TxHash: cancelHash, BlockHash: cancelHash, BlockNumber: 43, Success: true}
 	record(newer, canceled)
-	reconcile()
 	assertStatus("a successful cancellation is not a proof", oldProof)
 
 	retireCreation := func() {
@@ -125,24 +112,16 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		record(old, oldReceipt)
 		record(newer, canceled)
 	}
-	applyCreation := func(receipt txmanager.Receipt) {
-		t.Helper()
-		record(client.requestID, receipt)
-		projectProofCreation(t, ctx, pool, requests, client.requestID)
-	}
 	replacement := client.receipt
 	replacement.BlockHash = common.BigToHash(uintArg(101)).Hex()
 	retireCreation()
-	applyCreation(replacement)
+	record(client.requestID, replacement)
 	assertStatus("a reused numeric ID is not the original creation")
-	reconcile()
-	reconcile()
 	replacementAction, replacementProof := include("proof for reused numeric ID", 44)
-	reconcile()
 	assertStatus("proof for the new creation", proofStatus{DatasetID: "72", TxHash: replacementProof.TxHash})
 
 	retireCreation()
 	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(replacementAction), time.Hour))
-	applyCreation(client.receipt)
-	assertStatus("the original creation is usable under a new inclusion revision", oldProof)
+	record(client.requestID, client.receipt)
+	assertStatus("proof for the restored exact creation is usable again", oldProof)
 }

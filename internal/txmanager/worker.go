@@ -38,7 +38,6 @@ type transactionChain interface {
 // ProofPolicy interprets retained Proving actions. All calls run outside
 // database transactions; the executor owns the signed attempts and nonce.
 type ProofPolicy interface {
-	ProofScope() string
 	CheckProof(context.Context, pgtype.UUID, Call) (valid bool, err error)
 	ProofReceipt(context.Context, pgtype.UUID, Call, common.Hash, bool) (*evm.Inclusion, error)
 	ProofCancellation(context.Context, pgtype.UUID, Call) (data []byte, gas uint64, err error)
@@ -56,10 +55,7 @@ type Worker struct {
 func New(db *Store, chain transactionChain, scope evm.Config, obs *telemetry.Instruments, logger *slog.Logger, proof ProofPolicy) *Worker {
 	route := claimScope{chainID: pgtype.Int8{Int64: scope.ChainID, Valid: true},
 		sender: strings.ToLower(scope.Sender.Hex()), target: strings.ToLower(scope.Verifier.Hex()),
-		fwss: strings.ToLower(scope.FWSS.Hex())}
-	if proof != nil {
-		route.proofScope = proof.ProofScope()
-	}
+		fwss: strings.ToLower(scope.FWSS.Hex()), canProve: proof != nil}
 	return &Worker{db: db, chain: chain, scope: route, obs: obs, logger: logger, proof: proof}
 }
 
@@ -129,7 +125,7 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 		return
 	}
 	if !normal && drainCtx.Err() == nil {
-		a.logger.WarnContext(ctx, "transaction remains due", "operation_id", claim.ID, "state", claim.State,
+		a.logger.WarnContext(ctx, "transaction remains due", "operation_id", claim.ID,
 			"trace_id", trace.SpanContextFromContext(ctx).TraceID().String())
 	}
 	// A cancelled attempt may still have broadcast. Releasing the lease only
@@ -144,7 +140,7 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	call := &claim.Call
 	if call.ChainID != a.scope.chainID.Int64 || call.Sender != a.scope.sender || call.Target != a.scope.target ||
-		claim.fwss != a.scope.fwss || (claim.callerScope != "" && claim.callerScope != a.scope.proofScope) {
+		claim.fwss != a.scope.fwss || (claim.proof && a.proof == nil) {
 		return errors.New("durable transaction does not match configured execution scope")
 	}
 
@@ -173,9 +169,8 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.broadcast(ctx, claim, claim.replacement.Raw)
 	}
 
-	isProof := claim.callerScope != ""
-	if isProof {
-		valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
+	if claim.proof {
+		valid, err := a.proof.CheckProof(ctx, claim.requestID, claim.Call)
 		if err != nil {
 			return err
 		}
@@ -199,9 +194,9 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		if err != nil {
 			return err
 		}
-		if isProof {
+		if claim.proof {
 			// Signing may take time inside the original inclusion window.
-			valid, err := a.proof.CheckProof(ctx, claim.operationID, claim.Call)
+			valid, err := a.proof.CheckProof(ctx, claim.requestID, claim.Call)
 			if err != nil {
 				return err
 			}
@@ -237,11 +232,11 @@ func (a *Worker) broadcast(ctx context.Context, claim Claim, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	return a.db.MarkSubmitted(ctx, claim, retryDelay)
+	return a.db.Retry(ctx, claim, retryDelay)
 }
 
 func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
-	data, gas, err := a.proof.ProofCancellation(ctx, claim.operationID, claim.Call)
+	data, gas, err := a.proof.ProofCancellation(ctx, claim.requestID, claim.Call)
 	if err != nil {
 		return err
 	}
@@ -303,11 +298,11 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 	defer func() { done(err) }()
 	signed := claim.Signed
 	hash := common.HexToHash(signed.Hash)
-	isProof := claim.callerScope != ""
+	isProof := claim.proof
 	var included *evm.Inclusion
 	var originalErr error
 	if isProof {
-		included, originalErr = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, hash, false)
+		included, originalErr = a.proof.ProofReceipt(receiptCtx, claim.requestID, claim.Call, hash, false)
 	} else {
 		included, originalErr = a.chain.Receipt(receiptCtx, hash, claim.Call.Data, claim.Call.Value)
 	}
@@ -319,7 +314,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 		// this nonce, even if interpreting the original receipt failed.
 		signed = claim.replacement
 		if isProof {
-			included, err = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, common.HexToHash(signed.Hash), true)
+			included, err = a.proof.ProofReceipt(receiptCtx, claim.requestID, claim.Call, common.HexToHash(signed.Hash), true)
 		} else {
 			included, err = a.chain.Receipt(receiptCtx, common.HexToHash(signed.Hash),
 				evm.AppendCancellationData(claim.appendBinding.DatasetID), uint256.Int{})
@@ -329,7 +324,7 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 		}
 	}
 	result := Receipt{TxHash: signed.Hash, BlockHash: included.BlockHash.Hex(), BlockNumber: included.BlockNumber,
-		Success: included.Success, Raw: included.Raw}
+		Success: included.Success}
 	if result.Success && !isProof && signed != claim.replacement {
 		if claim.appendBinding != nil {
 			result.Success, err = a.chain.CheckAppendInclusion(receiptCtx, *claim.appendBinding, included)

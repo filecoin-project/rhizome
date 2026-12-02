@@ -15,7 +15,7 @@ Keep each contract in one canonical document and link to it from consumers. Add 
 | [Execution and integrations](execution-and-integrations.md) | Durable work coordination and outcome publication; signed request replay, transaction-hash response, upload preflight, and source confirmation. Complete external contracts and transaction/chain/signing integration. |
 | [Funding and lifecycle](funding-and-lifecycle.md) | Funding scope, admission policy, and rail reconciliation. Complete settlement cadence, grace/holds, termination, and run-off. |
 | [Proving and witness assessment](proving-and-assessment.md) | Client-facing schedule, durable action and worker ownership, witness collection, submission and reorg recovery. Verify deployment compatibility and timing; broader provider assessment remains open. |
-| `docs/design/operations-and-verification.md` — planned | Workload/timing budgets, capacity, outages, rolling updates, observability, and verification. |
+| `docs/design/operations-and-verification.md` — planned | Workload/timing budgets, capacity, outages, observability, and verification. |
 
 The standalone [direct tus upload proposal](../proposals/tus-upload-proposal.md) is intended for sharing. Use the [execution and integration contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for the current system design.
 
@@ -46,9 +46,7 @@ For each integration decision, record the counterpart, affected workflow, exact 
 
 ### 3. Make the admission slice implementable
 
-The [admission records](storage-model.md#admission-persistence) and [transaction/API contracts](storage-workflows.md#local-transactions-and-module-apis) cover acceptance, atomic changes to demand, FWSS nonce claims, ordered entries, lease-free outcome application, and initial placements/batches. Preserve authority, preconditions, consistency scope, atomic writes, replay identity, outcome application and caller-visible result in the initial PostgreSQL schema and Go APIs.
-
-Cover either ordering of client/backend commitments, definitive failure, lost responses, concurrent wake and outcome application, cancellation, and owner loss. Exercise lost tus Creation and final PATCH responses, completion after grant expiry, refresh/GC races, pull credential renewal, and a first proof using staged data. Verify that a backend dataset below the configured creation depth cannot be registered for use.
+The [admission records](storage-model.md#admission-persistence) and [transaction/API contracts](storage-workflows.md#local-transactions-and-module-apis) cover atomic acceptance and demand, FWSS nonce claims, ordered entries and recoverable execution. Exercise either ordering of client/backend commitments, reverts and forks, cancellation, lost responses and owner loss. Include lost tus Creation and final PATCH responses, completion after grant expiry, refresh/GC races, pull recovery and a first proof using staged data. Reject backend registration below the configured creation depth.
 
 Exercise [deployment routing and replay](execution-and-integrations.md#deployment-routing-verification) and verify that processes sharing a database [agree on its backend binding](storage-model.md#reuse-compatibility).
 

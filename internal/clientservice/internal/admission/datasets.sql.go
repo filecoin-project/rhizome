@@ -14,7 +14,7 @@ import (
 
 const currentDataset = `-- name: CurrentDataset :one
 SELECT c.dataset_id::numeric AS dataset_id, c.creation_block::numeric AS creation_block,
-       c.creation_hash::text AS creation_hash, c.creation_tx::text AS creation_tx, c.inclusion_revision
+       c.creation_hash::text AS creation_hash, c.creation_tx::text AS creation_tx
 FROM client_dataset_creations c
 WHERE c.id = $1::uuid AND c.chain_id = $2::bigint
 `
@@ -25,11 +25,10 @@ type CurrentDatasetParams struct {
 }
 
 type CurrentDatasetRow struct {
-	DatasetID         uint64
-	CreationBlock     uint64
-	CreationHash      string
-	CreationTx        string
-	InclusionRevision int64
+	DatasetID     uint64
+	CreationBlock uint64
+	CreationHash  string
+	CreationTx    string
 }
 
 func (q *Queries) CurrentDataset(ctx context.Context, arg CurrentDatasetParams) (CurrentDatasetRow, error) {
@@ -40,7 +39,6 @@ func (q *Queries) CurrentDataset(ctx context.Context, arg CurrentDatasetParams) 
 		&i.CreationBlock,
 		&i.CreationHash,
 		&i.CreationTx,
-		&i.InclusionRevision,
 	)
 	return i, err
 }
@@ -102,7 +100,7 @@ WHERE d.chain_id = $1::bigint AND d.payer = $2::text
   AND d.client_dataset_id = $3::"numeric"
   AND d.fwss = $4::text AND d.payee = $5::text
   AND d.required_profile = $6::text AND a.client = $7::text
-  AND a.transaction_request_id = $8::uuid
+  AND a.id = $8::uuid
 FOR NO KEY UPDATE OF d
 `
 
@@ -134,7 +132,7 @@ func (q *Queries) LockDatasetForAppend(ctx context.Context, arg LockDatasetForAp
 }
 
 const managedCreation = `-- name: ManagedCreation :one
-SELECT a.transaction_request_id, d.required_profile
+SELECT a.id AS creation_request_id, d.required_profile
 FROM client_datasets d
 JOIN client_admissions a ON a.client_dataset_ref = d.id AND a.create_nonce IS NOT NULL
 WHERE d.chain_id = $1::bigint AND d.payer = $2::text
@@ -151,8 +149,8 @@ type ManagedCreationParams struct {
 }
 
 type ManagedCreationRow struct {
-	TransactionRequestID pgtype.UUID
-	RequiredProfile      string
+	CreationRequestID pgtype.UUID
+	RequiredProfile   string
 }
 
 func (q *Queries) ManagedCreation(ctx context.Context, arg ManagedCreationParams) (ManagedCreationRow, error) {
@@ -164,6 +162,6 @@ func (q *Queries) ManagedCreation(ctx context.Context, arg ManagedCreationParams
 		arg.Client,
 	)
 	var i ManagedCreationRow
-	err := row.Scan(&i.TransactionRequestID, &i.RequiredProfile)
+	err := row.Scan(&i.CreationRequestID, &i.RequiredProfile)
 	return i, err
 }

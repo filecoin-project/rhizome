@@ -33,7 +33,7 @@ func (w *Worker) Status(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (w *Worker) readStatus(ctx context.Context) (status, error) {
-	rows, err := w.saved.latestApplicableProofs(ctx, w.chainCfg.ChainID, w.scope)
+	rows, err := w.saved.latestApplicableProofs(ctx, w.chainCfg.ChainID)
 	if err != nil {
 		return status{}, err
 	}

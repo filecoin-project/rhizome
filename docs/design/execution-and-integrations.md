@@ -16,7 +16,7 @@ Use an indexed due marker on the owning row when that row already identifies the
 
 ### Claims and concurrent wakes
 
-For leased work, keep `due_at`, `lease_until`, and `generation` with the scheduling key. An indexed claim time is `coalesce(lease_until, due_at)`: an expired lease is claimable even if no wake is pending. Use bounded `FOR UPDATE SKIP LOCKED` scans in short transactions and claim only formats the worker supports. This is not a fairness or deadline guarantee.
+For leased work, keep `due_at`, `lease_until`, and `generation` with the scheduling key. An indexed claim time is `coalesce(lease_until, due_at)`: an expired lease is claimable even if no wake is pending. Use bounded `FOR UPDATE SKIP LOCKED` scans in short transactions. This is not a fairness or deadline guarantee.
 
 - **Wake:** set `due_at` to the earlier of the pending and requested times, without changing the lease.
 - **Claim:** consume `due_at` if it is already due, preserving any future wake; increment `generation` and start a bounded lease.
@@ -27,11 +27,9 @@ For a separate inbox, claims and renewals touch only the work row. In a transact
 
 ### Transaction outcome publication
 
-Enqueue a logical transaction with its domain intent and the caller's reconciliation key in the same local transaction. Transaction management owns the request identity, exact signed attempts, sender reservations, receipt evidence, current correlated outcome revision and its applicability on the chain. Publish a changed outcome revision and wake the caller atomically. Also wake it when revalidation restores applicability without changing the outcome revision. Client service and Proving read through the owner API and record the applied revision and domain decision with their own writes, not a second branch stamp; there is no separate acknowledgement back to Transaction management.
+Enqueue the logical transaction with the domain intent and its reconciliation key. Transaction management retains the signed attempts, sender reservation, and one current correlated outcome per request. A receipt names its exact block; a successful client addition has a compact ordered assignment. An orphaned outcome is cleared without changing the saved attempts or reusing an escaped nonce. Record exact historical bindings on operations that depend on them, not as a second receipt log.
 
-One wake may cover several requests; only a complete snapshot of the same logical request can supersede an earlier one. Discover application work without locking the request. Take domain locks first, then read the current outcome and consume its application due marker atomically with the domain writes. A concurrent publisher either wins before the read or leaves new work due. If application cannot finish, leave it due. Keep exact historical receipt and binding evidence while replay or downstream effects reference it.
-
-Unresolved requests retain timed retries. A known fork makes stale outcomes discoverable for Transaction management revalidation, including previously resolved requests. A wake is not evidence that an outcome is applicable. Client membership lookup requires the applied inclusion to match the currently applicable result before authorizing a witness or treating an on-chain ID as bound. Reconcile an escaped append against its original dataset creation binding and route even if the same verifier ID has since been assigned elsewhere.
+Client and Proving read the current outcome directly. Publish a changed outcome or restored applicability and wake the proof dataset atomically, without taking its domain lock. A wake is not evidence that an outcome is applicable. On a known fork, revalidate stale receipts; do not authorize a witness from an inapplicable assignment. Reconcile an escaped append against its original dataset creation binding and route even if the same verifier ID has since been assigned elsewhere.
 
 Check a tracked creation against the pinned chain view used to authorize or interpret a dependent action. Transaction management's recorded branch can lag a fork that the RPC already sees. Append and Proving use standard EVM block RPC to verify ancestry from the exact view. Finalized history can use an indexed height lookup; unfinalized history does not wait for finality. If ancestry is unknown, retry rather than treating the original creation as replaced.
 
@@ -140,7 +138,7 @@ The POST acknowledges accepted transaction work; SDK storage success uses the co
 
 ## AddPieces inclusion and reorgs
 
-Successful canonical inclusion of the exact client-facing AddPieces call is the SDK success boundary. The SDK waits on the returned transaction hash and derives the ordered result from chain evidence. This does not wait for local outcome application, backend replication, or additional chain depth.
+Successful canonical inclusion of the exact client-facing AddPieces call is the SDK success boundary. The SDK waits on the returned transaction hash and derives the ordered result from chain evidence. This does not wait for Rhizome's receipt observer, backend replication, or additional chain depth.
 
 MSP matches decoded `PiecesAddedV2` events from the expected verifier to the accepted call and its ordered entries without re-encoding the event payload. Legacy `PiecesAdded`, missing or undecodable required fields, or mismatched calldata do not establish success. When a fork invalidates inclusion, retain accepted demand, intent, and physical transfers. If the authorization is unconsumed on the new branch, reconcile submission of the original authorization under the same admission. Transaction management retains the signed attempts, coordinates sender nonces and replacements, and publishes revisable outcomes.
 
@@ -227,7 +225,7 @@ The provider persists at most one resource per MSP upload ID, bound to its grant
 
 The provider advertises a repeatable, authenticated result lookup for the SDK on creation and resource HEAD responses. The result reports `receiving`, `processing`, `parked`, `failed`, or `expired`; `parked` supplies the upload ID, resulting PieceCID, and staging retention deadline. The SDK uses the PieceCID to sign AddPieces. Completing transfer or processing does not consume the resource identity. No client finalize request is required. Creation With Upload, parallel partial uploads, migration during upload, and already-present deduplication are outside this flow.
 
-The SDK sends signed AddPieces to MSP, with one `uploadId` per ordered entry alongside the signed body. IDs are transport metadata, not FWSS authorization fields. For a new admission, require every upload record to match the selected deployment. If the record is bound to an authenticated client, require that same authenticated client. Resolve the saved provider ID against configuration and require its binding to match the one saved at preflight. Derive provider endpoints from the configured origin, never a client-supplied retrieval URL. Check that the signed PieceCID is available there; MSP neither consumes the tus result nor checks which upload supplied the bytes. A batch may span SPs; duplicate signed entries remain distinct and may share the same source. An accepted replay does not require the upload or its provider binding to remain live.
+The SDK sends signed AddPieces to MSP, with one `uploadId` per ordered entry alongside the signed body. IDs are transport metadata, not FWSS authorization fields. Require every upload record to match the deployment and authenticated client. Resolve the saved provider by its registry identity on the backend chain; derive provider endpoints from its current configured origin, never from a client-supplied URL. Check that the signed PieceCID is available there; MSP does not check which upload supplied the bytes. A batch may span SPs. Duplicate signed entries remain distinct and may share a source. Accepted replays do not require a live upload or provider route.
 
 Provider support for grant enforcement, idempotent creation and the piece result is an application contract, not a feature of [tus 1.0.0](https://tus.io/protocols/resumable-upload).
 

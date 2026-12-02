@@ -62,19 +62,17 @@ type Receipt struct {
 	Success     bool
 	DatasetID   *uint64
 	PieceIDs    []uint64
-	Raw         []byte
 }
 
 type Claim struct {
-	ID, State     string
+	ID            string
 	Generation    int64
 	SenderNonce   *uint64
 	Call          Call
 	Signed        *SignedTx
 	Receipt       *receiptBlock
-	operationID   pgtype.UUID
 	fwss          string
-	callerScope   string
+	proof         bool
 	issued        bool
 	replacement   *SignedTx
 	requestID     pgtype.UUID
@@ -83,8 +81,9 @@ type Claim struct {
 }
 
 type claimScope struct {
-	chainID                          pgtype.Int8
-	sender, target, fwss, proofScope string
+	chainID              pgtype.Int8
+	sender, target, fwss string
+	canProve             bool
 }
 
 type receiptBlock struct {
@@ -107,7 +106,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		row, err := q.ClaimDue(ctx, transactions.ClaimDueParams{LeaseUs: lease.Microseconds(),
-			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target, ScopeFwss: scope.fwss, ProofScope: scope.proofScope})
+			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target, ScopeFwss: scope.fwss, CanProve: scope.canProve})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -123,10 +122,9 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		if err != nil {
 			return err
 		}
-		c.ID = call.CallerOperationID.String()
-		c.operationID, c.fwss, c.callerScope, c.issued = call.CallerOperationID, call.Fwss, call.CallerScope, call.Issued
+		c.ID = row.ID.String()
+		c.fwss, c.proof, c.issued = call.Fwss, call.CallerModule == CallerProving, call.Issued
 		c.Call = readCall(call)
-		c.State = call.State
 		c.branch = call.Branch
 		c.appendBinding = appendBinding(&call)
 
@@ -320,19 +318,7 @@ func (s *Store) Retry(ctx context.Context, c Claim, delay time.Duration) error {
 	})
 }
 
-func (s *Store) MarkSubmitted(ctx context.Context, c Claim, delay time.Duration) error {
-	// Recording the response only schedules receipt polling; the issue fence
-	// before RPC is what makes a lost response recoverable.
-	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
-		if !w.Signed || w.ReceiptBlockHash.Valid {
-			return fmt.Errorf("%w: submission needs signed bytes and no current receipt", ErrInvalid)
-		}
-		return q.MarkSubmitted(ctx, transactions.MarkSubmittedParams{ID: w.id, DelayUs: delay.Microseconds()})
-	})
-}
-
-// RecordReceipt applies caller-correlated canonical evidence. It preserves the
-// immutable observation and atomically reschedules canonicality revalidation.
+// RecordReceipt publishes the current correlated outcome and its recheck schedule.
 func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, recheckAfter time.Duration) error {
 	block, err := hexWord(receipt.BlockHash, 64)
 	if err != nil {
@@ -376,31 +362,15 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 				(expected != nil && *receipt.DatasetID != *expected) {
 				return fmt.Errorf("%w: receipt is not an outcome for the signed transaction and its entries", ErrInvalid)
 			}
-		}
-		if w.ReceiptBlockHash.Valid && w.ReceiptBlockHash.String != block {
-			return ErrConflict
-		}
-		if receipt.PieceIDs == nil {
-			receipt.PieceIDs = []uint64{}
-		}
-		count, err := q.InsertReceipt(ctx, transactions.InsertReceiptParams{
-			RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: receipt.BlockNumber, Success: receipt.Success,
-			DatasetID: receipt.DatasetID, PieceIds: receipt.PieceIDs, Raw: receipt.Raw,
-		})
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			match, err := q.ReceiptMatches(ctx, transactions.ReceiptMatchesParams{
-				RequestID: w.id, AttemptNumber: attempt, BlockHash: block, BlockNumber: receipt.BlockNumber, Success: receipt.Success,
-				DatasetID: receipt.DatasetID, PieceIds: receipt.PieceIDs,
-			})
-			if err != nil {
-				return err
+			for i, id := range receipt.PieceIDs {
+				if i != 0 && (id == 0 || id-1 != receipt.PieceIDs[i-1]) {
+					return fmt.Errorf("%w: receipt piece IDs are not ordered and contiguous", ErrInvalid)
+				}
 			}
-			if !match {
-				return ErrConflict
-			}
+		}
+		var firstPiece *uint64
+		if len(receipt.PieceIDs) != 0 {
+			firstPiece = &receipt.PieceIDs[0]
 		}
 		if !w.Issued {
 			// A correlated canonical receipt is itself proof of issue.
@@ -412,10 +382,15 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			return err
 		}
 		changed := !w.ReceiptBlockHash.Valid || w.ValidatedBranch.Int64 != c.branch
-		if err := q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
-			ID: w.id, State: state, BlockHash: block, Branch: c.branch, DelayUs: recheckAfter.Microseconds(),
-		}); err != nil {
+		count, err := q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
+			ID: w.id, State: state, BlockHash: block, BlockNumber: receipt.BlockNumber, Branch: c.branch,
+			DatasetID: receipt.DatasetID, FirstPieceID: firstPiece, DelayUs: recheckAfter.Microseconds(),
+		})
+		if err != nil {
 			return err
+		}
+		if count == 0 {
+			return ErrConflict
 		}
 		if changed {
 			return s.wake(ctx, w)
@@ -424,8 +399,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 	})
 }
 
-// ClearReceipt retires an orphaned outcome without losing the signed attempt or
-// its historical receipt. It does not disturb any newer sender reservation.
+// ClearReceipt retires an orphaned outcome but retains signed attempts and any newer reservation.
 func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) error {
 	return s.withClaimLocks(ctx, c, false, updateBranch, func(q *transactions.Queries, w lockedWork) error {
 		if !w.ReceiptBlockHash.Valid {
@@ -477,9 +451,6 @@ type lockedWork struct {
 }
 
 func (s *Store) wake(ctx context.Context, w lockedWork) error {
-	if err := transactions.New(w.tx).MarkApplicationDue(ctx, w.id); err != nil {
-		return err
-	}
 	if s.wakes.Dataset != nil {
 		return s.wakes.Dataset(ctx, w.tx, w.WakeKey)
 	}

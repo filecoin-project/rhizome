@@ -11,25 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const applyOutcome = `-- name: ApplyOutcome :exec
-UPDATE proof_actions SET
-    resolved_at = CASE WHEN $1::boolean THEN coalesce(resolved_at, clock_timestamp()) ELSE resolved_at END,
-    awaiting_outcome = NOT $1::boolean,
-    applied_revision = $2::bigint
-WHERE id = $3
-`
-
-type ApplyOutcomeParams struct {
-	Resolved bool
-	Revision int64
-	ID       pgtype.UUID
-}
-
-func (q *Queries) ApplyOutcome(ctx context.Context, arg ApplyOutcomeParams) error {
-	_, err := q.db.Exec(ctx, applyOutcome, arg.Resolved, arg.Revision, arg.ID)
-	return err
-}
-
 const claimDataset = `-- name: ClaimDataset :one
 WITH due AS (
     SELECT w.dataset_id FROM proof_dataset_work w
@@ -96,37 +77,28 @@ func (q *Queries) FinishDataset(ctx context.Context, arg FinishDatasetParams) er
 }
 
 const getAction = `-- name: GetAction :one
-SELECT a.semantic_key, a.expected, a.dataset_id, a.verifier_dataset_id, a.creation_inclusion_revision,
-       a.creation_block_number, a.creation_block_hash, a.creation_tx_hash
-FROM proof_actions a JOIN tx_requests t ON t.id = a.id
-WHERE a.id = $1 AND t.caller_scope = $2
+SELECT expected, dataset_id, verifier_dataset_id,
+       creation_block_number, creation_block_hash, creation_tx_hash
+FROM proof_actions
+WHERE id = $1
 `
 
-type GetActionParams struct {
-	ID    pgtype.UUID
-	Scope string
-}
-
 type GetActionRow struct {
-	SemanticKey               string
-	Expected                  []byte
-	DatasetID                 pgtype.UUID
-	VerifierDatasetID         uint64
-	CreationInclusionRevision int64
-	CreationBlockNumber       uint64
-	CreationBlockHash         string
-	CreationTxHash            string
+	Expected            []byte
+	DatasetID           pgtype.UUID
+	VerifierDatasetID   uint64
+	CreationBlockNumber uint64
+	CreationBlockHash   string
+	CreationTxHash      string
 }
 
-func (q *Queries) GetAction(ctx context.Context, arg GetActionParams) (GetActionRow, error) {
-	row := q.db.QueryRow(ctx, getAction, arg.ID, arg.Scope)
+func (q *Queries) GetAction(ctx context.Context, id pgtype.UUID) (GetActionRow, error) {
+	row := q.db.QueryRow(ctx, getAction, id)
 	var i GetActionRow
 	err := row.Scan(
-		&i.SemanticKey,
 		&i.Expected,
 		&i.DatasetID,
 		&i.VerifierDatasetID,
-		&i.CreationInclusionRevision,
 		&i.CreationBlockNumber,
 		&i.CreationBlockHash,
 		&i.CreationTxHash,
@@ -135,44 +107,54 @@ func (q *Queries) GetAction(ctx context.Context, arg GetActionParams) (GetAction
 }
 
 const hasOutstandingAction = `-- name: HasOutstandingAction :one
-SELECT EXISTS (SELECT 1 FROM proof_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean
+SELECT EXISTS (
+    SELECT 1 FROM chain_reconciliation_basis b JOIN tx_requests t ON t.chain_id = b.chain_id
+    WHERE b.chain_id = $1::bigint AND t.wake_key = $2::uuid
+      AND t.caller_module = 'proving' AND t.state <> 'stopped'
+      AND (CASE WHEN t.receipt_block_hash IS NULL THEN 0 ELSE t.validated_branch END) < b.branch
+      AND t.id IS DISTINCT FROM $3::uuid
+)::boolean
 `
 
-func (q *Queries) HasOutstandingAction(ctx context.Context, datasetID pgtype.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, hasOutstandingAction, datasetID)
+type HasOutstandingActionParams struct {
+	ChainID     int64
+	DatasetID   pgtype.UUID
+	NewActionID pgtype.UUID
+}
+
+// Unissued requests, escaped requests without a receipt, and stale receipts
+// all block new work, including older requests reopened after a fork.
+func (q *Queries) HasOutstandingAction(ctx context.Context, arg HasOutstandingActionParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasOutstandingAction, arg.ChainID, arg.DatasetID, arg.NewActionID)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
 const insertAction = `-- name: InsertAction :one
-INSERT INTO proof_actions (id, dataset_id, chain_id, semantic_key, expected, is_proof, verifier_dataset_id,
-                           creation_inclusion_revision, creation_block_number, creation_block_hash, creation_tx_hash)
-VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id
+INSERT INTO proof_actions (id, dataset_id, chain_id, expected, is_proof, verifier_dataset_id,
+                           creation_block_number, creation_block_hash, creation_tx_hash)
+VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
 `
 
 type InsertActionParams struct {
-	DatasetID                 pgtype.UUID
-	ChainID                   int64
-	SemanticKey               string
-	Expected                  []byte
-	IsProof                   bool
-	VerifierDatasetID         uint64
-	CreationInclusionRevision int64
-	CreationBlockNumber       uint64
-	CreationBlockHash         string
-	CreationTxHash            string
+	DatasetID           pgtype.UUID
+	ChainID             int64
+	Expected            []byte
+	IsProof             bool
+	VerifierDatasetID   uint64
+	CreationBlockNumber uint64
+	CreationBlockHash   string
+	CreationTxHash      string
 }
 
 func (q *Queries) InsertAction(ctx context.Context, arg InsertActionParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, insertAction,
 		arg.DatasetID,
 		arg.ChainID,
-		arg.SemanticKey,
 		arg.Expected,
 		arg.IsProof,
 		arg.VerifierDatasetID,
-		arg.CreationInclusionRevision,
 		arg.CreationBlockNumber,
 		arg.CreationBlockHash,
 		arg.CreationTxHash,
@@ -189,32 +171,26 @@ JOIN client_dataset_creations c ON c.id = w.dataset_id AND c.chain_id = w.chain_
 JOIN LATERAL (
     SELECT a.verifier_dataset_id, mined.signed_hash AS tx_hash
     FROM proof_actions a
-    JOIN tx_requests t ON t.id = a.id AND t.outcome_revision = a.applied_revision
+    JOIN tx_requests t ON t.id = a.id
     JOIN chain_reconciliation_basis b ON b.chain_id = t.chain_id AND b.branch = t.validated_branch
-    JOIN tx_receipts r ON r.request_id = t.id AND r.block_hash = t.receipt_block_hash
-    JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
-    WHERE a.dataset_id = w.dataset_id AND a.is_proof AND t.caller_scope = $1
-      AND r.success AND t.state <> 'canceled'
-      -- Match the original creation, even when Client has applied a new inclusion revision for it.
+    JOIN tx_attempts mined ON mined.request_id = t.id AND mined.attempt_number = 1
+    WHERE a.dataset_id = w.dataset_id AND a.is_proof
+      AND t.state = 'confirmed'
+      -- Match the original creation, not another inclusion using the same numeric dataset ID.
       AND a.verifier_dataset_id = c.dataset_id AND a.creation_block_number = c.creation_block
       AND a.creation_block_hash = c.creation_hash AND a.creation_tx_hash = c.creation_tx
     ORDER BY a.created_at DESC, a.id LIMIT 1
 ) AS proof ON true
-WHERE w.chain_id = $2 ORDER BY w.dataset_id LIMIT 128
+WHERE w.chain_id = $1 ORDER BY w.dataset_id LIMIT 128
 `
-
-type LatestApplicableProofsParams struct {
-	Scope   string
-	ChainID int64
-}
 
 type LatestApplicableProofsRow struct {
 	VerifierDatasetID uint64
 	TxHash            string
 }
 
-func (q *Queries) LatestApplicableProofs(ctx context.Context, arg LatestApplicableProofsParams) ([]LatestApplicableProofsRow, error) {
-	rows, err := q.db.Query(ctx, latestApplicableProofs, arg.Scope, arg.ChainID)
+func (q *Queries) LatestApplicableProofs(ctx context.Context, chainID int64) ([]LatestApplicableProofsRow, error) {
+	rows, err := q.db.Query(ctx, latestApplicableProofs, chainID)
 	if err != nil {
 		return nil, err
 	}
@@ -231,32 +207,6 @@ func (q *Queries) LatestApplicableProofs(ctx context.Context, arg LatestApplicab
 		return nil, err
 	}
 	return items, nil
-}
-
-const lockAction = `-- name: LockAction :one
-SELECT id FROM proof_actions WHERE id = $1 AND dataset_id = $2 FOR NO KEY UPDATE
-`
-
-type LockActionParams struct {
-	ID        pgtype.UUID
-	DatasetID pgtype.UUID
-}
-
-func (q *Queries) LockAction(ctx context.Context, arg LockActionParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, lockAction, arg.ID, arg.DatasetID)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
-}
-
-const lockDataset = `-- name: LockDataset :one
-SELECT id FROM client_datasets WHERE id = $1 FOR NO KEY UPDATE
-`
-
-func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, lockDataset, id)
-	err := row.Scan(&id)
-	return id, err
 }
 
 const registerDataset = `-- name: RegisterDataset :exec

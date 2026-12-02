@@ -74,15 +74,12 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 			}
 			targets[upload.ProviderID] = target
 		}
-		if target.Scope != upload.ProviderScope {
-			return nil, errSourceUnconfirmed
-		}
 		bound := upload.Constraints
 		cid := piece.String()
 		if size > bound.MaxSize || (bound.PieceCID != "" && bound.PieceCID != cid) || (bound.Size != nil && *bound.Size != size) {
 			return nil, errUploadConstraints
 		}
-		entries[i] = Entry{UploadID: upload.ID, PieceCID: cid, ProviderID: target.ID, ProviderScope: target.Scope}
+		entries[i] = Entry{UploadID: upload.ID, PieceCID: cid, ProviderID: target.ID}
 	}
 
 	type sourceKey struct {

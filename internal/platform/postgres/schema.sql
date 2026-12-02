@@ -25,7 +25,6 @@ CREATE TABLE client_uploads (
     chain_id bigint NOT NULL,
     fwss text NOT NULL CHECK (fwss <> ''),
     provider_id text NOT NULL CHECK (provider_id <> ''),
-    provider_scope text NOT NULL CHECK (provider_scope <> ''),
     creation_deadline timestamptz NOT NULL,
     max_size uint64 NOT NULL CHECK (max_size > 0),
     piece_cid text CHECK (piece_cid <> ''),
@@ -47,8 +46,7 @@ CREATE TABLE client_datasets (
 );
 
 CREATE TABLE client_admissions (
-    id uuid PRIMARY KEY,
-    transaction_request_id uuid NOT NULL UNIQUE,
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     client_dataset_ref uuid NOT NULL,
     client text NOT NULL,
     chain_id bigint NOT NULL,
@@ -61,9 +59,6 @@ CREATE TABLE client_admissions (
     dataset_id uint64,
     binding bytea NOT NULL CHECK (octet_length(binding) > 0),
     entry_count integer NOT NULL CHECK (entry_count > 0),
-    applied_outcome_revision bigint NOT NULL DEFAULT 0 CHECK (applied_outcome_revision >= 0),
-    current_inclusion_revision bigint CHECK (current_inclusion_revision > 0),
-    failed boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (id, client, chain_id, fwss),
     UNIQUE (id, chain_id),
@@ -89,42 +84,6 @@ CREATE TABLE client_entries (
 );
 CREATE INDEX client_entries_by_piece ON client_entries (piece_cid, admission_id);
 
--- Client-owned demand read. The caller holds the planning key, not Client row locks.
-CREATE VIEW client_protection_demand AS
-SELECT e.piece_cid, d.required_profile
-FROM client_entries e
-JOIN client_admissions a ON a.id = e.admission_id
-JOIN client_datasets d ON d.id = a.client_dataset_ref
-WHERE NOT a.failed;
-
-CREATE TABLE client_inclusions (
-    admission_id uuid NOT NULL,
-    chain_id bigint NOT NULL,
-    inclusion_revision bigint NOT NULL CHECK (inclusion_revision > 0),
-    dataset_id uint64 NOT NULL,
-    block_hash text NOT NULL,
-    block_number uint64 NOT NULL,
-    transaction_hash text NOT NULL,
-    first_piece_id uint64 NOT NULL,
-    entry_count integer NOT NULL CHECK (entry_count > 0),
-    piece_range numrange GENERATED ALWAYS AS (numrange(first_piece_id, first_piece_id + entry_count, '[)')) STORED,
-    CHECK (first_piece_id + entry_count - 1 <= 18446744073709551615),
-    FOREIGN KEY (admission_id, chain_id) REFERENCES client_admissions (id, chain_id),
-    PRIMARY KEY (admission_id, inclusion_revision)
-);
-
-ALTER TABLE client_admissions ADD FOREIGN KEY (id, current_inclusion_revision)
-    REFERENCES client_inclusions (admission_id, inclusion_revision);
-
-CREATE INDEX client_inclusions_by_dataset ON client_inclusions (chain_id, dataset_id);
--- Point ranges give GiST exact scope predicates with PostgreSQL's built-in
--- range opclass, so the baseline does not need the btree_gist extension.
-CREATE INDEX client_inclusions_by_membership ON client_inclusions USING gist (
-    numrange(dataset_id, dataset_id, '[]'),
-    piece_range,
-    numrange(chain_id::numeric, chain_id::numeric, '[]')
-);
-
 CREATE TABLE chain_reconciliation_basis (
     chain_id bigint PRIMARY KEY,
     branch bigint NOT NULL DEFAULT 1 CHECK (branch > 0)
@@ -132,9 +91,7 @@ CREATE TABLE chain_reconciliation_basis (
 
 CREATE TABLE tx_requests (
     id uuid PRIMARY KEY,
-    caller_module text NOT NULL,
-    caller_scope text NOT NULL DEFAULT '',
-    caller_operation_id uuid NOT NULL,
+    caller_module text NOT NULL CHECK (caller_module IN ('client', 'proving')),
     wake_key uuid NOT NULL,
     chain_id bigint NOT NULL REFERENCES chain_reconciliation_basis (chain_id),
     fwss text NOT NULL CHECK (fwss <> ''),
@@ -153,20 +110,18 @@ CREATE TABLE tx_requests (
     append_payer text CHECK (append_payer <> ''),
     append_payee text CHECK (append_payee <> ''),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    state text NOT NULL DEFAULT 'accepted'
-        CHECK (state IN ('accepted', 'signed', 'submitted', 'confirmed', 'reverted', 'stopped', 'canceled')),
+    state text NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'confirmed', 'reverted', 'stopped', 'canceled')),
     sender_nonce assignable_sender_nonce,
     receipt_block_hash text,
-    outcome_revision bigint NOT NULL DEFAULT 0 CHECK (outcome_revision >= 0),
-    inclusion_revision bigint CHECK (inclusion_revision > 0),
+    receipt_block_number uint64,
+    receipt_dataset_id uint64,
+    receipt_first_piece_id uint64,
     validated_branch bigint CHECK (validated_branch > 0),
-    format smallint NOT NULL DEFAULT 1,
     due_at timestamptz DEFAULT clock_timestamp(),
-    apply_due_at timestamptz,
     lease_until timestamptz,
     generation bigint NOT NULL DEFAULT 0,
     claim_at timestamptz GENERATED ALWAYS AS (coalesce(lease_until, due_at)) STORED,
-    UNIQUE (caller_module, caller_operation_id),
     UNIQUE (id, chain_id),
     FOREIGN KEY (chain_id, sender) REFERENCES senders (chain_id, sender),
     FOREIGN KEY (append_creation_request_id, chain_id) REFERENCES tx_requests (id, chain_id),
@@ -174,29 +129,28 @@ CREATE TABLE tx_requests (
     CHECK (num_nonnulls(append_creation_request_id, append_creation_block, append_creation_hash,
                         append_client_dataset_id, append_payer, append_payee) =
         CASE WHEN caller_module = 'client' AND expected_dataset_id IS NOT NULL THEN 6 ELSE 0 END),
-    CHECK ((caller_module = 'proving') = (caller_scope <> '') AND
-           (caller_module = 'proving') = (expected_entry_count = 0)),
+    CHECK ((caller_module = 'proving') = (expected_entry_count = 0)),
     CHECK ((state IN ('confirmed', 'reverted', 'canceled')) = (receipt_block_hash IS NOT NULL)),
     CHECK (state <> 'stopped' OR sender_nonce IS NULL),
-    CHECK ((state = 'confirmed') = (inclusion_revision IS NOT NULL)),
-    CHECK (receipt_block_hash IS NULL OR validated_branch IS NOT NULL)
+    CHECK (num_nonnulls(receipt_block_hash, receipt_block_number, validated_branch) IN (0, 3)),
+    CHECK (num_nonnulls(receipt_dataset_id, receipt_first_piece_id) =
+        CASE WHEN caller_module = 'client' AND state = 'confirmed' THEN 2 ELSE 0 END),
+    CHECK (receipt_first_piece_id + expected_entry_count - 1 <= 18446744073709551615::numeric)
 );
-ALTER TABLE client_admissions ADD FOREIGN KEY (transaction_request_id, chain_id)
+ALTER TABLE client_admissions ADD FOREIGN KEY (id, chain_id)
     REFERENCES tx_requests (id, chain_id) DEFERRABLE INITIALLY DEFERRED;
 
 
 CREATE UNIQUE INDEX sender_nonce_assignments
     ON tx_requests (chain_id, sender, sender_nonce) WHERE sender_nonce IS NOT NULL;
 CREATE INDEX due_transactions ON tx_requests (claim_at, created_at, id)
-    WHERE format = 1 AND claim_at IS NOT NULL;
+    WHERE claim_at IS NOT NULL;
 CREATE INDEX due_unsettled ON tx_requests (claim_at)
-    WHERE format = 1 AND claim_at IS NOT NULL AND receipt_block_hash IS NULL;
+    WHERE claim_at IS NOT NULL AND receipt_block_hash IS NULL;
 CREATE INDEX tx_receipt_revalidation ON tx_requests (chain_id, validated_branch)
-    WHERE format = 1 AND receipt_block_hash IS NOT NULL AND lease_until IS NULL;
-CREATE INDEX tx_client_application_due ON tx_requests (apply_due_at, caller_operation_id)
-    WHERE caller_module = 'client' AND apply_due_at IS NOT NULL;
-CREATE INDEX tx_proof_application_due ON tx_requests (wake_key, apply_due_at, id)
-    WHERE caller_module = 'proving' AND apply_due_at IS NOT NULL;
+    WHERE receipt_block_hash IS NOT NULL AND lease_until IS NULL;
+CREATE INDEX tx_proof_unresolved ON tx_requests (wake_key, (CASE WHEN receipt_block_hash IS NULL THEN 0 ELSE validated_branch END))
+    WHERE caller_module = 'proving' AND state <> 'stopped';
 
 CREATE TABLE tx_attempts (
     request_id uuid NOT NULL,
@@ -222,37 +176,35 @@ CREATE TABLE tx_fwss_nonce_claims (
     UNIQUE (owner_module, operation_id, role)
 );
 
-CREATE TABLE tx_receipts (
-    request_id uuid NOT NULL,
-    attempt_number integer NOT NULL,
-    block_hash text NOT NULL,
-    block_number uint64 NOT NULL,
-    success boolean NOT NULL,
-    dataset_id uint64,
-    piece_ids uint64[] NOT NULL CHECK (array_position(piece_ids, NULL) IS NULL),
-    raw bytea,
-    PRIMARY KEY (request_id, block_hash),
-    FOREIGN KEY (request_id, attempt_number) REFERENCES tx_attempts (request_id, attempt_number),
-    CONSTRAINT receipts_outcome_ids_check CHECK (
-        (dataset_id IS NOT NULL) = (cardinality(piece_ids) > 0) AND (success OR dataset_id IS NULL)
-    )
-);
+-- Use current transaction outcomes. A provisional failure stops new repair work
+-- only while its receipt applies; this read does not authorize removal.
+CREATE VIEW client_protection_demand AS
+SELECT a.id AS admission_id, e.piece_cid, d.required_profile
+FROM client_entries e
+JOIN client_admissions a ON a.id = e.admission_id
+JOIN client_datasets d ON d.id = a.client_dataset_ref
+JOIN tx_requests t ON t.id = a.id
+JOIN chain_reconciliation_basis b ON b.chain_id = t.chain_id
+WHERE t.state <> 'stopped' AND NOT (t.state IN ('reverted', 'canceled') AND t.validated_branch = b.branch);
 
-ALTER TABLE tx_requests ADD FOREIGN KEY (id, receipt_block_hash)
-    REFERENCES tx_receipts (request_id, block_hash);
-
--- Authority for an applied membership comes only from the current Tx outcome.
+-- A single receipt owns the ordered assignment and its block. No copy of
+-- either is applied on the Client side.
 CREATE VIEW client_applicable_inclusions AS
-SELECT i.*, t.append_creation_request_id, t.append_creation_block, t.append_creation_hash
-FROM client_inclusions i
-JOIN client_admissions a ON a.id = i.admission_id AND a.current_inclusion_revision = i.inclusion_revision
-JOIN tx_requests t ON t.id = a.transaction_request_id AND t.inclusion_revision = i.inclusion_revision
-JOIN chain_reconciliation_basis b ON b.chain_id = i.chain_id AND b.branch = t.validated_branch;
+SELECT a.id AS admission_id, t.chain_id, t.receipt_dataset_id AS dataset_id,
+       t.receipt_block_hash AS block_hash, t.receipt_block_number AS block_number,
+       attempt.signed_hash AS transaction_hash, t.receipt_first_piece_id AS first_piece_id,
+       numrange(t.receipt_first_piece_id, t.receipt_first_piece_id + t.expected_entry_count, '[)') AS piece_range,
+       t.append_creation_request_id, t.append_creation_block, t.append_creation_hash
+FROM client_admissions a
+JOIN tx_requests t ON t.id = a.id
+JOIN chain_reconciliation_basis b ON b.chain_id = t.chain_id AND b.branch = t.validated_branch
+JOIN tx_attempts attempt ON attempt.request_id = t.id AND attempt.attempt_number = 1
+WHERE t.caller_module = 'client' AND t.state = 'confirmed';
 
 CREATE VIEW client_dataset_creations AS
 SELECT a.client_dataset_ref AS id, i.chain_id, i.dataset_id, i.block_number AS creation_block,
-       i.block_hash AS creation_hash, i.transaction_hash AS creation_tx, i.inclusion_revision,
-       a.transaction_request_id AS creation_request_id
+       i.block_hash AS creation_hash, i.transaction_hash AS creation_tx,
+       a.id AS creation_request_id
 FROM client_admissions a JOIN client_applicable_inclusions i ON i.admission_id = a.id
 WHERE a.create_nonce IS NOT NULL;
 
@@ -271,23 +223,16 @@ CREATE TABLE proof_actions (
     id uuid PRIMARY KEY,
     dataset_id uuid NOT NULL,
     chain_id bigint NOT NULL,
-    semantic_key text NOT NULL,
     verifier_dataset_id uint64 NOT NULL CHECK (verifier_dataset_id > 0),
-    creation_inclusion_revision bigint NOT NULL CHECK (creation_inclusion_revision > 0),
     creation_block_number uint64 NOT NULL,
     creation_block_hash text NOT NULL,
     creation_tx_hash text NOT NULL,
     expected bytea NOT NULL,
     is_proof boolean NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    resolved_at timestamptz,
-    awaiting_outcome boolean NOT NULL DEFAULT true,
-    applied_revision bigint NOT NULL DEFAULT 0 CHECK (applied_revision >= 0),
     FOREIGN KEY (dataset_id, chain_id) REFERENCES client_datasets (id, chain_id),
     FOREIGN KEY (id, chain_id) REFERENCES tx_requests (id, chain_id) DEFERRABLE INITIALLY DEFERRED
 );
-CREATE UNIQUE INDEX proof_one_open_action ON proof_actions (dataset_id) WHERE resolved_at IS NULL;
-CREATE INDEX proof_outstanding_actions ON proof_actions (dataset_id) WHERE awaiting_outcome;
 CREATE INDEX proof_by_dataset ON proof_actions (dataset_id, created_at DESC, id) WHERE is_proof;
 
 CREATE TABLE schema_version (

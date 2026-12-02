@@ -26,18 +26,16 @@ var (
 // Storage coordinates shared protection and verifies the exact staged sources
 // in the Client acceptance transaction.
 type Storage interface {
-	LockProtection(context.Context, pgx.Tx, []string, string) error
-	WakeProtection(context.Context, pgx.Tx, []string, string) error
+	ScheduleProtection(context.Context, pgx.Tx, []string, string) error
 	AcceptStagedSources(context.Context, pgx.Tx, []storage.StagedSource, time.Time) error
 }
 
 type Store struct {
-	pool         *pgxpool.Pool
-	q            *admission.Queries
-	transactions *txmanager.Store
-	storage      Storage
+	pool              *pgxpool.Pool
+	q                 *admission.Queries
+	transactions      *txmanager.Store
+	storage           Storage
 	registerProofWork func(context.Context, pgx.Tx, pgtype.UUID, int64) error
-	wakeProofWork     func(context.Context, pgx.Tx, pgtype.UUID) error
 }
 
 func NewStore(pool *pgxpool.Pool, transactions *txmanager.Store, backend Storage) *Store {
@@ -53,12 +51,6 @@ func (s *Store) WithProofWorkRegister(register func(context.Context, pgx.Tx, pgt
 	return s
 }
 
-// WithProofWorkWake installs the dataset wake callback before serving.
-func (s *Store) WithProofWorkWake(wake func(context.Context, pgx.Tx, pgtype.UUID) error) *Store {
-	s.wakeProofWork = wake
-	return s
-}
-
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
 }
@@ -71,10 +63,9 @@ type UploadConstraints struct {
 }
 
 type Upload struct {
-	ID, Client    string
-	ProviderID    ProviderID
-	ProviderScope string
-	Constraints   UploadConstraints
+	ID, Client  string
+	ProviderID  ProviderID
+	Constraints UploadConstraints
 }
 
 // Deployment identifies a client-facing FWSS authorization namespace.
@@ -118,7 +109,7 @@ func (s *Store) RequiredDeployments(ctx context.Context) ([]RequiredDeployment, 
 }
 
 func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deployment, client string, providerID ProviderID,
-	providerScope string, constraints UploadConstraints) (Upload, error) {
+	constraints UploadConstraints) (Upload, error) {
 	deployment, err := deployment.normalize()
 	if err != nil {
 		return Upload{}, err
@@ -129,8 +120,8 @@ func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deploymen
 	if constraints.Size != nil && *constraints.Size > constraints.MaxSize {
 		return Upload{}, fmt.Errorf("%w: piece exceeds upload size limit", ErrInvalid)
 	}
-	if client == "" || providerID == "" || providerScope == "" {
-		return Upload{}, fmt.Errorf("%w: client, provider and provider scope are required", ErrInvalid)
+	if client == "" || providerID == "" {
+		return Upload{}, fmt.Errorf("%w: client and provider are required", ErrInvalid)
 	}
 	var size pgtype.Int8
 	if constraints.Size != nil {
@@ -141,7 +132,7 @@ func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deploymen
 	}
 	row, err := s.q.CreateUpload(ctx, admission.CreateUploadParams{
 		Client: client, ChainID: deployment.ChainID, Fwss: deployment.FWSS,
-		ProviderID: string(providerID), ProviderScope: providerScope,
+		ProviderID:       string(providerID),
 		CreationDeadline: timestamp(constraints.CreationDeadline), MaxSize: constraints.MaxSize,
 		PieceCid: constraints.PieceCID, PieceSize: size,
 	})
@@ -169,7 +160,7 @@ func (s *Store) GetDeploymentUpload(ctx context.Context, deployment Deployment, 
 
 func readUpload(row admission.ClientUpload) Upload {
 	upload := Upload{
-		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID), ProviderScope: row.ProviderScope,
+		ID: row.ID.String(), Client: row.Client, ProviderID: ProviderID(row.ProviderID),
 		Constraints: UploadConstraints{PieceCID: row.PieceCid.String, CreationDeadline: row.CreationDeadline.Time, MaxSize: row.MaxSize},
 	}
 	if row.PieceSize.Valid {

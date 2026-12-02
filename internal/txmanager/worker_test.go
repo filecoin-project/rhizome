@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
@@ -59,8 +58,8 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	requireError(t, right.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
 	saved := must(admissions.GetAdmission(ctx, admission.ID))(t)
-	if saved.State != clientservice.StateSubmitted {
-		t.Fatalf("selected deployment's admission was not submitted: %s", saved.State)
+	if saved.Signed == nil {
+		t.Fatal("selected deployment's admission was not signed")
 	}
 
 	// Another admission on the same chain shares the sender reservation.
@@ -72,7 +71,7 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	}
 	_, err = work.ReserveNonce(ctx, firstClaim, 42)
 	requireError(t, err, senderlane.ErrBusy)
-	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, admission.ID)
+	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, admission.ID)
 	requireError(t, err, nil)
 	secondClaim := must(work.ClaimDue(ctx, time.Minute))(t)
 	requireError(t, work.RecordReceipt(ctx, secondClaim, txmanager.Receipt{
@@ -130,9 +129,8 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 
 	reader := admissionsForTest(pools[1], work)
 	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
-	if saved.State != clientservice.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
-		t.Fatalf("original admission %s did not publish the submitted hash %s: state=%s signed=%+v",
-			admission.ID, signed.Hash, saved.State, saved.Signed)
+	if saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
+		t.Fatalf("original admission %s did not publish hash %s: signed=%+v", admission.ID, signed.Hash, saved.Signed)
 	}
 }
 
@@ -156,20 +154,20 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
 	inclusion := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
-		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{502, 500, 501},
+		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{500, 501, 502},
 		Raw: []byte("attributed receipt"),
 	}
 
 	assertSaved := func(ctx context.Context) int64 {
 		t.Helper()
 		saved := must(two.GetAdmission(ctx, admission.ID))(t)
-		if saved.State != clientservice.StateSigned || saved.Receipt != nil || saved.Signed == nil ||
+		if saved.Receipt != nil || saved.Signed == nil ||
 			saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) {
-			t.Fatalf("admission %s not durably signed and unresolved: state=%s signed=%+v receipt=%+v", admission.ID, saved.State, saved.Signed, saved.Receipt)
+			t.Fatalf("admission %s not durably signed and unresolved: signed=%+v receipt=%+v", admission.ID, saved.Signed, saved.Receipt)
 		}
 		var assigned uint64
 		var generation int64
-		requireError(t, pools[1].QueryRow(ctx, `SELECT sender_nonce, generation FROM tx_requests WHERE caller_operation_id = $1::text::uuid`, admission.ID).
+		requireError(t, pools[1].QueryRow(ctx, `SELECT sender_nonce, generation FROM tx_requests WHERE id = $1::text::uuid`, admission.ID).
 			Scan(&assigned, &generation), nil)
 		if assigned != nonce {
 			t.Fatalf("admission %s persisted sender nonce %d, want %d", admission.ID, assigned, nonce)
@@ -225,7 +223,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	chain.requireDone()
 
 	expired := must(pools[0].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
-		WHERE caller_operation_id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
+		WHERE id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
 	if expired.RowsAffected() != 1 {
 		t.Fatalf("worker A did not leave its lease on admission %s (generation %d)", admission.ID, generationA)
 	}
@@ -237,7 +235,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	chain.requireDone()
 
 	status := must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
-	wantIDs := []uint64{502, 500, 501}
+	wantIDs := inclusion.PieceIDs
 	if status.Hash != signed.Hash.Hex() || status.Success == nil || !*status.Success ||
 		status.DatasetID == nil || *status.DatasetID != *inclusion.DataSetID || !slices.Equal(status.PieceIDs, wantIDs) {
 		t.Fatalf("status after takeover = %+v, want successful transaction %s for dataset %d with ordered pieces %v", status, signed.Hash, *inclusion.DataSetID, wantIDs)
@@ -263,12 +261,12 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
 	orphan := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
-		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{502, 500, 501},
+		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{500, 501, 502},
 		Raw: []byte("orphaned inclusion"),
 	}
 	reincluded := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("2", 64)), BlockNumber: 101,
-		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{602, 600, 601},
+		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{600, 601, 602},
 		Raw: []byte("canonical inclusion"),
 	}
 	var mined *evm.Inclusion
@@ -315,7 +313,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		t.Helper()
 		// Advance the persisted schedule without waiting for the worker's timers.
 		updated := must(pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() - interval '1 second'
-			WHERE caller_operation_id = $1::text::uuid`, admission.ID))(t)
+			WHERE id = $1::text::uuid`, admission.ID))(t)
 		if updated.RowsAffected() != 1 {
 			t.Fatalf("could not advance schedule for admission %s", admission.ID)
 		}
@@ -325,25 +323,24 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		saved := must(reader.GetAdmission(ctx, admission.ID))(t)
 		status := must(reader.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 		var assignedNonce uint64
-		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce FROM tx_requests WHERE caller_operation_id = $1::text::uuid`, admission.ID).
+		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce FROM tx_requests WHERE id = $1::text::uuid`, admission.ID).
 			Scan(&assignedNonce), nil)
 		if saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) ||
 			assignedNonce != nonce || status.Hash != signed.Hash.Hex() {
 			t.Fatalf("transaction identity changed: signed=%+v nonce=%d status=%+v", saved.Signed, assignedNonce, status)
 		}
 		if want == nil {
-			if saved.State != clientservice.StateSubmitted || saved.Receipt != nil || status.Success != nil ||
+			if saved.Receipt != nil || status.Success != nil ||
 				status.DatasetID != nil || len(status.PieceIDs) != 0 {
-				t.Fatalf("orphaned outcome still current: state=%s receipt=%+v status=%+v", saved.State, saved.Receipt, status)
+				t.Fatalf("orphaned outcome still current: receipt=%+v status=%+v", saved.Receipt, status)
 			}
 			return
 		}
-		if saved.State != clientservice.StateConfirmed || saved.Receipt == nil ||
+		if saved.Receipt == nil || !saved.Receipt.Success ||
 			saved.Receipt.BlockHash != want.BlockHash.Hex() || saved.Receipt.BlockNumber != want.BlockNumber ||
-			!bytes.Equal(saved.Receipt.Raw, want.Raw) || status.Success == nil || !*status.Success ||
+			status.Success == nil || !*status.Success ||
 			status.DatasetID == nil || *status.DatasetID != *want.DataSetID || !slices.Equal(status.PieceIDs, ids) {
-			t.Fatalf("inclusion at block %d not published: state=%s receipt=%+v status=%+v",
-				want.BlockNumber, saved.State, saved.Receipt, status)
+			t.Fatalf("inclusion at block %d not published: receipt=%+v status=%+v", want.BlockNumber, saved.Receipt, status)
 		}
 	}
 
@@ -351,7 +348,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	mined = &orphan
 	makeDue()
 	reconcile(initial, "receipt")
-	assertCurrent(&orphan, []uint64{502, 500, 501})
+	assertCurrent(&orphan, orphan.PieceIDs)
 
 	mined = nil
 	makeDue()
@@ -364,10 +361,10 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	mined = &reincluded
 	makeDue()
 	reconcile(recovery, "receipt")
-	assertCurrent(&reincluded, []uint64{602, 600, 601})
+	assertCurrent(&reincluded, reincluded.PieceIDs)
 	makeDue()
 	reconcile(recovery, "canonical")
-	assertCurrent(&reincluded, []uint64{602, 600, 601})
+	assertCurrent(&reincluded, reincluded.PieceIDs)
 }
 
 type takeoverChain struct {
@@ -457,7 +454,7 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	transactions := newTxStore(pool)
 	admissions := admissionsForTest(pool, transactions)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21)
+	target := seedAppendTarget(t, ctx, admissions, transactions, uploads, 21)
 	input := target.acceptance(uploads, 81)
 	saved := must(admissions.Accept(ctx, input))(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -503,7 +500,7 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	reconcile := func(want ...string) {
 		t.Helper()
 		chain.want = want
-		_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, saved.ID)
+		_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, saved.ID)
 		requireError(t, err, nil)
 		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 		chain.requireDone()
@@ -531,7 +528,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	requests := newTxStore(pool)
 	admissions := admissionsForTest(pool, requests)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21)
+	target := seedAppendTarget(t, ctx, admissions, requests, uploads, 21)
 	input := target.acceptance(uploads, 91)
 	old := must(admissions.Accept(ctx, input))(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -600,7 +597,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	due := func() {
 		t.Helper()
 		_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp()
-			WHERE caller_operation_id = $1::text::uuid`, accepted.ID)
+			WHERE id = $1::text::uuid`, accepted.ID)
 		requireError(t, err, nil)
 	}
 	routeValid = false

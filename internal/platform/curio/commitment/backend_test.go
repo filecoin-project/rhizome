@@ -25,11 +25,12 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 	ctx := t.Context()
-	const dataset, createNonce, addNonce, createHeight = 42, 103, 204, 12
+	const dataset, addNonce, createHeight = registrationDataset, 103, registrationHeight
 	createHash := common.HexToHash("0x42b")
 	addOriginal := common.HexToHash("0x42c")
 	type post struct {
@@ -61,7 +62,7 @@ func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 	t.Cleanup(provider.Close)
 	cfg := Config{ServiceURL: provider.URL, ChainID: uintBig(31415926), Verifier: common.HexToAddress("0x99"),
 		FWSS: common.HexToAddress("0x88"), Payer: common.HexToAddress("0x11"), Payee: common.HexToAddress("0x22")}
-	chain := &fixtureChain{cfg: cfg, head: createHeight + 1, dataset: dataset, clientID: createNonce, createHash: createHash, createHeight: createHeight}
+	chain := &fixtureChain{cfg: cfg, head: createHeight + 1, dataset: dataset, clientID: registrationClientID, createHash: createHash, createHeight: createHeight}
 	server := rpc.NewServer()
 	t.Cleanup(server.Stop)
 	must(t, server.RegisterName("eth", chain))
@@ -74,7 +75,7 @@ func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 	t.Cleanup(client.Close)
 
 	created := &Inclusion{TxHash: createHash, BlockHash: fixtureBlockHash(createHeight), BlockNumber: createHeight,
-		DataSetID: dataset, ClientDataSetID: createNonce, Success: true, Finalized: true}
+		DataSetID: dataset, ClientDataSetID: registrationClientID, Success: true, Finalized: true}
 	pieceA, rawA := fixturePiece(0x10)
 	pieceB, rawB := fixturePiece(0x20)
 	ordered := []string{pieceA, pieceB}
@@ -82,17 +83,19 @@ func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 		t.Fatalf("append was prepared before creation crossed configured depth: %v", err)
 	}
 	chain.mu.Lock()
-	chain.head, chain.clientID = createHeight+2, createNonce+1
+	chain.head, chain.clientID = createHeight+2, uint256.FromUint64(addNonce)
 	chain.mu.Unlock()
 	if _, err := client.PrepareAdd(ctx, created, addNonce, ordered); err == nil || errors.Is(err, ErrDatasetCreationLost) {
 		t.Fatalf("mismatched client dataset ID did not fail as a binding error: %v", err)
 	}
 	chain.mu.Lock()
-	chain.clientID = createNonce
+	chain.clientID = registrationClientID
 	chain.mu.Unlock()
 	appendOp, err := client.PrepareAdd(ctx, created, addNonce, ordered)
 	must(t, err)
-	if signer.add.Payer != cfg.Payer || (*big.Int)(signer.add.DataSetID).Uint64() != dataset || (*big.Int)(signer.add.ClientDataSetID).Uint64() != createNonce || (*big.Int)(signer.add.Nonce).Uint64() != addNonce || len(signer.add.PieceData) != 2 || !bytes.Equal(signer.add.PieceData[0], rawA) || !bytes.Equal(signer.add.PieceData[1], rawB) {
+	if signer.add.Payer != cfg.Payer || (*big.Int)(signer.add.DataSetID).Cmp(uintBig(dataset)) != 0 ||
+		(*big.Int)(signer.add.ClientDataSetID).Cmp(registrationClientID.Big()) != 0 || (*big.Int)(signer.add.Nonce).Cmp(uintBig(addNonce)) != 0 ||
+		len(signer.add.PieceData) != 2 || !bytes.Equal(signer.add.PieceData[0], rawA) || !bytes.Equal(signer.add.PieceData[1], rawB) {
 		t.Fatalf("wrong typed append intent: %+v", signer.add)
 	}
 	serialized, err := json.Marshal(appendOp)
@@ -140,10 +143,10 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 	terminal := fmt.Sprintf(`{"txHash":%q,"txStatus":"failed","dataSetId":42,"pieceCount":2,"addMessageOk":false,"piecesAdded":false}`, original.Hex())
 	revert := fmt.Sprintf(`{"txHash":%q,"confirmedTxHash":%q,"txStatus":"confirmed","dataSetId":42,"pieceCount":2,"addMessageOk":false,"piecesAdded":false}`, original.Hex(), replacement.Hex())
 	stale := fmt.Sprintf(`{"txHash":%q,"confirmedTxHash":%q,"dataSetId":42,"pieceCount":2,"addMessageOk":true,"piecesAdded":true,`, original.Hex(), replacement.Hex())
-	op := Operation{DataSetID: 42, ClientDataSetID: 103, Nonce: 104, PieceCount: 2, Body: []byte("{}")}
+	op := Operation{DataSetID: 42, ClientDataSetID: registrationClientID, Nonce: 104, PieceCount: 2, Body: []byte("{}")}
 	creation := &Inclusion{TxHash: common.HexToHash("0x42d"), BlockHash: fixtureBlockHash(creationHeight),
 		BlockNumber: creationHeight, DataSetID: op.DataSetID, ClientDataSetID: op.ClientDataSetID, Success: true, Finalized: true}
-	prior := &Inclusion{TxHash: replacement, DataSetID: 42, ClientDataSetID: 103, PieceIDs: []uint64{0, 1}, Success: true,
+	prior := &Inclusion{TxHash: replacement, DataSetID: 42, ClientDataSetID: registrationClientID, PieceIDs: []uint64{0, 1}, Success: true,
 		BlockNumber: height, BlockHash: fixtureBlockHash(height)}
 	priorOriginal := *prior
 	priorOriginal.TxHash = original
@@ -182,7 +185,7 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 		{name: "duplicate assigned ID", body: strings.Replace(valid, "[0,1]", "[1,1]", 1), wantProblem: true},
 		{name: "null is not piece zero", body: strings.Replace(valid, "[0,1]", "[null,1]", 1), wantProblem: true},
 		{name: "max IDs", body: strings.Replace(valid, "[0,1]", "[18446744073709551614,18446744073709551615]", 1),
-			want: Observation{Inclusion: &Inclusion{TxHash: replacement, DataSetID: 42, ClientDataSetID: 103, PieceIDs: []uint64{math.MaxUint64 - 1, math.MaxUint64}, Success: true}}},
+			want: Observation{Inclusion: &Inclusion{TxHash: replacement, DataSetID: 42, ClientDataSetID: registrationClientID, PieceIDs: []uint64{math.MaxUint64 - 1, math.MaxUint64}, Success: true}}},
 		{name: "no ID overflow", body: strings.Replace(valid, "[0,1]", "[18446744073709551615,0]", 1), wantProblem: true},
 		{name: "status must be one 200 body", body: valid + `{}`, wantProblem: true},
 		{name: "pending even with stale fields", body: strings.Replace(valid, `"confirmed"`, `"pending"`, 1), previous: prior},
@@ -264,14 +267,14 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 
 func TestSubmitRequiresCreatedLocationForExactStatusRoute(t *testing.T) {
 	hash := common.HexToHash("0xc42")
-	op := Operation{DataSetID: 42, ClientDataSetID: 103, Nonce: 104, PieceCount: 1, Body: []byte("{}")}
+	op := Operation{DataSetID: 42, Nonce: 104, PieceCount: 1, Body: []byte("{}")}
 	created := &Inclusion{TxHash: common.HexToHash("0xc41"), BlockHash: fixtureBlockHash(12), BlockNumber: 12,
-		DataSetID: 42, ClientDataSetID: 103, Success: true, Finalized: true}
+		DataSetID: 42, Success: true, Finalized: true}
 	cfg := Config{Verifier: common.HexToAddress("0x99"), FWSS: common.HexToAddress("0x88"),
 		Payer: common.HexToAddress("0x11"), Payee: common.HexToAddress("0x22"), Depth: 2}
 	server := rpc.NewServer()
 	t.Cleanup(server.Stop)
-	must(t, server.RegisterName("eth", &fixtureChain{cfg: cfg, head: 14, dataset: 42, clientID: 103, createHeight: 12, createHash: created.TxHash}))
+	must(t, server.RegisterName("eth", &fixtureChain{cfg: cfg, head: 14, dataset: 42, createHeight: 12, createHash: created.TxHash}))
 	chain := rpc.DialInProc(server)
 	t.Cleanup(chain.Close)
 	for _, tc := range []struct {
@@ -341,14 +344,15 @@ func fixtureSignature() []byte {
 }
 
 type fixtureChain struct {
-	mu                              sync.Mutex
-	cfg                             Config
-	head, orphan, dataset, clientID uint64
-	missing                         uint64
-	createHash                      common.Hash
-	createHeight                    uint64
-	reverted                        bool
-	listenerErr                     error
+	mu                    sync.Mutex
+	cfg                   Config
+	head, orphan, dataset uint64
+	clientID              uint256.Int
+	missing               uint64
+	createHash            common.Hash
+	createHeight          uint64
+	reverted              bool
+	listenerErr           error
 }
 
 func (s *fixtureChain) ChainId() string { return hexutil.EncodeBig(s.cfg.ChainID) }
@@ -405,7 +409,7 @@ func (s *fixtureChain) Call(call struct {
 		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
 			PdpRailId: uintBig(1), CacheMissRailId: zero, CdnRailId: zero,
 			Payer: s.cfg.Payer, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Payee,
-			CommissionBps: zero, ClientDataSetId: uintBig(s.clientID), PdpEndEpoch: zero, ProviderId: uintBig(1),
+			CommissionBps: zero, ClientDataSetId: s.clientID.Big(), PdpEndEpoch: zero, ProviderId: uintBig(1),
 			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: uintBig(s.dataset),
 		})
 	default:

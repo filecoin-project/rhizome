@@ -12,7 +12,6 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
@@ -72,20 +71,18 @@ type Call struct {
 	GasLimit uint64
 }
 
-// Action can be planned against canonical state or restored from a retained
-// semantic key, its persisted preconditions and its exact call.
+// Action can be planned against canonical state or restored from persisted
+// preconditions and the exact call retained by Txmanager.
 type Action struct {
 	state expected
 	call  Call
 }
 
-func (a *Action) Kind() Kind       { return a.state.Kind }
-func (a *Action) Dataset() uint64  { return a.state.Dataset }
-func (a *Action) Key() common.Hash { return a.state.key() }
-func (a *Action) Call() Call       { return a.call }
+func (a *Action) Kind() Kind      { return a.state.Kind }
+func (a *Action) Dataset() uint64 { return a.state.Dataset }
+func (a *Action) Call() Call      { return a.call }
 
-// PersistedState encodes the preconditions and call fingerprint, but not the
-// exact call or the semantic key under which the caller retains this attempt.
+// PersistedState encodes the preconditions separately from the exact call.
 func (a *Action) PersistedState() ([]byte, error) {
 	return json.Marshal(&a.state)
 }
@@ -195,7 +192,6 @@ func (a *Adapter) state(ctx context.Context, view evm.View, dataset uint64) (dat
 }
 
 type expected struct {
-	Version       uint8
 	Kind          Kind
 	Dataset       uint64
 	Schedule      schedule
@@ -204,40 +200,10 @@ type expected struct {
 	NextDeadline  uint64      `json:",omitempty"` // zero: first deadline is inclusion + period
 	Seed          common.Hash `json:",omitzero"`
 	Targets       []target    `json:",omitempty"`
-	CallHash      common.Hash
 }
 
-func (e *expected) key() common.Hash {
-	// A transition is identified by its intended period boundary, not by a
-	// newly picked challenge or the volatile planning block. For a proof the
-	// ordered targets and seed distinguish a replaced round on a fork.
-	type identity struct {
-		Version    uint8
-		Kind       Kind
-		Dataset    uint64
-		Activation uint64
-		Deadline   uint64
-		Challenge  uint64      `json:",omitempty"`
-		Range      uint64      `json:",omitempty"`
-		Seed       common.Hash `json:",omitzero"`
-		Targets    []target    `json:",omitempty"`
-	}
-	i := identity{Version: e.Version, Kind: e.Kind, Dataset: e.Dataset, Activation: e.Schedule.Activation, Deadline: e.NextDeadline}
-	if e.Kind == Prove {
-		i.Deadline, i.Challenge, i.Range = e.Schedule.Deadline, e.Schedule.Challenge, e.Schedule.Range
-		i.Seed, i.Targets = e.Seed, e.Targets
-	}
-	encoded, _ := json.Marshal(i) // fixed fields only; no user-provided marshalers
-	return crypto.Keccak256Hash([]byte("rhizome:pdp:action:"), encoded)
-}
-
-func callHash(calldata []byte, value uint256.Int) common.Hash {
-	return crypto.Keccak256Hash(value[:], calldata)
-}
-
-// RestoreAction authenticates the retained call against the preconditions and
-// the semantic key from the attempt's durable identity.
-func RestoreAction(key common.Hash, state []byte, call Call) (*Action, error) {
+// RestoreAction pairs the saved preconditions with Txmanager's retained call.
+func RestoreAction(state []byte, call Call) (*Action, error) {
 	var e expected
 	if err := json.Unmarshal(state, &e); err != nil {
 		return nil, fmt.Errorf("decode proving action state: %w", err)
@@ -258,9 +224,9 @@ func RestoreAction(key common.Hash, state []byte, call Call) (*Action, error) {
 	}
 	var dataset [32]byte
 	binary.BigEndian.PutUint64(dataset[24:], e.Dataset)
-	if e.Version != 1 || e.Dataset == 0 || len(call.Data) < 4+len(dataset) || !bytes.HasPrefix(call.Data, contractevents.PDPABI.Methods[method].ID) ||
-		!bytes.Equal(call.Data[4:36], dataset[:]) || e.CallHash != callHash(call.Data, call.Value) || e.key() != key {
-		return nil, errors.New("invalid persisted proving action identity")
+	if e.Dataset == 0 || len(call.Data) < 4+len(dataset) || !bytes.HasPrefix(call.Data, contractevents.PDPABI.Methods[method].ID) ||
+		!bytes.Equal(call.Data[4:36], dataset[:]) {
+		return nil, errors.New("retained proving call does not match the action kind and dataset")
 	}
 	return &Action{state: e, call: call}, nil
 }
@@ -299,7 +265,7 @@ func (a *Adapter) Plan(ctx context.Context, incarnation clientservice.DatasetInc
 		return plan, err
 	}
 
-	e := expected{Version: 1, Dataset: dataset, Schedule: s.schedule, WasProven: s.proven}
+	e := expected{Dataset: dataset, Schedule: s.schedule, WasProven: s.proven}
 	if kind == Prove {
 		plan.Action, err = a.planProof(ctx, s, e, source)
 		return plan, err
@@ -331,7 +297,6 @@ func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm
 		return nil, err
 	}
 	e.Kind = kind
-	e.CallHash = callHash(calldata, value)
 	return &Action{state: e, call: Call{Data: calldata, Value: value, GasLimit: gas}}, nil
 }
 

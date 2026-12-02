@@ -21,6 +21,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const maxCalldata = 64<<10 - 128 - 3 // FEVM envelope, signature, and CBOR string header
@@ -84,19 +85,20 @@ func (c *Client) Close() {
 // Operation freezes the exact AddPieces request and its expected status
 // identity. Persist it before allowing the request to escape.
 type Operation struct {
-	DataSetID, ClientDataSetID, Nonce uint64
-	PieceCount                        int
-	Body                              []byte
+	DataSetID, Nonce uint64
+	ClientDataSetID uint256.Int
+	PieceCount      int
+	Body            []byte
 }
 
 // Inclusion is a successful Curio outcome with a canonical block reference.
 // A registered dataset's creation also has the required confirmation depth.
 type Inclusion struct {
-	TxHash, BlockHash          common.Hash
-	BlockNumber                uint64
-	DataSetID, ClientDataSetID uint64
-	PieceIDs                   []uint64
-	Success, Finalized         bool
+	TxHash, BlockHash      common.Hash
+	BlockNumber, DataSetID uint64
+	ClientDataSetID       uint256.Int
+	PieceIDs              []uint64
+	Success, Finalized    bool
 }
 
 type Observation struct {
@@ -106,7 +108,7 @@ type Observation struct {
 }
 
 func (i *Inclusion) isRegisteredCreation() bool {
-	return i != nil && i.Success && i.Finalized && i.DataSetID != 0 && i.ClientDataSetID != 0 &&
+	return i != nil && i.Success && i.Finalized && i.DataSetID != 0 &&
 		len(i.PieceIDs) == 0 && i.TxHash != (common.Hash{}) && i.BlockHash != (common.Hash{})
 }
 
@@ -120,7 +122,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	if !dataset.isRegisteredCreation() {
 		return Operation{}, ErrDatasetNotReady
 	}
-	if nonce == 0 || nonce == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {
+	if nonce == 0 || uint256.FromUint64(nonce) == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {
 		return Operation{}, errors.New("backend append needs a distinct nonzero nonce and a bounded, nonempty piece list")
 	}
 	if err := c.checkCreation(ctx, dataset); err != nil {
@@ -147,7 +149,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	sig, err := c.signer.SignAddPieces(ctx, signerwire.AddPieces{
 		Payer:           c.cfg.Payer,
 		DataSetID:       (*hexutil.Big)(uintBig(dataset.DataSetID)),
-		ClientDataSetID: (*hexutil.Big)(uintBig(dataset.ClientDataSetID)),
+		ClientDataSetID: (*hexutil.Big)(dataset.ClientDataSetID.Big()),
 		Nonce:           (*hexutil.Big)(nonceBig),
 		PieceData:       pieceData,
 	})

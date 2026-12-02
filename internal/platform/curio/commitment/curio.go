@@ -13,13 +13,14 @@ import (
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const dataSetsPath = "/pdp/data-sets"
 
 func (op Operation) valid() bool {
 	return op.Nonce != 0 && len(op.Body) != 0 &&
-		op.DataSetID != 0 && op.ClientDataSetID != 0 && op.Nonce != op.ClientDataSetID &&
+		op.DataSetID != 0 && uint256.FromUint64(op.Nonce) != op.ClientDataSetID &&
 		op.PieceCount > 0 && op.PieceCount <= maxCalldata/128
 }
 

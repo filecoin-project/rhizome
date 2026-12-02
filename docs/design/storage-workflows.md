@@ -36,14 +36,14 @@ sequenceDiagram
     Note over SM: Query demand and plan the deficit for the locked CID and profile
     par Client-facing commitment
         TM->>TM: Sign, submit, reconcile client-facing transaction
-        TM-->>CS: Publish current outcome and wake admission
+        TM-->>CS: Publish current outcome
         C->>Chain: Wait for returned transaction hash
         alt Client-facing inclusion
             Chain-->>C: Successful receipt and assigned IDs
             Note over C: SDK storage success
-            Note over CS: Install membership; normal protection is unchanged
-        else Definitive admission failure
-            Note over CS: Apply failure and wake affected planning keys
+            Note over CS: Read exact membership; normal protection is unchanged
+        else Applicable failure
+            Note over SM: Future plans skip only this admission
         else Outcome still unknown
             Note over CS,TM: Retain operation and reconcile without withdrawing interest
         end
@@ -90,54 +90,51 @@ Commit accepts the obligation. Cancellation or disconnection then stops the HTTP
 
 ### 4. Plan backend work
 
-Storage discovers a due `(PieceCID, required profile)` row. In one [short transaction](storage-model.md#planning-consistency-protocol), lock the row, query Client's applied demand and read placements and work for that key. Spread new work across eligible SPs and publish only the remaining deficit. Clear or reschedule the wake in the same transaction. There is no separate planning job or lease.
+On a due `(PieceCID, required profile)` key, lock the key and read [current demand, coverage, and sources](storage-model.md#planning-consistency-protocol). Plan only the remaining deficit at eligible SPs and reschedule the key in the same SQL transaction.
 
 In the running scenario, A needs backend commitment while B and C need transfers and later commitments. This work may run concurrently with the client-facing transaction.
 
 ### 5. Run transfers and form commitments
 
-Persist each transfer's stable identity, exact request, and destination placement before issue. Authorize staging with the [MSP pull JWT](execution-and-integrations.md#provider-pulls) and recover the same operation after a lost response. The pull transfers one piece, and success supplies its staging reference and retention deadline for commitment and refresh scheduling. A staged source can also supply witnesses without counting as a committed placement.
+Persist each pull's stable identity, exact source and destination, and reservation deadline before issue. Recover the same [pull](execution-and-integrations.md#provider-pulls) after a lost response. Its result names a staged source and retention deadline, not a placement.
 
-Batch ready placements at one provider by compatible destination and urgency, following the [target, freeze and issue rules](storage-model.md#multi-piece-batches-and-lock-order). A batch is independent of client request boundaries.
+Build a batch from retained staging at one SP with current compatible demand. Follow the [batch rules](storage-model.md#multi-piece-batches-and-lock-order); no ready-placement record is required.
 
 Before POST, persist the exact signed request and mark it possibly issued. Save the original status hash from Curio's `201 Location`, if received; takeover with a hash polls it. Follow the [backend status and nonconfirmation rules](execution-and-integrations.md#curio-backend-commitments) if the response or handle is lost; never replay a possibly-issued POST.
 
-### 6. Apply client-facing outcomes
+### 6. Read client-facing outcomes
 
-Client applies the current applicable outcome and correlates membership assignments through the [application protocol](#inclusion-and-reorgs). Record changes to demand or release evidence and wake the affected planning keys under their locks in the same transaction. Normal confirmation updates membership and can wake [Proving](proving-and-assessment.md) without changing demand.
-
-The SDK succeeds when the client-facing transaction is included successfully. A definitive failure releases affected protection demand without cancelling service intent; if the failure is orphaned, restore demand where service remains requested. The [inclusion/reorg contract](execution-and-integrations.md#addpieces-inclusion-and-reorgs) defines confirmation and the [response contract](execution-and-integrations.md#transaction-hash-response-contract) defines hash waiting and replay.
+The SDK succeeds at canonical client inclusion, independently of local tracking. Rhizome reads ordered membership and demand directly from [Transaction management's applicable outcome](#inclusion-and-reorgs).
 
 ### 7. Apply backend outcomes and expose progress
 
-Apply a correlated result to the original batch's exact ordered placements and wake the affected planning keys in the same transaction. Positive invalidation removes coverage without rewriting escaped intent. When unconfirmed work releases its reservation, wake its keys and replan under their locks with fresh identities and backoff under the [backend status contract](execution-and-integrations.md#curio-backend-commitments). Anchor late polling to effective release, not takeover. An unknown result neither releases client demand nor makes a placement safe to remove.
+Record a correlated result on its original batch. Positive invalidation removes coverage without rewriting escaped intent. Replan when unconfirmed work releases its reservation and anchor late polling to effective release, not takeover. An unknown result neither releases client demand nor authorizes removal. See the [backend status contract](execution-and-integrations.md#curio-backend-commitments).
 
 Protection status reads Storage management's views. Clients retrieve directly from SPs; [maintenance and retrieval design](README.md#4-complete-storage-maintenance-and-retrieval) covers location selection.
 
 ## Local transactions and module APIs
 
-`LocalTx` methods use the caller's PostgreSQL connection and `READ COMMITTED` transaction. The caller commits; signing, RPC and HTTP run outside the transaction. Workers claim durable formats they support.
+`LocalTx` methods use the caller's PostgreSQL connection and `READ COMMITTED` transaction. The caller commits; signing, RPC and HTTP run outside the transaction.
 
-Allocate admission and transaction-request IDs before acceptance writes. This allows the admission's required transaction reference to be inserted before enqueue; verify the returned request ID before committing.
+An admission and its transaction request share one ID. The admission gets it at insert; enqueue the exact call under the same ID before committing.
 
 | API | Contract |
 | --- | --- |
 | `Transactions.ClaimFWSS(tx, owner, claims)` | Insert sorted [FWSS nonce claims](storage-model.md#acceptance-records) for the operation. Return the existing owner on collision; the caller compares the complete authorization. |
-| `Transactions.Enqueue(tx, requestID, callerKey, exactCall, wakeKey)` | Persist or recover the request by caller module/operation. Verify request ID, sender, chain, target, value, calldata and caller wake key; return the retained request ID. |
-| `Transactions.ReadOutcome(tx, requestID)` | Read the current outcome under the shared reconciliation-basis and request locks as specified by [Transaction management](execution-and-integrations.md#transaction-outcome-publication); return the applicable result or `revalidation_required`. |
-| `Storage.LockPlanningKeys(tx, keys)` | Ensure `(PieceCID, required profile)` work rows exist and lock them in canonical order. Take these locks before nonce or transaction request locks. |
-| `Client.ReadAppliedDemand(tx, key)` | Query ordered entries with the key's CID and profile and their applied outcome/retention decisions without locking Client rows. |
-| `Storage.MarkPlanningDue(tx, keys)` | Advance the due times of locked keys in the same local transaction. No inline planning or copied demand. |
+| `Transactions.EnqueueClient(tx, admissionID, datasetKey, exactCall, …)` | Insert the exact call once, in the same commit as the admission. The Client replay path recovers the existing admission and hash rather than enqueuing again. |
+| `Transactions.GetRequest(requestID)` | Read the exact call, original hash and applicable outcome. An outcome awaiting revalidation cannot authorize a membership. |
+| `Storage.ScheduleProtection(tx, keys)` | Create or wake `(PieceCID, required profile)` work rows in canonical order, holding their locks until commit. No inline planning or copied demand. |
+| `Client.ReadDemand(tx, key)` | Query ordered entries with the key's CID and profile and their current protection demand without locking Client rows. |
 | `Payments.RequestReconcile(tx, datasetKey)` (planned) | Make the coalesced dataset key due for Payments to discover and refresh its account/rail observations. |
 | `Client.ReadProgress(chainID, originalHash or admissionID)` | Recover current chain facts and ordered results through owner APIs. Return only admissions belonging to the chain selected by the validated SDK route. |
 
-Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-order). Take any required chain and Client locks before the affected planning-key locks. Acceptance then rechecks selected sources before claiming FWSS nonces and enqueuing the request. Chain-derived application determines the affected keys under Client locks and takes their locks before locking the request. Take separate scheduling locks last.
+Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-order). Acceptance takes any required chain and Client locks before planning keys, then checks source guarantees, claims nonces, and enqueues the request. Take separate scheduling locks last.
 
 ### Acceptance and concurrent replay
 
 1. Authenticate and correlate the request, then look up its logical key through FWSS nonce claims. Recover an equivalent accepted request before admission checks; compare the complete envelope, including any creation claim.
 2. For a new request, run mandatory contract preflight, validate the dataset binding and supported profile, and bind each signed PieceCID to the provider selected in its upload record. Apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
-3. In one transaction, reserve the provisional dataset if creating, insert the admission and ordered entries, publish and verify the selected sources' current guarantees, and wake the affected planning keys. Take nonce claims and enqueue the exact call with the caller application key before commit. Retain each entry's upload attribution. Do not add a backend hold state.
+3. In one transaction, reserve the provisional dataset if creating, insert the admission and ordered entries, verify current source guarantees, and make the planning keys due. Claim nonces and enqueue the exact call with the dataset wake key. Retain each entry's upload attribution.
 4. On uniqueness conflict, roll back the complete transaction. Load the winning operation in a fresh transaction and compare its bound request. Recover an equivalent operation or return a conflict for different semantics/ownership.
 5. After commit, wait for persisted signed bytes/hash and submission work, then return `201` with the original hash in `Location`. Workers discover accepted work independently of the HTTP connection.
 
@@ -145,7 +142,7 @@ Before commit, verify ordered indexes `0..N-1` (nonempty, one entry per signed o
 
 ### Interest application and placement planning
 
-Apply initial demand and later changes through the [same planning-key protocol](storage-model.md#interest-application-and-reconciliation). Commit Client decisions and planning wakes together. Membership-only changes do not rewrite demand.
+Acceptance makes the planning key due. Later changes to the current transaction outcome are discovered by the [scheduled pass](storage-model.md#interest-application-and-reconciliation), without copying demand or waking each entry.
 
 Use the [batch rules](storage-model.md#multi-piece-batches-and-lock-order) to select a target, freeze and recheck it before issue.
 
@@ -153,38 +150,23 @@ Use the [batch rules](storage-model.md#multi-piece-batches-and-lock-order) to se
 
 Operators pre-provision usable datasets at more distinct SPs than the three-copy target requires. Rhizome does not automate dataset creation or maintain slots or hot, spare, or drain roles. Client-facing create-and-add remains supported; backend batches only append to registered destinations. Coordinate provisioning nonces with live workers if the same payer is used on the pinned backend chain.
 
-Before registration, verify on the pinned chain the exact canonical creation at configured depth: the creation anchor, verifier dataset ID, FWSS client ID, payer/payee, configured SP and its provider binding, and the placement profile from the dataset metadata. Recheck the chain view's applicability when publishing. Persist those facts as one immutable local incarnation; registering the same verified creation is idempotent. A different creation reusing an on-chain ID is not the same incarnation.
+Before registration, verify the exact canonical creation at configured depth: its block and transaction, verifier dataset ID, FWSS client ID, payer/payee, registry SP, and the placement profile from metadata. Recheck the chain basis on publication. Registration is idempotent for the same verified creation, not for a fork that reuses its numeric ID.
 
 Assign new work only to applicable, eligible destinations matching the provider and required profile. Configured eligibility alone is not evidence of healthy, funded capacity; follow [funding policy](funding-and-lifecycle.md) for admission and fulfillment constraints. Rotate normal and repair batches across compatible eligible destinations. If none remain, leave the deficit due and visible. Staging can proceed independently, but it does not count as established protection.
 
-Ineligibility stops new assignments and releases frozen but unissued reservations under the affected planning-key locks. Continue reconciling possibly-issued batches against their exact incarnation. Ineligibility alone does not invalidate existing memberships. On positive evidence invalidating the creation or existing copies, invalidate the affected protection and wake repair; transient status failures alone are not loss evidence.
+Ineligibility stops new assignments and prevents first issue of older batches. Continue reconciling possibly-issued batches against their original incarnation; applicable old memberships still count. Positive loss stops counting the affected copies. Transient status failures alone do not prove loss.
 
 ### Inclusion and reorgs
 
-| Transition | Atomic local changes and recovery |
-| --- | --- |
-| Publish transaction observation | Transaction management [publishes the applicable outcome and makes application due](execution-and-integrations.md#transaction-outcome-publication), preserving the inclusion revision until the binding changes. |
-| Apply a new or replacement inclusion | Validate the current outcome under the ordered locks. Bind the provisional dataset for create-and-add and apply its compact assignment, or apply the append assignment for its exact creation binding and route. Commit the applied revision, any demand changes and planning wakes, and consumption of application work together. Keep superseded bindings named by durable actions. The same commit is the boundary for dependent Proving wakes and planned Payments discovery. |
-| Apply non-inclusion or updated evidence | Clear the current assignment for applicable non-inclusion; retain it for an evidence update to the same binding. Record the applied verdict and revision and any planning wakes atomically. A definitive failure releases affected demand without ending service intent; restore demand if the failure is orphaned. Reconcile under the retained client nonce, never retargeting an escaped append. |
-| Await revalidation | For `revalidation_required`, apply no revision. Membership lookup cannot use an assignment unless it matches the currently applicable result. Transaction management wakes application on restored applicability; no Client branch restamp is needed for an unchanged binding. |
+Client derives ordered membership from the currently applicable result and exact dataset creation. On a fork, hide stale assignments until Txmanager revalidates or replaces them. If a fork swaps two assigned IDs, expose only applicable assignments and fail closed on ambiguity. A valid unchanged result becomes visible on revalidation without a Client write.
 
-The [inclusion revision](storage-model.md#execution-and-inclusion-records) identifies the successful inclusion being applied. It remains stable through evidence updates and changes after invalidation/restoration. Reconciliation continues after SDK success.
-
-Verify a fork that swaps two admissions' assigned IDs in the same dataset. Apply their replacement outcomes in either order. The first replacement must install even while the other admission still points at its old assignment; lookup must never return that inapplicable assignment. After both outcomes are applied, each ID resolves only to the correct entry on the new branch.
-
-For admission outcomes, terminal failure releases that admission's demand. A successful inclusion or applicable non-inclusion without definitive failure requires normal protection unless an exact membership follows the [client piece deletion rules](storage-model.md#client-piece-deletion). Do not carry a deletion decision over to a new inclusion. Client owns membership lookup and uses exact bindings when applying deletion or correcting a reorg.
+An applicable revert or cancellation pauses only that admission's future protection work. An orphaned failure restores demand, and the scheduled planner rediscovers it. A frozen batch can finish with temporary surplus. No failed addition authorizes the release of a live membership; follow the [deletion rules](storage-model.md#client-piece-deletion).
 
 In the planned removal workflow, resolve removals to entry/placement, inclusion and exact external target at the authorization/observation view. Persist this binding before handoff, revalidate applicability and confidence before issue/retry, and apply later results to the recorded relationship. Reconcile escaped effects against their actual chain context.
 
 ### Durable discovery
 
-Discover Client application work from Transaction management's indexed due work in bounded batches without locking the requests for discovery. Application is SQL-only: no lease, heartbeat, or separate claim transaction.
-
-In one short transaction take branch, Client domain, planning-key and request locks in the order above. Read the current due and applicable outcome under the request lock, then apply Client changes and any planning wakes and consume application work atomically. On `revalidation_required`, apply no revision; Transaction management makes application due on restored applicability. If publication wins, application reads the newer outcome; otherwise publication leaves fresh due work. Rollback or process loss before commit leaves both the application and its due work unchanged. See [outcome publication and recovery](execution-and-integrations.md#transaction-outcome-publication).
-
-Lifecycle and funding checks follow their own freshness schedules. Accepted work recovers independently of HTTP waiters.
-
-The SDK follows [transaction inclusion](execution-and-integrations.md#sdk-transaction-waiting) independently of local outcome application.
+Discover accepted work through its durable transaction request and planning key. Neither depends on an HTTP waiter. Transaction management wakes the dataset for changed or newly applicable outcomes; lifecycle and funding checks follow their own schedules.
 
 
 ## Interruption and race obligations
@@ -196,8 +178,8 @@ The SDK follows [transaction inclusion](execution-and-integrations.md#sdk-transa
 | Required contract preflight or parked-source evidence cannot be established | Do not accept or issue the client transaction |
 | Admission commits, then the process dies or the response is lost | Recover dataset, admission, entries and transaction request; placement planning is already due |
 | A new admission races removal of a shared placement | Serialize acceptance and removal under the same CID/profile key; recheck Client demand before first issue |
-| A reorg restores demand or revises an exact deletion | Correct the Client decision and wake its planning keys together; a superseded binding cannot release demand for the new one |
-| Outcome publication races application, or either process dies | Outcome and application due work commit together; domain changes and consumption commit together. A newer outcome is either read in that pass or makes application due again |
+| A reorg restores demand or revises an exact deletion | Revisit restored demand on its scheduled key. Revalidate any deletion separately; a superseded binding cannot release a new membership. |
+| Receipt publication is interrupted or data is read during a fork | The correlated result and proof wake commit together; readers never see stale assignments as current. |
 | Transfer response is lost, or owner dies after issuing work | Reconcile the stable operation; retain unknown outcome and fence stale local writes |
 | A parking refresh response is lost or the owner dies | Recover against the same source key and requested deadline; do not assume the refresh took effect |
 | Batch formation is interrupted | Batch and placement assignments exist together or neither does |
@@ -205,7 +187,7 @@ The SDK follows [transaction inclusion](execution-and-integrations.md#sdk-transa
 | Backend POST or handle is lost, or owner stops before saving `Location` | Keep minimal issue evidence; do not replay the POST or search events/nonces. Replan within the retry budget when the old work ceases to cover the deficit |
 | Takeover has a saved handle; GET is pending, malformed, mismatched, or unavailable | Poll under the backend status contract; no new membership without positive, correlated terminal success |
 | A known backend confirmation is positively invalidated | Stop counting it and reconcile demand; preserve its historical binding where referenced |
-| Client confirmation precedes replication, or a later outcome is definitively failed | Report progress separately; on applied definitive failure release only affected demand and reconcile shared/issued work |
+| Client confirmation precedes replication, or a later outcome fails | Report progress separately; pause only future work for the failed admission while its receipt applies. |
 | Destination becomes ineligible | Preserve demand and applicable old memberships; release unissued frozen reservations, reconcile issued batches against their exact incarnation and replan |
 | One of repeated `[P, P]` entries or a shared membership is deleted | Release only that entry after applicable removal reaches required confidence; retain protection needed by other entries |
 | A-old removal completes after A-new at the same SP | Apply only to A-old and reassess protection |

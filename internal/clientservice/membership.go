@@ -10,21 +10,19 @@ import (
 // ProviderID identifies an upload provider independently of its endpoints.
 type ProviderID string
 
-// Membership is the currently applied client-facing inclusion, not a backend
-// placement. The verifier remains authoritative for the challenged PieceCID.
+// Membership is a client-facing inclusion, not a backend placement.
+// The verifier remains authoritative for the challenged PieceCID.
 type Membership struct {
-	PieceCID          string
-	AdmissionID       string
-	EntryIndex        int
-	InclusionRevision int64
-	FWSS              string
+	PieceCID    string
+	AdmissionID string
+	EntryIndex  int
+	FWSS        string
 }
 
 func (s *Store) MembershipForDataset(ctx context.Context, chainID int64, incarnation DatasetIncarnation, piece uint64) (Membership, error) {
 	rows, err := s.q.MembershipForDataset(ctx, admission.MembershipForDatasetParams{
 		ChainID: chainID, DatasetRef: incarnation.DatasetID, DatasetID: incarnation.VerifierDatasetID, Piece: piece,
-		CreationRevision: incarnation.CreationInclusionRevision, CreationBlock: incarnation.CreationBlock,
-		CreationHash: incarnation.CreationHash, CreationTx: incarnation.CreationTx,
+		CreationBlock: incarnation.CreationBlock, CreationHash: incarnation.CreationHash, CreationTx: incarnation.CreationTx,
 	})
 	if err != nil {
 		return Membership{}, err
@@ -39,6 +37,5 @@ func (s *Store) MembershipForDataset(ctx context.Context, chainID int64, incarna
 	if err != nil {
 		return Membership{}, err
 	}
-	return Membership{PieceCID: cid.String(), AdmissionID: row.AdmissionID.String(), EntryIndex: int(row.EntryIndex),
-		InclusionRevision: row.InclusionRevision, FWSS: row.Fwss}, nil
+	return Membership{PieceCID: cid.String(), AdmissionID: row.AdmissionID.String(), EntryIndex: int(row.EntryIndex), FWSS: row.Fwss}, nil
 }

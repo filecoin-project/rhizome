@@ -2,19 +2,18 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"slices"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
 	backendPlanBudget = 2 * time.Minute
-	backendCooldown   = time.Minute
 	backendLateBudget = 15 * time.Minute
 	maxPendingBatches = 4
 )
@@ -24,16 +23,16 @@ const (
 var ErrDatasetCreationLost = errors.New("registered backend dataset creation is no longer canonical")
 
 type backendWork struct {
-	intent               Intent
-	dataset, profile     string
-	statusHash           string
-	keys                 [][]byte
-	prepared             []byte
-	current              *Inclusion
-	issued, abandoned    bool
-	targetApplies        bool
-	checkedAt, planUntil time.Time
-	trackUntil           time.Time
+	intent                  Intent
+	dataset, profile, payee string
+	statusHash              string
+	keys                    [][]byte
+	prepared                []byte
+	current                 *Inclusion
+	issued, abandoned       bool
+	targetApplies           bool
+	checkedAt, planUntil    time.Time
+	trackUntil              time.Time
 }
 
 func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, error) {
@@ -44,17 +43,14 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	}
 	work.dataset, work.statusHash, work.prepared = row.Dataset, row.StatusHash, row.Prepared
 	work.issued, work.abandoned, work.targetApplies = row.Issued, row.Abandoned, row.TargetApplies
-	work.profile = row.RequiredProfile
+	work.profile, work.payee = row.RequiredProfile, row.Payee
 	work.checkedAt, work.planUntil, work.trackUntil = row.CheckedAt.Time, row.PlanUntil.Time, row.TrackUntil.Time
-	if err := json.Unmarshal(row.Intent, &work.intent); err != nil {
-		return work, err
-	}
-	creation := work.intent.Creation
-	if work.intent.ID != id || work.intent.ProviderID != row.ProviderID || work.intent.ProviderScope != row.ProviderScope ||
-		work.intent.Nonce != row.Nonce || creation == nil || !creation.Success || !creation.Finalized ||
-		creation.DataSetID != row.DatasetID || creation.ClientDataSetID != row.ClientDatasetID ||
-		creation.TxHash != row.CreationTxHash || creation.BlockHash != row.CreationBlockHash || creation.BlockNumber != row.CreationBlockNumber {
-		return work, errors.New("backend operation disagrees with its registered target")
+	work.intent = Intent{
+		ID: id, ProviderID: row.ProviderID, Nonce: row.Nonce,
+		Binding: Binding{ChainID: row.ChainID, FWSS: row.Fwss, Verifier: row.Verifier, FilecoinPay: row.FilecoinPay, Payer: row.Payer},
+		Creation: &Inclusion{TxHash: row.CreationTxHash, BlockHash: row.CreationBlockHash,
+			BlockNumber: row.CreationBlockNumber, DataSetID: row.DatasetID, ClientDataSetID: row.ClientDatasetID,
+			Success: true, Finalized: true},
 	}
 	work.keys, err = s.q.BatchPieceCIDs(ctx, id)
 	if err != nil {
@@ -62,7 +58,7 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	}
 	if row.EffectTxHash != "" {
 		count := int(row.AssignmentCount)
-		if count != len(work.keys) || count != len(work.intent.PieceCIDs) || count == 0 {
+		if count != len(work.keys) || count == 0 {
 			return work, errors.New("backend assignment disagrees with its frozen batch")
 		}
 		effect := Inclusion{TxHash: row.EffectTxHash, BlockHash: row.EffectBlockHash, BlockNumber: row.EffectBlockNumber,
@@ -102,11 +98,11 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 		return w.finishBackend(ctx, c, work.planUntil.Sub(work.checkedAt))
 	}
 	provider := w.providers[work.intent.ProviderID]
-	if provider.Operations == nil || provider.Scope != work.intent.ProviderScope {
+	if provider.Operations == nil || provider.Payee != work.payee {
 		if !work.issued {
 			return w.releaseBackend(ctx, c, work, false, false)
 		}
-		return errors.New("backend operation's original provider scope is not configured")
+		return errors.New("backend operation's original provider and payee are not configured")
 	}
 	ops := provider.Operations
 	if len(work.prepared) == 0 {
@@ -127,7 +123,7 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	if observeErr != nil {
 		return observeErr
 	}
-	if err := validateObservation(work.intent, observed); err != nil {
+	if err := validateObservation(work.intent.Creation, len(work.keys), observed); err != nil {
 		return err
 	}
 	if previous != nil && observed.Failed {
@@ -199,9 +195,7 @@ func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work ba
 	if state.Expired {
 		return false, abandonBackend(ctx, tx, c, work, true, false)
 	}
-	allReady, err := q.BatchSourcesStillReady(ctx, storagesql.BatchSourcesStillReadyParams{
-		BatchID: c.id, ProtectionTarget: protectionTarget,
-	})
+	allReady, err := q.BatchCanIssue(ctx, c.id)
 	if err != nil {
 		return false, err
 	}
@@ -234,6 +228,14 @@ func (w *Worker) prepareBackend(ctx context.Context, c ioClaim, work backendWork
 		return fenceIO(ctx, tx, c)
 	}); err != nil || !canPrepare {
 		return err
+	}
+	work.intent.PieceCIDs = make([]string, len(work.keys))
+	for j, key := range work.keys {
+		piece, err := piececid.ParseBinary(key)
+		if err != nil {
+			return err
+		}
+		work.intent.PieceCIDs[j] = piece.String()
 	}
 	request, err := ops.Prepare(ctx, work.intent)
 	if err != nil {
@@ -280,7 +282,7 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 	})
 }
 
-func validateObservation(intent Intent, observation Observation) error {
+func validateObservation(creation *Inclusion, count int, observation Observation) error {
 	i := observation.Inclusion
 	if i == nil {
 		return nil
@@ -292,7 +294,7 @@ func validateObservation(intent Intent, observation Observation) error {
 	if !i.Success {
 		return nil
 	}
-	if i.DataSetID != intent.Creation.DataSetID || i.ClientDataSetID != intent.Creation.ClientDataSetID || len(i.PieceIDs) != len(intent.PieceCIDs) || len(i.PieceIDs) == 0 {
+	if i.DataSetID != creation.DataSetID || i.ClientDataSetID != creation.ClientDataSetID || len(i.PieceIDs) != count || count == 0 {
 		return errors.New("AddPieces inclusion differs from the frozen batch")
 	}
 	if uint64(len(i.PieceIDs)-1) > math.MaxUint64-i.PieceIDs[0] {
@@ -325,9 +327,6 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 		if observation.Orphaned {
 			if work.current != nil {
 				if err := q.ClearBackendEffect(ctx, c.id); err != nil {
-					return err
-				}
-				if err := q.WakeBatchSourceConsumers(ctx, c.id); err != nil {
 					return err
 				}
 			}
@@ -372,14 +371,6 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 		}); err != nil {
 			return err
 		}
-		if work.current == nil {
-			if err := q.WakeBatchSourceConsumers(ctx, c.id); err != nil {
-				return err
-			}
-			if err := q.WakeBatchPieces(ctx, c.id); err != nil {
-				return err
-			}
-		}
 		return finishIO(ctx, tx, c, checkInclusion)
 	})
 }
@@ -388,15 +379,11 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 // a known status resource can still prove a late result on those exact entries.
 func abandonBackend(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, cooldown, track bool) error {
 	track = track && work.statusHash != ""
-	retryMS, lateMS := backendCooldown.Milliseconds(), backendLateBudget.Milliseconds()
 	q := storagesql.New(tx)
 	shouldTrack, err := q.AbandonBackend(ctx, storagesql.AbandonBackendParams{
-		ID: c.id, Cooldown: cooldown, Track: track, RetryMs: retryMS, LateMs: lateMS,
+		ID: c.id, Cooldown: cooldown, Track: track, LateMs: backendLateBudget.Milliseconds(),
 	})
 	if err != nil {
-		return err
-	}
-	if err := q.WakeBatchPieces(ctx, c.id); err != nil {
 		return err
 	}
 	delay := time.Duration(-1)

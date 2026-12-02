@@ -7,46 +7,46 @@ package storagesql
 
 import (
 	"context"
+
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const eligibleDestinations = `-- name: EligibleDestinations :one
-SELECT count(DISTINCT d.registry_id) FROM storage_eligible_destinations d
-JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS p(id, scope)
-  ON p.id = d.provider_id AND p.scope = d.provider_scope
+SELECT count(DISTINCT d.provider_id) FROM storage_eligible_destinations d
+JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS cfg(id, payee)
+    ON (cfg.id, lower(cfg.payee)) = (d.provider_id, d.payee)
 WHERE d.profile = $3
 `
 
 type EligibleDestinationsParams struct {
 	Providers []string
-	Scopes    []string
+	Payees    []string
 	Profile   string
 }
 
 func (q *Queries) EligibleDestinations(ctx context.Context, arg EligibleDestinationsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, eligibleDestinations, arg.Providers, arg.Scopes, arg.Profile)
+	row := q.db.QueryRow(ctx, eligibleDestinations, arg.Providers, arg.Payees, arg.Profile)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
 }
 
 const insertRegistration = `-- name: InsertRegistration :exec
-INSERT INTO storage_datasets (provider_id, provider_scope, registry_id, profile, payer, payee,
+INSERT INTO storage_datasets (provider_id, profile, payer, payee,
     assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number)
-VALUES ($1, $2, $3::numeric, $4,
-    $5, $6, $7::numeric, $8::numeric,
-    $9, $10, $11::numeric)
+VALUES ($1, $2,
+    $3, $4, $5::numeric, $6::"numeric",
+    $7, $8, $9::numeric)
 ON CONFLICT (assigned_dataset_id, creation_tx_hash, creation_block_hash) DO NOTHING
 `
 
 type InsertRegistrationParams struct {
 	ProviderID          string
-	ProviderScope       string
-	RegistryID          uint64
 	Profile             string
 	Payer               string
 	Payee               string
 	AssignedDatasetID   uint64
-	ClientDatasetID     uint64
+	ClientDatasetID     uint256.Int
 	CreationTxHash      string
 	CreationBlockHash   string
 	CreationBlockNumber uint64
@@ -55,8 +55,6 @@ type InsertRegistrationParams struct {
 func (q *Queries) InsertRegistration(ctx context.Context, arg InsertRegistrationParams) error {
 	_, err := q.db.Exec(ctx, insertRegistration,
 		arg.ProviderID,
-		arg.ProviderScope,
-		arg.RegistryID,
 		arg.Profile,
 		arg.Payer,
 		arg.Payee,
@@ -83,21 +81,19 @@ func (q *Queries) MarkRegistrationLost(ctx context.Context, id string) (int64, e
 
 const registrationID = `-- name: RegistrationID :one
 SELECT id::text FROM storage_datasets WHERE provider_id = $1
-    AND provider_scope = $2 AND registry_id = $3::numeric AND profile = $4
-    AND payer = $5 AND payee = $6 AND assigned_dataset_id = $7::numeric
-    AND client_dataset_id = $8::numeric AND creation_tx_hash = $9
-    AND creation_block_hash = $10 AND creation_block_number = $11::numeric
+    AND profile = $2
+    AND payer = $3 AND payee = $4 AND assigned_dataset_id = $5::numeric
+    AND client_dataset_id = $6::"numeric" AND creation_tx_hash = $7
+    AND creation_block_hash = $8 AND creation_block_number = $9::numeric
 `
 
 type RegistrationIDParams struct {
 	ProviderID          string
-	ProviderScope       string
-	RegistryID          uint64
 	Profile             string
 	Payer               string
 	Payee               string
 	AssignedDatasetID   uint64
-	ClientDatasetID     uint64
+	ClientDatasetID     uint256.Int
 	CreationTxHash      string
 	CreationBlockHash   string
 	CreationBlockNumber uint64
@@ -106,8 +102,6 @@ type RegistrationIDParams struct {
 func (q *Queries) RegistrationID(ctx context.Context, arg RegistrationIDParams) (string, error) {
 	row := q.db.QueryRow(ctx, registrationID,
 		arg.ProviderID,
-		arg.ProviderScope,
-		arg.RegistryID,
 		arg.Profile,
 		arg.Payer,
 		arg.Payee,
@@ -139,22 +133,6 @@ func (q *Queries) SetRegistrationEligibility(ctx context.Context, arg SetRegistr
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const wakeRegistrationEntries = `-- name: WakeRegistrationEntries :exec
-UPDATE storage_batch_entries e SET source_wake_due = true FROM storage_batches b
-WHERE b.dataset_id = $1::text::uuid AND b.id = e.batch_id
-    AND (b.issued_at IS NULL AND b.abandoned_at IS NULL OR $2::boolean AND b.assignment_count IS NOT NULL)
-`
-
-type WakeRegistrationEntriesParams struct {
-	ID   string
-	Loss bool
-}
-
-func (q *Queries) WakeRegistrationEntries(ctx context.Context, arg WakeRegistrationEntriesParams) error {
-	_, err := q.db.Exec(ctx, wakeRegistrationEntries, arg.ID, arg.Loss)
-	return err
 }
 
 const wakeUnissuedRegistrationBatches = `-- name: WakeUnissuedRegistrationBatches :exec

@@ -19,7 +19,7 @@ import (
 
 func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
 	create := withCreate(acceptance(upload, "71", testPieceA), uint256.FromUint64(54))
 	create.Call.Value = uint256.FromUint64(1000)
 	appendIntent := acceptance(upload, "72", testPieceB)
@@ -33,7 +33,7 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	created := must(writer.Accept(ctx, create))(t)
 	var admissionID pgtype.UUID
 	requireError(t, admissionID.Scan(created.ID), nil)
-	appendIntent.AppendCreation.RequestID = must(writer.q.AdmissionRequestID(ctx, admissionID))(t)
+	appendIntent.AppendCreation.RequestID = admissionID
 	_, err = reader.Accept(ctx, appendIntent)
 	requireError(t, err, txmanager.ErrNotFound)
 
@@ -48,36 +48,34 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	requireError(t, err, ErrNotFound)
 	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
 	// The caller verified the exact creation on chain. It need not wait for
-	// either the transaction receipt observer or Client's applied outcome.
+	// the transaction receipt observer.
 	appended := must(reader.Accept(ctx, appendIntent))(t)
 	if appended.DatasetRef != created.DatasetRef || *appended.AppendCreation != *appendIntent.AppendCreation {
 		t.Fatalf("append did not retain the provisional creation: %+v", appended)
 	}
 	if _, err := reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef); err != ErrNotFound {
-		t.Fatalf("an append pin exposed unapplied creation membership: %v", err)
+		t.Fatalf("an append pin exposed unobserved creation membership: %v", err)
 	}
 
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: appendIntent.AppendCreation.Block.BlockHash.Hex(),
 		BlockNumber: appendIntent.AppendCreation.Block.BlockNumber, Success: true, DatasetID: appendIntent.DatasetID, PieceIDs: []uint64{0}}, time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
 	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
-	if current.CreationInclusionRevision == 0 || current.CreationTx != hash ||
-		current.VerifierDatasetID != *appendIntent.DatasetID {
-		t.Fatalf("applied creation did not bind the stable dataset: %+v", current)
+	if current.CreationTx != hash || current.VerifierDatasetID != *appendIntent.DatasetID {
+		t.Fatalf("observed creation did not bind the stable dataset: %+v", current)
 	}
 }
 
 func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
 	input := withCreate(acceptance(upload, "72", testPieceA), uint256.FromUint64(54))
 	entry := &input.Entries[0]
 	entry.ObservedAt = entry.ObservedAt.Add(-time.Minute)
 	cid := must(piececid.ParseText(entry.PieceCID))(t).Bytes
 	cutoff := entry.ObservedAt.Add(time.Second)
 	_, err := writer.pool.Exec(ctx, `INSERT INTO storage_staged_sources
-		(piece_cid, provider_id, provider_scope, reference, retrieval_url, observed_at, retained_until, unavailable_at)
-		VALUES ($1, $2, $3, '', $4, $5, $6, $7)`, cid, string(entry.ProviderID), entry.ProviderScope, entry.RetrievalURL,
+		(piece_cid, provider_id, reference, retrieval_url, observed_at, retained_until, unavailable_at)
+		VALUES ($1, $2, '', $3, $4, $5, $6)`, cid, string(entry.ProviderID), entry.RetrievalURL,
 		entry.ObservedAt.Add(-time.Second), entry.RetainedUntil, cutoff)
 	requireError(t, err, nil)
 	_, err = reader.Accept(ctx, input)
@@ -91,7 +89,7 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 
 func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
 	_, pin, _ := settledCreation(t, ctx, writer, upload, 21, time.Hour)
 	input := acceptance(upload, "72", testPieceA)
 	input.AppendCreation = &pin
@@ -117,7 +115,7 @@ func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Up
 	created := must(writer.Accept(ctx, create))(t)
 	var admissionID pgtype.UUID
 	requireError(t, admissionID.Scan(created.ID), nil)
-	pin := txmanager.AppendCreation{RequestID: must(writer.q.AdmissionRequestID(ctx, admissionID))(t),
+	pin := txmanager.AppendCreation{RequestID: admissionID,
 		Block: evm.View{BlockNumber: 2, BlockHash: common.HexToHash("0x" + strings.Repeat("3", 64))}}
 	hash := "0x" + strings.Repeat("4", 64)
 	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)

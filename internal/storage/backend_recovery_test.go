@@ -14,6 +14,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -72,7 +73,7 @@ func newBackendTest(t *testing.T) *backendTest {
 	installTestDeployment(t, ctx, pools[0], binding)
 	sp := &backendTestSP{protectionSP: protectionSP{id: "A", dataset: math.MaxUint64}}
 	cfg := Config{Binding: binding, Assessment: testAssessment("A"), Providers: []Provider{
-		{ID: "A", Scope: "scope-a", RetrievalURL: "https://a.test/piece", Operations: sp},
+		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp},
 	}}
 	first, err := NewWorker(New(pools[0]), cfg)
 	if err != nil {
@@ -82,7 +83,10 @@ func newBackendTest(t *testing.T) *backendTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dataset := registerTestDataset(t, ctx, first.store, binding, "A", "scope-a", sp.dataset)
+	if err := first.store.begin(ctx, func(tx pgx.Tx) error { return first.store.InstallBinding(ctx, tx, binding) }); err != nil {
+		t.Fatal(err)
+	}
+	dataset := registerTestDataset(t, ctx, first.store, binding, "A", sp.dataset)
 	f := &backendTest{t: t, ctx: ctx, first: first, second: second, sp: sp, dataset: dataset}
 	f.piece = f.addPiece(1)
 	return f
@@ -94,10 +98,10 @@ func (f *backendTest) addPiece(index byte) string {
 	now := time.Now()
 	store := f.first.store
 	if err := store.begin(f.ctx, func(tx pgx.Tx) error {
-		if err := store.LockProtection(f.ctx, tx, []string{key}, placementprofile.Standard); err != nil {
+		if err := store.ScheduleProtection(f.ctx, tx, []string{key}, placementprofile.Standard); err != nil {
 			return err
 		}
-		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: key, ProviderID: "A", ProviderScope: "scope-a",
+		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: key, ProviderID: "A",
 			AccessMode: PublicSource, RetrievalURL: "https://a.test/piece/" + key,
 			ObservedAt: now, RetainedUntil: now.Add(time.Hour)}}); err != nil {
 			return err
@@ -215,7 +219,6 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	f.expirePlan(first)
 	f.progress(nil, nil)
 	f.sp.onObserve = nil
-	f.plan() // The retirement wakes the piece, but the cooldown still applies.
 	f.freeze(false)
 	f.allowRetry(first)
 	second := f.newBatch()
@@ -233,9 +236,8 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	}
 	var exact bool
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT a.id <> b.id AND a.source_id = b.source_id
-		FROM storage_batch_entries x JOIN storage_placements a ON a.id = x.placement_id
-		CROSS JOIN storage_batch_entries y JOIN storage_placements b ON b.id = y.placement_id
-		WHERE x.batch_id = $1::text::uuid AND y.batch_id = $2::text::uuid`, first, second).Scan(&exact); err != nil || !exact {
+		FROM storage_batch_entries a CROSS JOIN storage_batch_entries b
+		WHERE a.batch_id = $1::text::uuid AND b.batch_id = $2::text::uuid`, first, second).Scan(&exact); err != nil || !exact {
 		t.Fatalf("fresh placement did not reuse the existing parked source: %v, %v", exact, err)
 	}
 }
@@ -328,10 +330,13 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f.progress([]string{"A"}, nil)
 	var establishedBatch string
 	var pieceID uint64
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT e.batch_id::text, m.piece_id::numeric FROM storage_established_placements m
-		JOIN storage_batch_entries e ON e.placement_id = m.id`).Scan(&establishedBatch, &pieceID); err != nil || establishedBatch != old || pieceID != math.MaxUint64 {
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT batch_id::text, piece_id::numeric FROM storage_established_placements`).
+		Scan(&establishedBatch, &pieceID); err != nil || establishedBatch != old || pieceID != math.MaxUint64 {
 		t.Fatalf("late result retargeted (%s, %d, %v), want original batch %s at MaxUint64", establishedBatch, pieceID, err, old)
 	}
+	// A late completion cannot veto a replacement whose payload is already frozen.
+	f.advance(f.second, fresh)
+	f.advance(f.second, fresh)
 	orphan = true
 	f.advance(f.first, old)
 	f.progress(nil, []string{"A"}) // The fresh batch, not the orphaned placement.
@@ -344,8 +349,8 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	}
 	orphan = false // A stale successful response must not be solicited again.
 	f.advance(f.second, old)
-	if calls != 3 || len(f.sp.adds) != 1 {
-		t.Fatalf("orphaned status was polled or the attempt was resubmitted: %d observations, %d POSTs", calls, len(f.sp.adds))
+	if calls != 3 || len(f.sp.adds) != 2 {
+		t.Fatalf("expected one POST per frozen batch, no further polls on the orphan: %d observations, %d POSTs", calls, len(f.sp.adds))
 	}
 }
 
@@ -388,7 +393,7 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 		t.Fatalf("committed copy did not supply a witness route without staging: %v, %v", routes, err)
 	}
 
-	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 52)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 52)
 	f.addPiece(2)
 	second := f.newBatch()
 	f.assertTarget(second, alternate)
@@ -397,7 +402,7 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 	}
 	// A restricted dataset must not take the next rotation slot even though
 	// its profile matches and it has never been selected.
-	restricted := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 53)
+	restricted := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 53)
 	f.exec(`UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant' WHERE id = $1::text::uuid`, restricted)
 	f.addPiece(3)
 	third := f.newBatch()
@@ -418,9 +423,9 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 
 	// Re-using the numeric verifier ID after a reorg cannot make the lost
 	// membership usable again, even when the new destination is eligible.
-	f.exec(`INSERT INTO storage_datasets (provider_id, provider_scope, registry_id, profile, payer, payee,
+	f.exec(`INSERT INTO storage_datasets (provider_id, profile, payer, payee,
 			assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number)
-		SELECT provider_id, provider_scope, registry_id, profile, payer, payee,
+		SELECT provider_id, profile, payer, payee,
 			assigned_dataset_id, client_dataset_id, $2, $3, creation_block_number + 1
 		FROM storage_datasets WHERE id = $1::text::uuid`, f.dataset, hash(2000), hash(2001))
 	f.progress(nil, nil)
@@ -448,7 +453,7 @@ func TestPostgresBackendSavedStatusRequiresExactCreation(t *testing.T) {
 	f.advance(f.first, pending)
 	f.advance(f.first, pending)
 
-	otherDataset := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 52)
+	otherDataset := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 52)
 	otherPiece := f.addPiece(3)
 	other := f.newBatch()
 	f.assertTarget(other, otherDataset)
@@ -506,7 +511,7 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	frozenPiece := f.addPiece(3)
 	frozen := f.newBatch()
 	f.advance(f.first, frozen) // Persist the signed request without issue.
-	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 53)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 53)
 	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
 		t.Fatal(err)
 	}
@@ -532,9 +537,6 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	if len(f.sp.adds) != 2 || f.sp.adds[1].ID != issued || f.sp.adds[1].Creation.DataSetID != f.sp.dataset {
 		t.Fatalf("ineligibility retargeted the issued batch or posted the frozen one: %+v", f.sp.adds)
 	}
-	for range 2 {
-		f.plan()
-	}
 	replacement := f.newBatch()
 	f.assertTarget(replacement, alternate)
 	for range 3 {
@@ -548,7 +550,7 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 func TestPostgresBackendCapsPendingBatches(t *testing.T) {
 	f := newBackendTest(t)
 	oldest := f.newBatch()
-	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 54)
+	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", 54)
 	for j := 1; j < maxPendingBatches; j++ {
 		f.addPiece(byte(j + 1))
 		f.newBatch()
@@ -605,9 +607,6 @@ func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 
 func TestPostgresExpiredLastSourceNeedsPositiveRefresh(t *testing.T) {
 	f := newBackendTest(t)
-	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
-		t.Fatalf("consume initial source wake: woke=%v err=%v", woke, err)
-	}
 	f.exec(`UPDATE storage_staged_sources SET observed_at = statement_timestamp() - interval '2 hours',
 		retained_until = statement_timestamp() - interval '1 hour'`)
 	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
@@ -634,15 +633,12 @@ func TestPostgresExpiredLastSourceNeedsPositiveRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRoutes([]string{"https://a.test/piece/" + f.piece})
-	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
-		t.Fatalf("refresh did not wake protection: woke=%v err=%v", woke, err)
-	}
-	f.plan()
+	f.freeze(true)
 	f.progress(nil, []string{"A"})
 }
 
 func TestValidateBackendAssignment(t *testing.T) {
-	intent := Intent{Creation: &Inclusion{DataSetID: 4, ClientDataSetID: 7}, PieceCIDs: []string{"p", "q"}}
+	creation := &Inclusion{DataSetID: 4, ClientDataSetID: uint256.FromUint64(7)}
 	tests := []struct {
 		name string
 		ids  []uint64
@@ -656,7 +652,7 @@ func TestValidateBackendAssignment(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateObservation(intent, Observation{Inclusion: &Inclusion{TxHash: hash(1), DataSetID: 4, ClientDataSetID: 7,
+			err := validateObservation(creation, 2, Observation{Inclusion: &Inclusion{TxHash: hash(1), DataSetID: 4, ClientDataSetID: creation.ClientDataSetID,
 				PieceIDs: tc.ids, Success: true}})
 			if (err == nil) != tc.ok {
 				t.Fatalf("validateObservation(%v) = %v; want valid=%v", tc.ids, err, tc.ok)

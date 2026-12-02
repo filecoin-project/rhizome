@@ -27,3 +27,10 @@ Rhizome is a managed service provider (MSP) for Filecoin Onchain Cloud. A client
 The initial release includes client addition, retrieval and deletion; batched protection and repair; client proving; independent monitoring; and funding and settlement. The current implementation is not the release boundary. External Client dataset adoption, automated backend dataset creation, inventory and cleanup of unreported backend effects, public recovery catalogue and MSP handoff, packing, repair-in-place, and PoRep are outside the initial release.
 
 Set numerical targets before making service guarantees: supported piece sizes and workload, AddPieces response latency, time exposed with one copy, time to detect and repair piece/dataset/SP loss, and proof completion under failover. Validate these against correlated SP failures and outage backlogs; three copies by itself does not quantify durability. Follow the [verification plan](design/README.md#remaining-work).
+
+### Simplification changes for review
+
+- **A client revert pauses new work for that admission while its receipt is applicable.** A fork restores demand in background reconciliation. A frozen backend batch may still finish; neither the revert nor the pause authorizes copy removal.
+- **Provider IDs in the operator protection endpoint are backend registry IDs, not configuration aliases.** Renaming an alias or moving a provider to an equivalent URL does not change protection or invalidate retained upload bindings.
+- **Backend registration accepts the full FWSS client dataset ID.** The operator supplies the verifier-assigned dataset ID and transaction hash; Rhizome reads the payer-chosen `uint256` ID from chain.
+- **Storage repair uses scheduled discovery.** New admissions are due immediately. Without a targeted wake, deficient keys are revisited after one minute and fully protected keys after five, plus backlog drain. Verify that this fits the release repair budget.

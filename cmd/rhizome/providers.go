@@ -52,12 +52,12 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			return back, client, closeAll, diagnostic("could not open backend adapter", err)
 		}
 		closers = append(closers, adapter.Close)
-		scopeID := p.scope(cfg.grantIssuer)
+		id := p.storageID()
 		target := clientservice.UploadProvider{
-			ID: clientservice.ProviderID(p.ID), Scope: scopeID, Audience: p.Audience, MaxSize: p.MaxSize,
+			ID: clientservice.ProviderID(id), Audience: p.Audience, MaxSize: p.MaxSize,
 			ServiceURL: p.PDPURL, RetrievalURL: p.RetrievalURL, CreationURL: p.CreationURL, NativeDevnet: p.NativeDevnet,
 		}
-		entry := storage.Provider{ID: p.ID, Scope: scopeID, RetrievalURL: p.RetrievalURL}
+		entry := storage.Provider{ID: id, Payee: p.Payee, RetrievalURL: p.RetrievalURL}
 		if target.NativeDevnet {
 			if binding.ChainID != signerrpc.DevnetChainID {
 				return back, client, closeAll, errors.New("native Curio requires the disposable backend chain")
@@ -77,9 +77,9 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			}
 			entry.Operations, target.Refresh = curio.NewOperations(adapter, wire, p.RetrievalURL), wire.Refresh
 		}
-		targets[provider.ID(p.ID)] = target
+		targets[provider.ID(id)] = target
 		policy.AddConfigured(provider.Configured{
-			ID: provider.ID(p.ID), Approved: p.Approved, Endorsed: p.Endorsed,
+			ID: provider.ID(id), Approved: p.Approved, Endorsed: p.Endorsed,
 			AllowApprovedUpload: p.AllowApprovedUpload, HasCreationEndpoint: p.CreationURL != "",
 		})
 		back.Providers = append(back.Providers, entry)

@@ -177,7 +177,10 @@ func testChain(t *testing.T, cfg Config) *rpc.Client {
 				data[31] = 1 // PDP rail
 				copy(data[3*32+12:4*32], payer[:])
 				copy(data[4*32+12:5*32], payee[:])
-				data[8*32-1] = 91 // FWSS client dataset ID
+				if id != 14 {
+					data[8*32-1] = 91 // FWSS client dataset ID
+					data[7*32] = 0x80 // Preserve the full-width ID on the wire.
+				}
 				data[13*32-1] = byte(id)
 				res.Result = hexutil.Bytes(data[:])
 				if id == 13 {

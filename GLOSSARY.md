@@ -42,7 +42,7 @@ A content-addressed unit of data identified by a PieceCID. Its identity is separ
 A client's protection requirement for one ordered entry in a client request. A deleting interest keeps copies available for proving until on-chain removal is sufficiently confirmed.
 
 **Placement**:
-A specific storage relationship for a piece at an SP, including its backend dataset membership once committed. It is the unit of repair, may serve multiple client storage deals, and remains distinct from other placements of the same piece at the same SP.
+A specific addition of a piece to a backend dataset at an SP. It may serve multiple client storage deals and remains distinct from other additions of the same piece at that SP.
 
 **Placement profile**:
 The storage-relevant dataset properties shared by a client requirement and a matching backend dataset. A placement satisfies only its own profile.

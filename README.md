@@ -124,7 +124,7 @@ For the fast loop, run `go test ./cmd/... ./internal/...`. Durable-work tests st
 Run the same focused durable-work tests as CI with embedded PostgreSQL:
 
 ```sh
-env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned|TestReceiptOutcomeIDs$)' ./internal/platform/postgres ./internal/platform/evm/chainevidence ./internal/clientservice ./internal/txmanager ./internal/proving ./internal/storage
+env -u TEST_DATABASE_URL go test -count=1 -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned)' ./internal/platform/postgres ./internal/platform/evm/chainevidence ./internal/clientservice ./internal/txmanager ./internal/proving ./internal/storage
 ```
 
 The Kubernetes manifests in [`deploy/`](deploy/) install the baseline separately from the service replicas. Create ConfigMap `rhizome-config` with the non-secret `config.yaml` above, Secret `rhizome-runtime` with key `database-url` for the runtime role, Secret `rhizome-migration` with the same key for the migration role, and Secret `rhizome-grant` with key `signing-seed`. Supply secrets from protected files (for example, `kubectl create secret generic rhizome-runtime --from-file=database-url=runtime-db-url`); never put credentials or seed material in the ConfigMap. Both database roles must use the same database and schema/search path; the migration role needs DDL privileges and the runtime role needs schema usage, SELECT on `schema_version`, and application table privileges. Both workloads mount the same configuration and database path, but only the service mounts the grant seed. Restart the Deployment after changing configuration or secrets.

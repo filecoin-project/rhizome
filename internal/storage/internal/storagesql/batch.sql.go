@@ -7,27 +7,28 @@ package storagesql
 
 import (
 	"context"
+
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const batchCandidates = `-- name: BatchCandidates :many
 SELECT id::text AS id, piece_cid FROM (
     SELECT DISTINCT ON (commitment_root) id, piece_cid, commit_by
-    FROM storage_batch_ready_placements
-    WHERE provider_id = $1 AND provider_scope = $2
-    AND required_profile = $3
-    AND registry_id = $4::numeric
+    FROM storage_batch_ready
+    WHERE provider_id = $1 AND required_profile = $2
+    AND payee = $3 AND covered < $4::bigint
     AND retained_until > statement_timestamp() + $5::bigint * interval '1 millisecond'
-    ORDER BY commitment_root, commit_by, id
+    ORDER BY commitment_root, commit_by, retained_until DESC, id
 ) AS ready ORDER BY commit_by, ready.id LIMIT $6
 `
 
 type BatchCandidatesParams struct {
-	ProviderID      string
-	ProviderScope   string
-	RequiredProfile string
-	RegistryID      uint64
-	ReadyMarginMs   int64
-	BatchLimit      int32
+	ProviderID       string
+	RequiredProfile  string
+	Payee            string
+	ProtectionTarget int64
+	ReadyMarginMs    int64
+	BatchLimit       int32
 }
 
 type BatchCandidatesRow struct {
@@ -38,9 +39,9 @@ type BatchCandidatesRow struct {
 func (q *Queries) BatchCandidates(ctx context.Context, arg BatchCandidatesParams) ([]BatchCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, batchCandidates,
 		arg.ProviderID,
-		arg.ProviderScope,
 		arg.RequiredProfile,
-		arg.RegistryID,
+		arg.Payee,
+		arg.ProtectionTarget,
 		arg.ReadyMarginMs,
 		arg.BatchLimit,
 	)
@@ -62,58 +63,47 @@ func (q *Queries) BatchCandidates(ctx context.Context, arg BatchCandidatesParams
 	return items, nil
 }
 
-const consumeBatchReadiness = `-- name: ConsumeBatchReadiness :exec
-UPDATE storage_placements p SET state = NULL, plan_until = NULL, commit_by = NULL
-FROM storage_batch_entries e WHERE e.batch_id = $1::text::uuid AND p.id = e.placement_id
-`
-
-func (q *Queries) ConsumeBatchReadiness(ctx context.Context, batchID string) error {
-	_, err := q.db.Exec(ctx, consumeBatchReadiness, batchID)
-	return err
-}
-
 const countPendingBatches = `-- name: CountPendingBatches :one
 SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-WHERE d.provider_id = $1 AND d.provider_scope = $2
-AND d.profile = $3 AND d.lost_at IS NULL
+WHERE d.provider_id = $1
+AND d.profile = $2 AND d.lost_at IS NULL
 AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp()
 AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
 `
 
 type CountPendingBatchesParams struct {
 	ProviderID      string
-	ProviderScope   string
 	RequiredProfile string
 }
 
 func (q *Queries) CountPendingBatches(ctx context.Context, arg CountPendingBatchesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countPendingBatches, arg.ProviderID, arg.ProviderScope, arg.RequiredProfile)
+	row := q.db.QueryRow(ctx, countPendingBatches, arg.ProviderID, arg.RequiredProfile)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
 }
 
 const dueBatchDestination = `-- name: DueBatchDestination :one
-SELECT p.provider_id, p.provider_scope, p.required_profile, p.registry_id::uint64 AS registry_id
-FROM storage_batch_ready_placements p
-JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS target(id, scope)
-    ON (target.id, target.scope) = (p.provider_id, p.provider_scope)
-WHERE p.retained_until > statement_timestamp() + $3::bigint * interval '1 millisecond'
-AND EXISTS (SELECT 1 FROM storage_eligible_destinations d
-    WHERE (d.provider_id, d.provider_scope, d.registry_id, d.profile) = (p.provider_id, p.provider_scope, p.registry_id, p.required_profile))
-GROUP BY p.provider_id, p.provider_scope, p.required_profile, p.registry_id
-HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment_root) >= $4::bigint)
+SELECT p.provider_id, p.required_profile, p.payee
+FROM storage_batch_ready p
+JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS cfg(id, payee)
+    ON (cfg.id, cfg.payee) = (p.provider_id, p.payee)
+WHERE p.covered < $3::bigint
+AND p.retained_until > statement_timestamp() + $4::bigint * interval '1 millisecond'
+GROUP BY p.provider_id, p.required_profile, p.payee
+HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment_root) >= $5::bigint)
 AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-    WHERE (d.provider_id, d.provider_scope, d.profile) = (p.provider_id, p.provider_scope, p.required_profile)
+    WHERE (d.provider_id, d.profile) = (p.provider_id, p.required_profile)
     AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
     AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
-    AND b.plan_until > statement_timestamp()) < $5::bigint
-ORDER BY min(p.commit_by), p.provider_id, p.provider_scope, p.required_profile, p.registry_id LIMIT 1
+    AND b.plan_until > statement_timestamp()) < $6::bigint
+ORDER BY min(p.commit_by), p.provider_id, p.required_profile LIMIT 1
 `
 
 type DueBatchDestinationParams struct {
 	EligibleProviders []string
-	ProviderScopes    []string
+	EligiblePayees    []string
+	ProtectionTarget  int64
 	ReadyMarginMs     int64
 	BatchLimit        int64
 	MaxPending        int64
@@ -121,34 +111,29 @@ type DueBatchDestinationParams struct {
 
 type DueBatchDestinationRow struct {
 	ProviderID      string
-	ProviderScope   string
 	RequiredProfile string
-	RegistryID      uint64
+	Payee           string
 }
 
 func (q *Queries) DueBatchDestination(ctx context.Context, arg DueBatchDestinationParams) (DueBatchDestinationRow, error) {
 	row := q.db.QueryRow(ctx, dueBatchDestination,
 		arg.EligibleProviders,
-		arg.ProviderScopes,
+		arg.EligiblePayees,
+		arg.ProtectionTarget,
 		arg.ReadyMarginMs,
 		arg.BatchLimit,
 		arg.MaxPending,
 	)
 	var i DueBatchDestinationRow
-	err := row.Scan(
-		&i.ProviderID,
-		&i.ProviderScope,
-		&i.RequiredProfile,
-		&i.RegistryID,
-	)
+	err := row.Scan(&i.ProviderID, &i.RequiredProfile, &i.Payee)
 	return i, err
 }
 
 const freezeBatch = `-- name: FreezeBatch :exec
-INSERT INTO storage_batches (id, dataset_id, target_dataset_id, required_profile, nonce, intent, plan_until)
+INSERT INTO storage_batches (id, dataset_id, target_dataset_id, required_profile, nonce, plan_until)
 VALUES ($1::text::uuid, $2::text::uuid, $3::numeric, $4,
-    $5::numeric, $6::jsonb,
-    clock_timestamp() + $7::bigint * interval '1 millisecond')
+    $5::numeric,
+    clock_timestamp() + $6::bigint * interval '1 millisecond')
 `
 
 type FreezeBatchParams struct {
@@ -157,7 +142,6 @@ type FreezeBatchParams struct {
 	TargetDatasetID uint64
 	RequiredProfile string
 	Nonce           uint64
-	Intent          []byte
 	PlanBudgetMs    int64
 }
 
@@ -168,91 +152,81 @@ func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error 
 		arg.TargetDatasetID,
 		arg.RequiredProfile,
 		arg.Nonce,
-		arg.Intent,
 		arg.PlanBudgetMs,
 	)
 	return err
 }
 
 const freezeBatchEntries = `-- name: FreezeBatchEntries :exec
-INSERT INTO storage_batch_entries (batch_id, entry_index, placement_id, piece_cid)
-SELECT $1::text::uuid, candidate.entry_index - 1, p.id, p.piece_cid
-FROM unnest($2::text[]) WITH ORDINALITY AS candidate(placement, entry_index)
-JOIN storage_placements p ON p.id = candidate.placement::uuid
+INSERT INTO storage_batch_entries (batch_id, entry_index, source_id, piece_cid)
+SELECT $1::text::uuid, candidate.entry_index - 1, s.id, s.piece_cid
+FROM unnest($2::text[]) WITH ORDINALITY AS candidate(source, entry_index)
+JOIN storage_staged_sources s ON s.id = candidate.source::uuid
 `
 
 type FreezeBatchEntriesParams struct {
-	BatchID      string
-	PlacementIds []string
+	BatchID   string
+	SourceIds []string
 }
 
 func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntriesParams) error {
-	_, err := q.db.Exec(ctx, freezeBatchEntries, arg.BatchID, arg.PlacementIds)
+	_, err := q.db.Exec(ctx, freezeBatchEntries, arg.BatchID, arg.SourceIds)
 	return err
 }
 
 const lockBatchCandidateSources = `-- name: LockBatchCandidateSources :exec
 SELECT s.id FROM unnest($1::text[]) AS candidate(id)
-JOIN storage_placements p ON p.id = candidate.id::uuid
-JOIN storage_staged_sources s ON s.id = p.source_id
-ORDER BY s.piece_cid, s.provider_id COLLATE "C", s.provider_scope COLLATE "C",
-    s.reference COLLATE "C", s.access_mode COLLATE "C", s.access_scope COLLATE "C" FOR SHARE OF s
+JOIN storage_staged_sources s ON s.id = candidate.id::uuid
+ORDER BY s.piece_cid, s.provider_id COLLATE "C", s.reference COLLATE "C",
+    s.access_mode COLLATE "C", s.access_scope COLLATE "C" FOR SHARE OF s
 `
 
-func (q *Queries) LockBatchCandidateSources(ctx context.Context, placementIds []string) error {
-	_, err := q.db.Exec(ctx, lockBatchCandidateSources, placementIds)
+func (q *Queries) LockBatchCandidateSources(ctx context.Context, sourceIds []string) error {
+	_, err := q.db.Exec(ctx, lockBatchCandidateSources, sourceIds)
 	return err
 }
 
 const lockBatchDestination = `-- name: LockBatchDestination :exec
 SELECT pg_advisory_xact_lock(hashtextextended(
-    json_build_array('storage batch destination', $1::text,
-        $2::text, $3::text)::text, 0))
+    json_build_array('storage batch destination', $1::text, $2::text)::text, 0))
 `
 
 type LockBatchDestinationParams struct {
 	ProviderID      string
-	ProviderScope   string
 	RequiredProfile string
 }
 
 func (q *Queries) LockBatchDestination(ctx context.Context, arg LockBatchDestinationParams) error {
-	_, err := q.db.Exec(ctx, lockBatchDestination, arg.ProviderID, arg.ProviderScope, arg.RequiredProfile)
+	_, err := q.db.Exec(ctx, lockBatchDestination, arg.ProviderID, arg.RequiredProfile)
 	return err
 }
 
 const lockNextDataset = `-- name: LockNextDataset :one
 SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
 FROM storage_datasets
-WHERE provider_id = $1 AND provider_scope = $2
-AND profile = $3 AND new_work_after IS NOT NULL
-AND registry_id = $4::numeric
+WHERE provider_id = $1
+AND profile = $2 AND new_work_after IS NOT NULL
+AND payee = $3
 ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE
 `
 
 type LockNextDatasetParams struct {
 	ProviderID      string
-	ProviderScope   string
 	RequiredProfile string
-	RegistryID      uint64
+	Payee           string
 }
 
 type LockNextDatasetRow struct {
 	ID                  string
 	AssignedDatasetID   uint64
-	ClientDatasetID     uint64
+	ClientDatasetID     uint256.Int
 	CreationTxHash      string
 	CreationBlockHash   string
 	CreationBlockNumber uint64
 }
 
 func (q *Queries) LockNextDataset(ctx context.Context, arg LockNextDatasetParams) (LockNextDatasetRow, error) {
-	row := q.db.QueryRow(ctx, lockNextDataset,
-		arg.ProviderID,
-		arg.ProviderScope,
-		arg.RequiredProfile,
-		arg.RegistryID,
-	)
+	row := q.db.QueryRow(ctx, lockNextDataset, arg.ProviderID, arg.RequiredProfile, arg.Payee)
 	var i LockNextDatasetRow
 	err := row.Scan(
 		&i.ID,
@@ -266,28 +240,37 @@ func (q *Queries) LockNextDataset(ctx context.Context, arg LockNextDatasetParams
 }
 
 const recheckBatchCandidates = `-- name: RecheckBatchCandidates :many
-SELECT p.id::text AS id, (p.commit_by <= statement_timestamp())::boolean AS due
+SELECT p.id::text AS id, p.piece_cid, (p.commit_by <= statement_timestamp())::boolean AS due
 FROM unnest($1::text[]) WITH ORDINALITY AS candidate(id, entry_index)
-JOIN storage_batch_ready_placements p ON p.id = candidate.id::uuid
-WHERE p.retained_until > clock_timestamp() + $2::bigint * interval '1 millisecond'
-AND (SELECT count(DISTINCT x.registry_id) FROM storage_established_placements x
-    WHERE (x.piece_cid, x.required_profile) = (p.piece_cid, p.required_profile)) < $3::bigint
+JOIN storage_batch_ready p ON p.id = candidate.id::uuid
+WHERE p.required_profile = $2 AND p.payee = $3
+    AND p.covered < $4::bigint
+    AND p.retained_until > clock_timestamp() + $5::bigint * interval '1 millisecond'
 ORDER BY candidate.entry_index
 `
 
 type RecheckBatchCandidatesParams struct {
-	PlacementIds     []string
-	ReadyMarginMs    int64
+	SourceIds        []string
+	RequiredProfile  string
+	Payee            string
 	ProtectionTarget int64
+	ReadyMarginMs    int64
 }
 
 type RecheckBatchCandidatesRow struct {
-	ID  string
-	Due bool
+	ID       string
+	PieceCid []byte
+	Due      bool
 }
 
 func (q *Queries) RecheckBatchCandidates(ctx context.Context, arg RecheckBatchCandidatesParams) ([]RecheckBatchCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, recheckBatchCandidates, arg.PlacementIds, arg.ReadyMarginMs, arg.ProtectionTarget)
+	rows, err := q.db.Query(ctx, recheckBatchCandidates,
+		arg.SourceIds,
+		arg.RequiredProfile,
+		arg.Payee,
+		arg.ProtectionTarget,
+		arg.ReadyMarginMs,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +278,7 @@ func (q *Queries) RecheckBatchCandidates(ctx context.Context, arg RecheckBatchCa
 	var items []RecheckBatchCandidatesRow
 	for rows.Next() {
 		var i RecheckBatchCandidatesRow
-		if err := rows.Scan(&i.ID, &i.Due); err != nil {
+		if err := rows.Scan(&i.ID, &i.PieceCid, &i.Due); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -44,7 +44,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	}
 	cfg := evm.Config{ChainID: call.ChainID, FWSS: common.HexToAddress("0x4"),
 		Verifier: common.HexToAddress(call.Target), Sender: common.HexToAddress(call.Sender)}
-	const scope, dataset = "test-proof", uint64(72)
+	const dataset = uint64(72)
 	client := newProofClientDataset(t, ctx, pools[0], requests, cfg, dataset)
 	otherCfg := cfg
 	otherCfg.ChainID++
@@ -70,8 +70,8 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	if err != nil || takeover.datasetID != client.datasetID {
 		t.Fatalf("takeover lost proof dataset %s: %+v, %v", client.datasetID, takeover, err)
 	}
-	if err := first.EnqueueAction(ctx, original, admissions, requests, basis, incarnation, cfg.FWSS.Hex(), scope,
-		"stale", []byte("old challenge"), true, call); !errors.Is(err, ErrLostLease) {
+	if err := first.EnqueueAction(ctx, original, admissions, requests, basis, incarnation, cfg.FWSS.Hex(),
+		[]byte("old challenge"), true, call); !errors.Is(err, ErrLostLease) {
 		t.Fatalf("stale action publish: %v", err)
 	}
 	if _, err := requests.ClaimDue(ctx, time.Minute); !errors.Is(err, txmanager.ErrNotFound) {
@@ -80,8 +80,8 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	if err := pgx.BeginFunc(ctx, pools[1], func(tx pgx.Tx) error { return chainevidence.AdvanceBasis(ctx, tx, call.ChainID) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.EnqueueAction(ctx, takeover, admissions, requests, basis, incarnation, cfg.FWSS.Hex(), scope,
-		"old branch", []byte("old challenge"), true, call); !errors.Is(err, ErrDatasetChanged) {
+	if err := next.EnqueueAction(ctx, takeover, admissions, requests, basis, incarnation, cfg.FWSS.Hex(),
+		[]byte("old challenge"), true, call); !errors.Is(err, ErrDatasetChanged) {
 		t.Fatalf("old-branch action publish: %v", err)
 	}
 	basis, err = requests.CurrentBasis(ctx, call.ChainID)
@@ -89,44 +89,42 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	revalidateProofCreation(t, ctx, requests, client)
-	if err := next.EnqueueAction(ctx, takeover, admissions, requests, basis, incarnation, cfg.FWSS.Hex(), scope,
-		"current", []byte("new challenge"), true, call); err != nil {
+	if err := next.EnqueueAction(ctx, takeover, admissions, requests, basis, incarnation, cfg.FWSS.Hex(),
+		[]byte("new challenge"), true, call); err != nil {
 		t.Fatal(err)
 	}
 	claim, err := requests.ClaimDue(ctx, time.Minute)
-	if err != nil || !bytes.Equal(claim.Call.Data, call.Data) || claim.Call.Value != call.Value {
+	if err != nil || !bytes.Equal(claim.Call.Data, call.Data) || claim.Call.Value != call.Value || claim.Call.GasLimit != call.GasLimit {
 		t.Fatalf("approved action did not retain the exact executable request: %+v, %v", claim, err)
 	}
 	var actionID pgtype.UUID
 	if err := actionID.Scan(claim.ID); err != nil {
 		t.Fatal(err)
 	}
-	intent, err := first.GetAction(ctx, scope, actionID)
-	if err != nil || intent.Incarnation != incarnation || intent.Key != "current" || string(intent.Expected) != "new challenge" {
+	intent, err := first.GetAction(ctx, actionID)
+	if err != nil || intent.Incarnation != incarnation || string(intent.Expected) != "new challenge" {
 		t.Fatalf("request lacks its matching current proof intent: %+v, %v", intent, err)
 	}
 
-	// Publication must not wait on a Client dataset lock, and a wake
-	// arriving during a lease must survive its finish.
-	wake := func() {
-		t.Helper()
-		if err := pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `SELECT id FROM client_datasets WHERE id = $1 FOR UPDATE`, takeover.datasetID); err != nil {
-				return err
-			}
-			deadline, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			return pgx.BeginFunc(deadline, pools[1], func(tx pgx.Tx) error { return WakeDataset(deadline, tx, takeover.datasetID) })
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	wake()
+	// Publish a real receipt while a dataset worker is leased and another
+	// transaction holds the Client dataset lock. The publish must not need
+	// that lock, and the pending wake must survive the worker's finish.
+	receipt := issueProofFixture(t, ctx, pools[1], requests, claim, actionID, 41)
+	requireProofError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		return WakeDataset(ctx, tx, takeover.datasetID)
+	}))
 	active, err := first.Claim(ctx, cfg.ChainID, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wake()
+	requireProofError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT id FROM client_datasets WHERE id = $1 FOR UPDATE`, takeover.datasetID); err != nil {
+			return err
+		}
+		deadline, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return requests.RecordReceipt(deadline, claim, receipt, time.Hour)
+	}))
 	if err := first.Finish(ctx, active, waitForWake); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +134,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	}
 }
 
-func TestPostgresProofReopenedActionsDrainOneWake(t *testing.T) {
+func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	pool := pools[0]
 	requireProofError(t, postgres.Migrate(ctx, pool))
@@ -155,19 +153,12 @@ func TestPostgresProofReopenedActionsDrainOneWake(t *testing.T) {
 		requireProofError(t, err)
 		return lease
 	}
-	enqueue := func(lease Lease, key string) error {
+	enqueue := func(lease Lease, preconditions string) error {
 		t.Helper()
 		basis, err := requests.CurrentBasis(ctx, cfg.ChainID)
 		requireProofError(t, err)
-		return saved.EnqueueAction(ctx, lease, admissions, requests, basis, incarnation, cfg.FWSS.Hex(), "test-proof",
-			key, []byte(key), true, call)
-	}
-	reconcile := func() {
-		t.Helper()
-		allowed, err := saved.ReconcileOutcome(ctx, claimWork(), requests)
-		if err != nil || allowed {
-			t.Fatalf("plan attempted before requests were reconciled: %t, %v", allowed, err)
-		}
+		return saved.EnqueueAction(ctx, lease, admissions, requests, basis, incarnation, cfg.FWSS.Hex(),
+			[]byte(preconditions), true, call)
 	}
 	include := func(n uint64) (pgtype.UUID, txmanager.Receipt) {
 		t.Helper()
@@ -175,24 +166,13 @@ func TestPostgresProofReopenedActionsDrainOneWake(t *testing.T) {
 		requireProofError(t, err)
 		var id pgtype.UUID
 		requireProofError(t, id.Scan(claim.ID))
-		_, err = requests.ReserveNonce(ctx, claim, 1)
-		requireProofError(t, err)
-		hash := common.BigToHash(uintArg(n)).Hex()
-		// Put the proof in its possibly-issued state; exercise real publication
-		// and application without starting the network sender.
-		_, err = pool.Exec(ctx, `WITH saved AS (
-			INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
-			VALUES ($1, 1, $2, $3, '\x01', true) RETURNING request_id
-		) UPDATE tx_requests SET state = 'signed' WHERE id = (SELECT request_id FROM saved)`, id, cfg.ChainID, hash)
-		requireProofError(t, err)
-		receipt := txmanager.Receipt{TxHash: hash, BlockHash: hash, BlockNumber: n, Success: true}
+		receipt := issueProofFixture(t, ctx, pool, requests, claim, id, n)
 		requireProofError(t, requests.RecordReceipt(ctx, claim, receipt, time.Hour))
 		return id, receipt
 	}
 
 	requireProofError(t, enqueue(claimWork(), "old action"))
 	old, oldReceipt := include(41)
-	reconcile() // frees the new action slot, but the request remains durable
 	requireProofError(t, enqueue(claimWork(), "new action"))
 	newer, newerReceipt := include(42)
 
@@ -215,15 +195,14 @@ func TestPostgresProofReopenedActionsDrainOneWake(t *testing.T) {
 			t.Fatalf("unexpected request during branch revalidation: %s", claim.ID)
 		}
 	}
-	reconcile()
-	reconcile() // no producer wakes between these two applications
 	lease := claimWork()
 	if err := enqueue(lease, "third action"); !errors.Is(err, ErrDatasetChanged) {
 		t.Fatalf("reopened historical action did not block a new action: %v", err)
 	}
-	requireProofError(t, saved.Finish(ctx, lease, waitForWake))
+	worker := NewWorker(saved, admissions, nil, requests, nil, cfg, nil, nil)
+	requireProofError(t, worker.advanceProving(ctx, lease))
 	if _, err := saved.Claim(ctx, cfg.ChainID, time.Minute); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("coalesced applications left phantom due work: %v", err)
+		t.Fatalf("blocked dataset should wait for a request wake: %v", err)
 	}
 
 	forceProofRequestDue(t, ctx, pool, old)
@@ -235,7 +214,6 @@ func TestPostgresProofReopenedActionsDrainOneWake(t *testing.T) {
 	oldReceipt.BlockHash = common.BigToHash(uintArg(43)).Hex()
 	oldReceipt.BlockNumber = 43
 	requireProofError(t, requests.RecordReceipt(ctx, oldClaim, oldReceipt, time.Hour))
-	reconcile()
 	requireProofError(t, enqueue(claimWork(), "third action"))
 }
 
@@ -265,18 +243,17 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	}
 
 	id := uintArg(dataset)
-	state := expected{Version: 1, Kind: Activate, Dataset: dataset, NextChallenge: 28,
+	state := expected{Kind: Activate, Dataset: dataset, NextChallenge: 28,
 		Schedule: schedule{Period: 10, Window: 5, Count: 1}}
 	data := pdp.PackNextProvingPeriod(id, uintArg(state.NextChallenge), nil)
 	call := txmanager.Call{ChainID: cfg.ChainID, Sender: cfg.Sender.Hex(), Target: cfg.Verifier.Hex(), Data: data, GasLimit: 110_000}
-	state.CallHash = callHash(call.Data, call.Value)
 	action := &Action{state: state}
 	payload, err := action.PersistedState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saved.EnqueueAction(ctx, lease, worker.admission, requests, basis, incarnation, worker.fwss, worker.ProofScope(),
-		action.Key().Hex(), payload, false, call); err != nil {
+	if err := saved.EnqueueAction(ctx, lease, worker.admission, requests, basis, incarnation, worker.fwss,
+		payload, false, call); err != nil {
 		t.Fatal(err)
 	}
 	claim, err := requests.ClaimDue(ctx, time.Minute)
@@ -355,7 +332,7 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	check("obsolete action can stop without restored membership", false, nil)
 	readRPC.setHead(head)
 	revalidateProofCreation(t, ctx, requests, client)
-	check("same receipt is usable again before Client reapplies it", true, nil)
+	check("same receipt is usable once revalidated", true, nil)
 
 	forceProofRequestDue(t, ctx, pool, client.requestID)
 	creationClaim, err := requests.ClaimDue(ctx, time.Minute)
@@ -367,7 +344,7 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	replacementHash := common.BigToHash(uintArg(101))
 	readRPC.parent = proofBlock(incarnation.CreationBlock, replacementHash, common.Hash{})
 	readRPC.setHead(proofBlock(20, common.BigToHash(uintArg(21)), replacementHash))
-	check("orphaned creation cannot issue before Client reapplies", false, nil)
+	check("orphaned creation cannot issue", false, nil)
 
 	creationClaim, err = requests.ClaimDue(ctx, time.Minute)
 	requireProofError(t, err)
@@ -377,18 +354,17 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	replacement := client.receipt
 	replacement.BlockHash = replacementHash.Hex()
 	requireProofError(t, requests.RecordReceipt(ctx, creationClaim, replacement, time.Hour))
-	projectProofCreation(t, ctx, pool, requests, client.requestID)
 	current, err := worker.admission.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
 	requireProofError(t, err)
 	if current == incarnation || current.VerifierDatasetID != dataset {
-		t.Fatalf("Client did not apply new incarnation using the same numeric target: %+v", current)
+		t.Fatalf("Client did not expose new incarnation using the same numeric target: %+v", current)
 	}
 	check("old action cannot issue against a reused numeric target", false, nil)
 
 	// The RPC can return to the original branch while the Client database
 	// still exposes the replacement incarnation. Keep the saved action.
 	readRPC.setHead(head)
-	check("restored creation awaits matching Client projection", false, errProofMembershipUnavailable)
+	check("restored creation awaits matching durable outcome", false, errProofMembershipUnavailable)
 	forceProofRequestDue(t, ctx, pool, client.requestID)
 	creationClaim, err = requests.ClaimDue(ctx, time.Minute)
 	requireProofError(t, err)
@@ -397,15 +373,14 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	}
 	requireProofError(t, requests.ClearReceipt(ctx, creationClaim, 0))
 	revalidateProofCreation(t, ctx, requests, client)
-	projectProofCreation(t, ctx, pool, requests, client.requestID)
 	restored, err := worker.admission.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
 	requireProofError(t, err)
-	if restored.CreationInclusionRevision == incarnation.CreationInclusionRevision {
-		t.Fatal("restored creation did not receive a new inclusion revision")
+	if restored != incarnation {
+		t.Fatalf("restored creation did not recover its exact binding: %+v", restored)
 	}
-	check("same exact creation is sendable under the new revision", true, nil)
+	check("restored exact creation is sendable again", true, nil)
 
-	retained, err := saved.GetAction(ctx, worker.ProofScope(), actionID)
+	retained, err := saved.GetAction(ctx, actionID)
 	if err != nil || retained.Incarnation != incarnation {
 		t.Fatalf("reorg changed original action intent: %+v, %v", retained, err)
 	}
@@ -454,6 +429,20 @@ type proofClientFixture struct {
 	receipt              txmanager.Receipt
 }
 
+// Reserve the nonce normally and seed the possibly-issued attempt without
+// running the external sender. All outcome publication uses Txmanager.
+func issueProofFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,
+	claim txmanager.Claim, id pgtype.UUID, block uint64) txmanager.Receipt {
+	t.Helper()
+	_, err := requests.ReserveNonce(ctx, claim, 1)
+	requireProofError(t, err)
+	hash := common.BigToHash(uintArg(block)).Hex()
+	_, err = pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
+		VALUES ($1, 1, $2, $3, '\x01', true)`, id, claim.Call.ChainID, hash)
+	requireProofError(t, err)
+	return txmanager.Receipt{TxHash: hash, BlockHash: hash, BlockNumber: block, Success: true}
+}
+
 func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,
 	cfg evm.Config, verifierDatasetID uint64) proofClientFixture {
 	t.Helper()
@@ -479,23 +468,22 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 		if err := RegisterDataset(ctx, tx, f.datasetID, cfg.ChainID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO client_admissions (id, transaction_request_id, client_dataset_ref,
+		if _, err := tx.Exec(ctx, `INSERT INTO client_admissions (id, client_dataset_ref,
 			client, chain_id, fwss, payer, payee, add_nonce, create_nonce, client_dataset_id, binding, entry_count)
-			VALUES ($1, $1, $2, 'alice', $3, $4, $5, $5, 43, 42, 42, '\x01', 1)`,
+			VALUES ($1, $2, 'alice', $3, $4, $5, $5, 43, 42, 42, '\x01', 1)`,
 			f.requestID, f.datasetID, cfg.ChainID, fwss, call.Sender); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `WITH upload AS (
-			INSERT INTO client_uploads (client, chain_id, fwss, provider_id, provider_scope,
+			INSERT INTO client_uploads (client, chain_id, fwss, provider_id,
 				creation_deadline, max_size, piece_cid, piece_size)
-			VALUES ('alice', $1, $2, 'provider', 'scope', clock_timestamp(), 1024, $3, $4) RETURNING id
+			VALUES ('alice', $1, $2, 'provider', clock_timestamp(), 1024, $3, $4) RETURNING id
 		) INSERT INTO client_entries (admission_id, entry_index, client, chain_id, fwss, upload_id, piece_cid)
 		SELECT $5, 0, 'alice', $1, $2, upload.id, $6 FROM upload`,
 			cfg.ChainID, fwss, piece.String(), piece.RawSize(), f.requestID, piece.Bytes); err != nil {
 			return err
 		}
-		_, err := requests.Enqueue(ctx, tx, f.requestID, txmanager.CallerClient, f.requestID, f.datasetID, call, fwss, 1, nil, nil)
-		return err
+		return requests.EnqueueClient(ctx, tx, f.requestID, f.datasetID, call, fwss, 1, nil, nil)
 	}))
 	claim, err := requests.ClaimDue(ctx, time.Minute)
 	requireProofError(t, err)
@@ -508,27 +496,7 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 	f.receipt = txmanager.Receipt{BlockHash: common.BigToHash(uintArg(100)).Hex(), BlockNumber: 8,
 		Success: true, DatasetID: &verifierDatasetID, PieceIDs: []uint64{1}}
 	requireProofError(t, requests.RecordReceipt(ctx, claim, f.receipt, time.Hour))
-	projectProofCreation(t, ctx, pool, requests, f.requestID)
 	return f
-}
-
-func projectProofCreation(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store, id pgtype.UUID) {
-	t.Helper()
-	req, err := requests.GetRequest(ctx, id)
-	requireProofError(t, err)
-	receipt := req.Outcome.Receipt
-	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO client_inclusions (admission_id, chain_id, inclusion_revision,
-			dataset_id, block_hash, block_number, transaction_hash, first_piece_id, entry_count)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)`,
-			id, req.Call.ChainID, req.Outcome.InclusionRevision, *receipt.DatasetID,
-			receipt.BlockHash, receipt.BlockNumber, receipt.TxHash, receipt.PieceIDs[0]); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE client_admissions SET applied_outcome_revision = $2, current_inclusion_revision = $3 WHERE id = $1`,
-			id, req.Outcome.Revision, req.Outcome.InclusionRevision)
-		return err
-	}))
 }
 
 func revalidateProofCreation(t *testing.T, ctx context.Context, requests *txmanager.Store, f proofClientFixture) {

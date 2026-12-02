@@ -45,7 +45,7 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	if provider.NativeDevnet {
 		validURL = pdphttp.ValidLoopbackURL
 	}
-	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Scope == "" || provider.Audience == "" ||
+	if !found || provider.ID != ProviderID(id) || provider.ID == "" || provider.Audience == "" ||
 		provider.Refresh == nil || !validURL(provider.CreationURL) || !validURL(provider.RetrievalURL) || !validURL(provider.ServiceURL) ||
 		provider.MaxSize < 127 || provider.MaxSize > devnetwitness.MaxRawSize {
 		return response, apiError(http.StatusServiceUnavailable, "no eligible direct upload provider")
@@ -55,7 +55,7 @@ func (a *httpAdapter) Preflight(ctx context.Context, req pdphttp.PreflightReques
 	}
 	constraints.MaxSize = provider.MaxSize
 	constraints.CreationDeadline = time.Now().UTC().Add(cfg.GrantTTL).Truncate(time.Second)
-	upload, err := core.db.CreateDeploymentUpload(ctx, core.deployment, core.client, provider.ID, provider.Scope, constraints)
+	upload, err := core.db.CreateDeploymentUpload(ctx, core.deployment, core.client, provider.ID, constraints)
 	if err != nil {
 		return response, apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 	}

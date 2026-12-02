@@ -73,8 +73,8 @@ func runDatasetOperator(ctx context.Context, pool *pgxpool.Pool, store *storage.
 		return diagnostic("backend dataset registration could not verify creation", err)
 	}
 	id, err := store.RegisterDataset(ctx, storage.DatasetRegistration{
-		ProviderID: selected.ID, ProviderScope: selected.scope(cfg.grantIssuer), RegistryID: r.ProviderID,
-		Profile: r.Profile, Payer: r.Payer.Hex(), Payee: r.Payee.Hex(), Branch: branch,
+		ProviderID: selected.storageID(),
+		Profile:    r.Profile, Payer: r.Payer.Hex(), Payee: r.Payee.Hex(), Branch: branch,
 		Creation: storage.Inclusion{TxHash: r.TxHash.Hex(), BlockHash: r.BlockHash.Hex(), BlockNumber: r.BlockNumber,
 			DataSetID: r.DataSetID, ClientDataSetID: r.ClientDataSetID, Success: r.Success, Finalized: r.Finalized},
 	})

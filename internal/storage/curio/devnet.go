@@ -128,7 +128,8 @@ type nativePullPiece struct {
 func (p *DevnetOperations) pullAuthorization(ctx context.Context, id [16]byte, piece []byte) ([]byte, error) {
 	// Skiff identifies a pull by the hash of extraData. The persisted transfer
 	// UUID and the dev signer's deterministic signatures reproduce that exact
-	// hash on takeover. The two high bits separate pull IDs from uint64 work.
+	// hash on takeover. The high bits use a separate range from the harness
+	// provisioning IDs and locally selected backend add nonces.
 	clientID := new(big.Int).SetBytes(id[:])
 	nonce := new(big.Int).SetBit(clientID, 129, 1)
 	clientID.SetBit(clientID, 128, 1)

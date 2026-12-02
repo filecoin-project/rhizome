@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 func (c *Client) head(ctx context.Context) (*chainevidence.Block, error) {
@@ -121,7 +122,7 @@ func (c *Client) priorInclusionBlock(ctx context.Context, number uint64) (*chain
 	return block, nil
 }
 
-func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, datasetID, clientID uint64) error {
+func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, datasetID uint64, clientID uint256.Int) error {
 	info, err := c.readDatasetBinding(ctx, view.Hash, datasetID)
 	if err != nil {
 		return err
@@ -129,8 +130,9 @@ func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, da
 	if info.PdpRailId.Sign() == 0 {
 		return ErrDatasetCreationLost
 	}
+	boundID, ok := uint256.FromBig(info.ClientDataSetId)
 	if info.Payer != c.cfg.Payer || info.Payee != c.cfg.Payee || info.ServiceProvider != c.cfg.Payee ||
-		info.ClientDataSetId.Cmp(uintBig(clientID)) != 0 || info.DataSetId.Cmp(uintBig(datasetID)) != 0 {
+		!ok || boundID != clientID || info.DataSetId.Cmp(uintBig(datasetID)) != 0 {
 		return errors.New("backend dataset has an unexpected FWSS binding")
 	}
 	return nil

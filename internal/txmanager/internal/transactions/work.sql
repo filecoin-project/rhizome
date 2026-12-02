@@ -1,13 +1,12 @@
 -- name: ClaimDue :one
 WITH due AS (
     SELECT a.id FROM tx_requests a JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
-    WHERE a.format = 1
-      AND (a.claim_at <= statement_timestamp()
+    WHERE (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
       AND (sqlc.narg(scope_chain)::bigint IS NULL OR
            a.chain_id = sqlc.narg(scope_chain)::bigint AND a.sender = sqlc.arg(scope_sender)::text
            AND a.target = sqlc.arg(scope_target)::text AND a.fwss = sqlc.arg(scope_fwss)::text
-           AND a.caller_module IN ('client', 'proving') AND a.caller_scope IN ('', sqlc.arg(proof_scope)::text))
+           AND (a.caller_module = 'client' OR sqlc.arg(can_prove)::boolean))
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -18,20 +17,19 @@ FROM due WHERE a.id = due.id
 RETURNING a.id, a.generation, a.sender_nonce;
 
 -- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
-       a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
+SELECT a.id, a.caller_module, a.chain_id, a.fwss, a.sender, a.target, a.value,
+       a.gas_limit, a.calldata, a.state, a.validated_branch,
        a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
        a.append_client_dataset_id, a.append_payer, a.append_payee,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
-       mined.signed_hash AS receipt_tx_hash,
-       r.block_hash, r.block_number, r.success, r.dataset_id, r.piece_ids::numeric[] AS piece_ids, r.raw
+       coalesce(CASE WHEN a.state = 'canceled' THEN replacement.signed_hash ELSE s.signed_hash END, '')::text AS receipt_tx_hash,
+       a.receipt_block_hash AS block_hash, a.receipt_block_number AS block_number,
+       a.receipt_dataset_id AS dataset_id, a.receipt_first_piece_id, a.expected_entry_count
 FROM tx_requests a
 JOIN chain_reconciliation_basis b ON b.chain_id = a.chain_id
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
 LEFT JOIN tx_attempts replacement ON replacement.request_id = a.id AND replacement.attempt_number = 2
-LEFT JOIN tx_receipts r ON r.request_id = a.id AND r.block_hash = a.receipt_block_hash
-LEFT JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
 WHERE a.id = $1;
 
 -- name: FindRequestByHash :one
@@ -45,7 +43,7 @@ WHERE a.id = $1;
 
 -- name: OldestDue :one
 SELECT claim_at, statement_timestamp()::timestamptz AS now FROM tx_requests
-WHERE format = 1 AND receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
+WHERE receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
 ORDER BY claim_at LIMIT 1;
 
 -- name: AssignSenderNonce :exec
@@ -56,11 +54,8 @@ SELECT (signed_hash = sqlc.arg(hash)::text AND signed_bytes = sqlc.arg(raw)::byt
 FROM tx_attempts WHERE request_id = sqlc.arg(id) AND attempt_number = 1;
 
 -- name: SaveSigned :exec
-WITH signed AS (
-    UPDATE tx_requests SET state = 'signed' WHERE id = sqlc.arg(id) RETURNING id, chain_id
-)
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 1, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea FROM signed;
+SELECT id, 1, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea FROM tx_requests WHERE id = sqlc.arg(id);
 
 -- name: CurrentBasis :one
 SELECT branch FROM chain_reconciliation_basis WHERE chain_id = sqlc.arg(chain_id)::bigint;
@@ -91,44 +86,26 @@ SELECT EXISTS (
 )::boolean;
 
 -- name: StopBeforeIssue :exec
-UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL,
-    outcome_revision = outcome_revision + 1, lease_until = NULL, due_at = NULL
+UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL, lease_until = NULL, due_at = NULL
 WHERE id = $1;
 
 -- name: Renew :exec
 UPDATE tx_requests SET lease_until = clock_timestamp() + (sqlc.arg(lease_us)::bigint * interval '1 microsecond')
 WHERE id = sqlc.arg(id);
 
--- name: MarkSubmitted :exec
-UPDATE tx_requests SET state = 'submitted', lease_until = NULL,
-    due_at = least(due_at, clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond'))
-WHERE id = sqlc.arg(id);
-
--- name: InsertReceipt :execrows
-INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids, raw)
-VALUES (sqlc.arg(request_id), sqlc.arg(attempt_number), sqlc.arg(block_hash), sqlc.arg(block_number)::numeric,
-        sqlc.arg(success), sqlc.narg(dataset_id)::numeric, sqlc.arg(piece_ids)::numeric[]::uint64[], sqlc.narg(raw))
-ON CONFLICT (request_id, block_hash) DO NOTHING;
-
--- name: ReceiptMatches :one
-SELECT (attempt_number = sqlc.arg(attempt_number) AND block_number = sqlc.arg(block_number)::numeric AND success = sqlc.arg(success)::boolean
-    AND dataset_id IS NOT DISTINCT FROM sqlc.narg(dataset_id)::numeric
-    AND piece_ids::numeric[] = sqlc.arg(piece_ids)::numeric[])::boolean AS matches
-FROM tx_receipts WHERE request_id = sqlc.arg(request_id) AND block_hash = sqlc.arg(block_hash);
-
--- name: ApplyReceipt :exec
+-- name: ApplyReceipt :execrows
 UPDATE tx_requests SET state = sqlc.arg(state), receipt_block_hash = sqlc.arg(block_hash)::text,
-    outcome_revision = outcome_revision + (receipt_block_hash IS DISTINCT FROM sqlc.arg(block_hash)::text)::integer,
-    inclusion_revision = CASE WHEN sqlc.arg(state)::text = 'confirmed'
-        THEN CASE WHEN receipt_block_hash IS NOT DISTINCT FROM sqlc.arg(block_hash)::text
-            THEN inclusion_revision ELSE outcome_revision + 1 END END,
-    validated_branch = sqlc.arg(branch)::bigint,
+    receipt_block_number = sqlc.arg(block_number)::numeric, receipt_dataset_id = sqlc.narg(dataset_id)::numeric,
+    receipt_first_piece_id = sqlc.narg(first_piece_id)::numeric, validated_branch = sqlc.arg(branch)::bigint,
     lease_until = NULL, due_at = least(due_at, clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond'))
-WHERE id = sqlc.arg(id);
+WHERE id = sqlc.arg(id) AND (receipt_block_hash IS NULL OR
+    (state, receipt_block_hash, receipt_block_number, receipt_dataset_id, receipt_first_piece_id)
+        IS NOT DISTINCT FROM (sqlc.arg(state)::text, sqlc.arg(block_hash)::text, sqlc.arg(block_number)::numeric,
+                              sqlc.narg(dataset_id)::numeric, sqlc.narg(first_piece_id)::numeric));
 
 -- name: ClearReceipt :exec
-UPDATE tx_requests SET state = 'submitted', receipt_block_hash = NULL, inclusion_revision = NULL,
-    outcome_revision = outcome_revision + 1, validated_branch = NULL,
+UPDATE tx_requests SET state = 'pending', receipt_block_hash = NULL, receipt_block_number = NULL,
+    receipt_dataset_id = NULL, receipt_first_piece_id = NULL, validated_branch = NULL,
     lease_until = NULL, due_at = least(due_at, clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond'))
 WHERE id = sqlc.arg(id);
 
@@ -157,6 +134,3 @@ SELECT l.caller_module, l.wake_key, l.sender_nonce, (s.request_id IS NOT NULL)::
 FROM locked l LEFT JOIN tx_attempts s ON s.request_id = l.id AND s.attempt_number = 1
 LEFT JOIN tx_attempts replacement ON replacement.request_id = l.id AND replacement.attempt_number = 2
 WHERE l.generation = sqlc.arg(generation)::bigint AND l.lease_until > clock_timestamp();
-
--- name: LockOutcomeRequest :one
-SELECT id FROM tx_requests WHERE id = $1 FOR SHARE;

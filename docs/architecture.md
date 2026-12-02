@@ -134,11 +134,11 @@ Operators register pre-provisioned backend datasets. Use one pool for normal and
 
 ### Urgency-sensitive batching
 
-Give work restoring a second copy a shorter batching window than work restoring a third. Persist readiness and deadlines across scans and failover. Flush when a size or transaction limit is reached or a member's deadline is due.
+Give work restoring a second copy a shorter batching window than work restoring a third. Derive when to flush from current staging and coverage. See the [batching rules](design/storage-model.md#multi-piece-batches-and-lock-order).
 
 ### Stalled pulls and overlapping attempts
 
-Each [pull operation](design/execution-and-integrations.md#provider-pulls) transfers one piece; batch AddPieces commitments, not pulls. A stalled pull can justify a bounded alternative while its outcome is still unknown, especially for sole-copy data. Recheck demand before committing a late pull. Uncommitted staged data can expire; an issued AddPieces operation remains subject to reconciliation.
+Each [pull operation](design/execution-and-integrations.md#provider-pulls) transfers one piece; batch AddPieces, not pulls. A stalled pull can justify a bounded alternative. A late successful pull publishes the staged source; a later batch still needs current demand. Issued AddPieces remain subject to reconciliation.
 
 ## Repair
 
@@ -199,7 +199,7 @@ Receipts resolve submissions, lifecycle reads recover managed resources, and fun
 
 ### Read failures, freshness, and reorgs
 
-A failed RPC leaves the observation unknown. Transaction management reconciles [client-facing reorgs](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs) for MSP-submitted transactions; callers consume its applicable outcomes. Storage reassesses known backend commitments under the [Curio status contract](design/execution-and-integrations.md#curio-backend-commitments). Preserve accepted intent and physical transfers across forks.
+A failed RPC leaves the observation unknown. Transaction management reconciles [client-facing reorgs](design/execution-and-integrations.md#addpieces-inclusion-and-reorgs) for MSP-submitted transactions; callers read its applicable outcomes. Storage reassesses known backend commitments under the [Curio status contract](design/execution-and-integrations.md#curio-backend-commitments). Preserve accepted intent and physical transfers across forks.
 
 ### Recovery ordering
 
@@ -267,12 +267,12 @@ When available without significant overhead, anchor a grace condition to the con
 1. Client service validates/correlates the signed request and its distinct ordered entries, recovers accepted replays, and runs new-admission preflight/source confirmation with Payments context.
 2. One short transaction records admission and ordered entries, publishes current source facts, makes the planning keys due under their locks, and enqueues the client-facing transaction. There is no separate interest copy.
 3. Storage management reads live demand from Client service and plans only the remaining protection deficit for that key. Transfers and backend commitments proceed alongside the client transaction.
-4. Client service applies the Transaction management outcome and wakes affected planning keys when demand changes. Confirmation normally changes only the membership.
+4. Client membership and Storage demand reflect the current transaction outcome. A failed operation may stop its own new protection work; a fork can restore it. Proving wakes on changed or newly applicable outcomes.
 5. Payments continues funding and settlement independently. When an operator-approved termination takes effect, run-off begins while issued storage work is reconciled.
 
 ### Interest application and concurrency
 
-Client service changes demand and wakes Storage under the same [planning-key locks](design/storage-model.md#interest-application-and-reconciliation). The [admission outcome worker](design/storage-workflows.md#durable-discovery) applies the current outcome and consumes its due marker in a short database transaction without a lease.
+Admission makes the [planning key](design/storage-model.md#planning-consistency-protocol) due in the same commit. Later transaction changes are visible directly; a scheduled Storage pass rediscovers any restored deficit.
 
 
 ## Retrieval and placement publication

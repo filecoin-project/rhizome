@@ -48,14 +48,14 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 		var req signerwire.CreateDataSet
 		budget := maxMetadataBytes
 		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender || req.Payee != *payee ||
-			!validAuthorizationID(req.ClientDataSetID) || !validMetadata(req.Metadata, maxMetadataEntries, &budget) {
+			!validUint256(req.ClientDataSetID) || !validMetadata(req.Metadata, maxMetadataEntries, &budget) {
 			return "", &rpcError{-32602, "create authorization outside configured scope or limits"}
 		}
 		structure = createHash(req)
 	case signerwire.SignAddPiecesMethod:
 		var req signerwire.AddPieces
 		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender ||
-			!validAuthorizationID(req.DataSetID) || !req.DataSetID.ToInt().IsUint64() || !validAdd(req) {
+			req.DataSetID == nil || !req.DataSetID.ToInt().IsUint64() || req.DataSetID.ToInt().Sign() == 0 || !validAdd(req) {
 			return "", &rpcError{-32602, "add authorization outside configured scope or limits"}
 		}
 		if err := h.checkDataset(ctx, req.DataSetID.ToInt().Uint64(), req.ClientDataSetID, payee); err != nil {
@@ -65,7 +65,8 @@ func (h *handler) signAuthorization(ctx context.Context, method string, params j
 	case signerwire.SignDevnetPullAddMethod:
 		var req signerwire.AddPieces
 		// Native Curio validates a one-piece create-and-add without submitting
-		// it. Reserve IDs above the uint64 range used by real storage work.
+		// it. Use a separate range from the harness provisioning IDs and
+		// locally selected backend add nonces.
 		if !decodeAuthorization(params, &req) || req.Payer != h.scope.Sender ||
 			req.DataSetID != nil || !validAdd(req) || len(req.PieceData) != 1 || len(req.PieceMetadata) != 0 ||
 			req.ClientDataSetID.ToInt().BitLen() != 129 || req.Nonce.ToInt().BitLen() != 130 {
@@ -99,13 +100,13 @@ func decodeAuthorization(params json.RawMessage, dst any) bool {
 	return dec.Decode(dst) == nil
 }
 
-func validAuthorizationID(n *hexutil.Big) bool {
-	return n != nil && n.ToInt().Sign() > 0 && n.ToInt().BitLen() <= 256
+func validUint256(n *hexutil.Big) bool {
+	return n != nil && n.ToInt().Sign() >= 0 && n.ToInt().BitLen() <= 256
 }
 
 func validAdd(req signerwire.AddPieces) bool {
 	n := len(req.PieceData)
-	if !validAuthorizationID(req.ClientDataSetID) || !validAuthorizationID(req.Nonce) ||
+	if !validUint256(req.ClientDataSetID) || !validUint256(req.Nonce) || req.Nonce.ToInt().Sign() == 0 ||
 		req.ClientDataSetID.ToInt().Cmp(req.Nonce.ToInt()) == 0 || n == 0 || n > maxPieces ||
 		(len(req.PieceMetadata) != 0 && len(req.PieceMetadata) != n) {
 		return false

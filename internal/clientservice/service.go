@@ -17,7 +17,7 @@ import (
 )
 
 type clientStore interface {
-	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, string, UploadConstraints) (Upload, error)
+	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, UploadConstraints) (Upload, error)
 	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
 	FindByNonce(context.Context, NonceKey) (Admission, error)
 	TrackedCreation(context.Context, Deployment, string, string, uint256.Int, evm.View, admissionChain) (pgtype.UUID, *evm.Inclusion, string, error)
@@ -57,7 +57,6 @@ type Config struct {
 
 type UploadProvider struct {
 	ID           ProviderID
-	Scope        string
 	ServiceURL   string
 	RetrievalURL string
 	CreationURL  string

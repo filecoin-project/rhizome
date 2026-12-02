@@ -1,6 +1,6 @@
 -- name: ClaimIO :one
 WITH next AS (
-    SELECT id FROM storage_io WHERE format = 1 AND claim_at <= statement_timestamp()
+    SELECT id FROM storage_io WHERE claim_at <= statement_timestamp()
     ORDER BY claim_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
 )
 UPDATE storage_io AS w SET generation = generation + 1,

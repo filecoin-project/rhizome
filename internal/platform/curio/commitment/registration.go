@@ -11,6 +11,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 // VerifiedRegistration identifies an operator-provisioned dataset on cfg's backend chain.
@@ -177,21 +178,22 @@ func (c *Client) registrationCreation(logs []*types.Log, seq chainevidence.LogSe
 	return fwss, nil
 }
 
-func (c *Client) registrationClientID(ctx context.Context, block common.Hash, creation *contractevents.WarmStorageDataSetCreated, datasetID uint64) (uint64, error) {
+func (c *Client) registrationClientID(ctx context.Context, block common.Hash, creation *contractevents.WarmStorageDataSetCreated, datasetID uint64) (uint256.Int, error) {
 	info, err := c.readDatasetBinding(ctx, block, datasetID)
 	if err != nil {
-		return 0, err
+		return uint256.Int{}, err
 	}
-	if !info.ClientDataSetId.IsUint64() {
-		return 0, errors.New("FWSS client dataset ID exceeds uint64")
+	clientID, ok := uint256.FromBig(info.ClientDataSetId)
+	if !ok {
+		return uint256.Int{}, errors.New("invalid FWSS client dataset ID")
 	}
 	if !info.ProviderId.IsUint64() || !info.DataSetId.IsUint64() {
-		return 0, errors.New("FWSS dataset or provider ID exceeds uint64")
+		return uint256.Int{}, errors.New("FWSS dataset or provider ID exceeds uint64")
 	}
-	if info.ClientDataSetId.Sign() == 0 || info.PdpEndEpoch.Sign() != 0 || info.PdpRailId.Cmp(creation.PdpRailId) != 0 ||
+	if info.PdpEndEpoch.Sign() != 0 || info.PdpRailId.Cmp(creation.PdpRailId) != 0 ||
 		info.Payer != creation.Payer || info.Payee != creation.Payee || info.ServiceProvider != creation.ServiceProvider ||
 		info.ProviderId.Cmp(creation.ProviderId) != 0 || info.DataSetId.Cmp(creation.DataSetId) != 0 {
-		return 0, errors.New("FWSS dataset has an unexpected or terminated binding")
+		return uint256.Int{}, errors.New("FWSS dataset has an unexpected or terminated binding")
 	}
-	return info.ClientDataSetId.Uint64(), nil
+	return clientID, nil
 }

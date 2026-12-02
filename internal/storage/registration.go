@@ -14,18 +14,17 @@ import (
 // DatasetRegistration carries the verified exact incarnation on the pinned backend chain.
 // Branch is the reconciliation basis observed before verifying the creation on-chain.
 type DatasetRegistration struct {
-	ProviderID, ProviderScope string
-	RegistryID                uint64
-	Profile, Payer, Payee     string
-	Creation                  Inclusion
-	Branch                    int64
+	ProviderID            string
+	Profile, Payer, Payee string
+	Creation              Inclusion
+	Branch                int64
 }
 
 // RegisterDataset publishes a verified creation once; replay preserves its eligibility.
 func (s *Store) RegisterDataset(ctx context.Context, r DatasetRegistration) (string, error) {
 	a := r.Creation
-	if r.ProviderID == "" || r.ProviderScope == "" || r.RegistryID == 0 || r.Profile != placementprofile.Standard ||
-		!a.Success || !a.Finalized || a.DataSetID == 0 || a.ClientDataSetID == 0 || len(a.PieceIDs) != 0 ||
+	if r.ProviderID == "" || r.Profile != placementprofile.Standard ||
+		!a.Success || !a.Finalized || a.DataSetID == 0 || len(a.PieceIDs) != 0 ||
 		!validHash(a.TxHash) || !validHash(a.BlockHash) {
 		return "", errors.New("registration requires a verified standard backend dataset creation")
 	}
@@ -47,7 +46,7 @@ func (s *Store) RegisterDataset(ctx context.Context, r DatasetRegistration) (str
 			return errors.New("backend branch changed; verify registration again")
 		}
 		params := storagesql.InsertRegistrationParams{
-			ProviderID: r.ProviderID, ProviderScope: r.ProviderScope, RegistryID: r.RegistryID,
+			ProviderID: r.ProviderID,
 			Profile: r.Profile, Payer: strings.ToLower(r.Payer), Payee: strings.ToLower(r.Payee),
 			AssignedDatasetID: a.DataSetID, ClientDatasetID: a.ClientDataSetID,
 			CreationTxHash: strings.ToLower(a.TxHash), CreationBlockHash: strings.ToLower(a.BlockHash), CreationBlockNumber: a.BlockNumber,
@@ -77,7 +76,7 @@ func (s *Store) SetDatasetEligible(ctx context.Context, id string, eligible bool
 		if eligible {
 			return nil
 		}
-		return wakeRegistration(ctx, q, id, false)
+		return q.WakeUnissuedRegistrationBatches(ctx, id)
 	})
 }
 
@@ -93,18 +92,11 @@ func (s *Store) MarkDatasetLost(ctx context.Context, id string) error {
 		if n == 0 {
 			return errors.New("backend dataset is not registered")
 		}
-		return wakeRegistration(ctx, q, id, true)
+		return q.WakeUnissuedRegistrationBatches(ctx, id)
 	})
 }
 
-func wakeRegistration(ctx context.Context, q *storagesql.Queries, id string, loss bool) error {
-	if err := q.WakeRegistrationEntries(ctx, storagesql.WakeRegistrationEntriesParams{ID: id, Loss: loss}); err != nil {
-		return err
-	}
-	return q.WakeUnissuedRegistrationBatches(ctx, id)
-}
-
-func (s *Store) EligibleDestinations(ctx context.Context, profile string, providers, scopes []string) (int, error) {
-	n, err := s.q.EligibleDestinations(ctx, storagesql.EligibleDestinationsParams{Profile: profile, Providers: providers, Scopes: scopes})
+func (s *Store) EligibleDestinations(ctx context.Context, profile string, providers, payees []string) (int, error) {
+	n, err := s.q.EligibleDestinations(ctx, storagesql.EligibleDestinationsParams{Profile: profile, Providers: providers, Payees: payees})
 	return int(n), err
 }

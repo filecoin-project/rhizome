@@ -21,12 +21,13 @@ func TestSignBackendAuthorization(t *testing.T) {
 	signerClient := dialTestSigner(t, h, cfg)
 	first := testPiece(0x11)
 	second := testPiece(0x22)
+	wideID := new(big.Int).SetBit(big.NewInt(91), 255, 1)
 	create := signerwire.CreateDataSet{
-		Payer: cfg.Sender, Payee: cfg.CurioPayees[0], ClientDataSetID: testID(91),
+		Payer: cfg.Sender, Payee: cfg.CurioPayees[0], ClientDataSetID: (*hexutil.Big)(wideID),
 		Metadata: []signerwire.MetadataEntry{{Key: "withCDN", Value: "false"}, {Key: "name", Value: "rhizome"}},
 	}
 	add := signerwire.AddPieces{
-		Payer: cfg.Sender, DataSetID: testID(7), ClientDataSetID: testID(91), Nonce: testID(92),
+		Payer: cfg.Sender, DataSetID: testID(7), ClientDataSetID: (*hexutil.Big)(wideID), Nonce: testID(92),
 		PieceData: []hexutil.Bytes{first, second},
 		PieceMetadata: []signerwire.PieceMetadata{
 			{PieceIndex: 0, Metadata: []signerwire.MetadataEntry{{Key: "tag", Value: "first"}}},
@@ -38,22 +39,23 @@ func TestSignBackendAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireFWSSSignature(t, cfg, "CreateDataSet", apitypes.TypedDataMessage{
-		"clientDataSetId": big.NewInt(91), "payee": cfg.CurioPayees[0].Hex(),
+		"clientDataSetId": wideID, "payee": cfg.CurioPayees[0].Hex(),
 		"metadata": []apitypes.TypedDataMessage{{"key": "withCDN", "value": "false"}, {"key": "name", "value": "rhizome"}},
 	}, createSig)
 	create.Payee = cfg.CurioPayees[1]
+	create.ClientDataSetID = testID(0)
 	secondClient := signerClient.Bind(signer.Scope{ChainID: big.NewInt(DevnetChainID), Sender: cfg.Sender, Verifier: cfg.Verifier, FWSS: cfg.FWSS, CurioPayee: &cfg.CurioPayees[1]})
 	createSig, err = secondClient.SignCreateDataSet(t.Context(), create)
 	if err != nil {
 		t.Fatal(err)
 	}
 	requireFWSSSignature(t, cfg, "CreateDataSet", apitypes.TypedDataMessage{
-		"clientDataSetId": big.NewInt(91), "payee": cfg.CurioPayees[1].Hex(),
+		"clientDataSetId": big.NewInt(0), "payee": cfg.CurioPayees[1].Hex(),
 		"metadata": []apitypes.TypedDataMessage{{"key": "withCDN", "value": "false"}, {"key": "name", "value": "rhizome"}},
 	}, createSig)
 
 	addMessage := apitypes.TypedDataMessage{
-		"clientDataSetId": big.NewInt(91), "nonce": big.NewInt(92),
+		"clientDataSetId": wideID, "nonce": big.NewInt(92),
 		"pieceData": []apitypes.TypedDataMessage{{"data": []byte(first)}, {"data": []byte(second)}},
 		"pieceMetadata": []apitypes.TypedDataMessage{
 			{"pieceIndex": big.NewInt(0), "metadata": []apitypes.TypedDataMessage{{"key": "tag", "value": "first"}}},
@@ -66,6 +68,8 @@ func TestSignBackendAuthorization(t *testing.T) {
 	}
 	requireFWSSSignature(t, cfg, "AddPieces", addMessage, addSig)
 	add.DataSetID = testID(14)
+	add.ClientDataSetID = testID(0)
+	addMessage["clientDataSetId"] = big.NewInt(0)
 	addSig, err = secondClient.SignAddPieces(t.Context(), add)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +128,7 @@ func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 	_, err := signerClient.SignCreateDataSet(t.Context(), create)
 	requireRPCError(t, err, -32602)
 	_, err = signerClient.SignAddPieces(t.Context(), signerwire.AddPieces{
-		Payer: cfg.Sender, DataSetID: testID(14), ClientDataSetID: testID(91), Nonce: testID(92),
+		Payer: cfg.Sender, DataSetID: testID(14), ClientDataSetID: testID(0), Nonce: testID(92),
 		PieceData: []hexutil.Bytes{testPiece(0x11)},
 	})
 	requireRPCError(t, err, -32602)
@@ -142,7 +146,7 @@ func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 	}
 
 	add := signerwire.AddPieces{
-		Payer: cfg.Sender, DataSetID: testID(7), ClientDataSetID: testID(91), Nonce: testID(92),
+		Payer: cfg.Sender, DataSetID: testID(7), ClientDataSetID: (*hexutil.Big)(new(big.Int).SetBit(big.NewInt(91), 255, 1)), Nonce: testID(92),
 		PieceData: []hexutil.Bytes{testPiece(0x11)},
 	}
 	for _, tc := range []struct {
@@ -156,9 +160,11 @@ func TestRejectOutOfScopeBackendAuthorization(t *testing.T) {
 		{"other dataset payer", func(req *signerwire.AddPieces) { req.DataSetID = testID(10) }, -32602},
 		{"unavailable dataset", func(req *signerwire.AddPieces) { req.DataSetID = testID(12) }, -32603},
 		{"truncated dataset response", func(req *signerwire.AddPieces) { req.DataSetID = testID(13) }, -32603},
-		{"wrong signed client ID", func(req *signerwire.AddPieces) { req.ClientDataSetID = testID(90) }, -32602},
+		{"wrong signed client ID with matching low bits", func(req *signerwire.AddPieces) { req.ClientDataSetID = testID(91) }, -32602},
 		{"creation nonce", func(req *signerwire.AddPieces) { req.Nonce = req.ClientDataSetID }, -32602},
 		{"unset verifier dataset ID", func(req *signerwire.AddPieces) { req.DataSetID = nil }, -32602},
+		{"zero verifier dataset ID", func(req *signerwire.AddPieces) { req.DataSetID = testID(0) }, -32602},
+		{"zero add nonce", func(req *signerwire.AddPieces) { req.Nonce = testID(0) }, -32602},
 		{"unbounded pieces", func(req *signerwire.AddPieces) {
 			piece := req.PieceData[0]
 			req.PieceData = make([]hexutil.Bytes, 65)

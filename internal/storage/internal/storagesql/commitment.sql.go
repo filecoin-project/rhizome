@@ -8,6 +8,7 @@ package storagesql
 import (
 	"context"
 
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -15,16 +16,15 @@ const abandonBackend = `-- name: AbandonBackend :one
 UPDATE storage_batches SET
     abandoned_at = coalesce(abandoned_at, LEAST(plan_until, clock_timestamp())),
     retry_after = CASE WHEN $1::boolean THEN coalesce(retry_after,
-        LEAST(plan_until, clock_timestamp()) + $2::bigint * interval '1 millisecond') END,
-    track_until = CASE WHEN $3::boolean THEN coalesce(track_until,
-        LEAST(plan_until, clock_timestamp()) + $4::bigint * interval '1 millisecond') END
-WHERE id = $5::text::uuid
+        LEAST(plan_until, clock_timestamp()) + interval '1 minute') END,
+    track_until = CASE WHEN $2::boolean THEN coalesce(track_until,
+        LEAST(plan_until, clock_timestamp()) + $3::bigint * interval '1 millisecond') END
+WHERE id = $4::text::uuid
 RETURNING coalesce(track_until > clock_timestamp(), false)::boolean AS should_track
 `
 
 type AbandonBackendParams struct {
 	Cooldown bool
-	RetryMs  int64
 	Track    bool
 	LateMs   int64
 	ID       string
@@ -33,7 +33,6 @@ type AbandonBackendParams struct {
 func (q *Queries) AbandonBackend(ctx context.Context, arg AbandonBackendParams) (bool, error) {
 	row := q.db.QueryRow(ctx, abandonBackend,
 		arg.Cooldown,
-		arg.RetryMs,
 		arg.Track,
 		arg.LateMs,
 		arg.ID,
@@ -61,6 +60,24 @@ func (q *Queries) BackendIssueState(ctx context.Context, id string) (BackendIssu
 	return i, err
 }
 
+const batchCanIssue = `-- name: BatchCanIssue :one
+SELECT NOT EXISTS (
+    SELECT 1 FROM storage_batch_entries e
+    JOIN storage_batches b ON b.id = e.batch_id
+    JOIN storage_datasets d ON d.id = b.dataset_id
+    JOIN storage_staged_sources s ON s.id = e.source_id WHERE e.batch_id = $1::text::uuid AND (
+        s.unavailable_at IS NOT NULL OR s.retained_until <= clock_timestamp()
+        OR s.provider_id <> d.provider_id OR s.access_mode <> 'public'
+    ))
+`
+
+func (q *Queries) BatchCanIssue(ctx context.Context, batchID string) (bool, error) {
+	row := q.db.QueryRow(ctx, batchCanIssue, batchID)
+	var not_exists bool
+	err := row.Scan(&not_exists)
+	return not_exists, err
+}
+
 const batchPieceCIDs = `-- name: BatchPieceCIDs :many
 SELECT piece_cid FROM storage_batch_entries WHERE batch_id = $1::text::uuid ORDER BY entry_index
 `
@@ -85,37 +102,6 @@ func (q *Queries) BatchPieceCIDs(ctx context.Context, batchID string) ([][]byte,
 	return items, nil
 }
 
-const batchSourcesStillReady = `-- name: BatchSourcesStillReady :one
-SELECT NOT EXISTS (
-    SELECT 1 FROM storage_batch_entries e JOIN storage_placements p ON p.id = e.placement_id
-    JOIN storage_batches b ON b.id = e.batch_id
-    JOIN storage_datasets d ON d.id = b.dataset_id
-    JOIN storage_staged_sources s ON s.id = p.source_id WHERE e.batch_id = $1::text::uuid AND (
-        s.unavailable_at IS NOT NULL OR s.retained_until <= clock_timestamp()
-        OR p.registry_id <> d.registry_id
-        OR (s.provider_id, s.provider_scope) <> (p.provider_id, p.provider_scope)
-        OR s.access_mode <> 'public' OR s.access_scope <> ''
-        OR NOT EXISTS (SELECT 1 FROM client_protection_demand demand
-            WHERE (demand.piece_cid, demand.required_profile) = (e.piece_cid, p.required_profile))
-        OR EXISTS (SELECT 1 FROM storage_established_placements x
-            WHERE (x.piece_cid, x.required_profile, x.registry_id) = (e.piece_cid, p.required_profile, p.registry_id))
-        OR (SELECT count(DISTINCT x.registry_id) FROM storage_established_placements x
-            WHERE (x.piece_cid, x.required_profile) = (e.piece_cid, p.required_profile)) >= $2::bigint
-    ))
-`
-
-type BatchSourcesStillReadyParams struct {
-	BatchID          string
-	ProtectionTarget int64
-}
-
-func (q *Queries) BatchSourcesStillReady(ctx context.Context, arg BatchSourcesStillReadyParams) (bool, error) {
-	row := q.db.QueryRow(ctx, batchSourcesStillReady, arg.BatchID, arg.ProtectionTarget)
-	var not_exists bool
-	err := row.Scan(&not_exists)
-	return not_exists, err
-}
-
 const clearBackendEffect = `-- name: ClearBackendEffect :exec
 UPDATE storage_batches SET effect_tx_hash = NULL, effect_block_hash = NULL, effect_block_number = NULL,
     assignment_first = NULL, assignment_count = NULL
@@ -138,11 +124,10 @@ func (q *Queries) LockAssignmentDataset(ctx context.Context, datasetID uint64) e
 
 const lockBatchSources = `-- name: LockBatchSources :exec
 SELECT s.id FROM storage_batch_entries e
-JOIN storage_placements p ON p.id = e.placement_id
-JOIN storage_staged_sources s ON s.id = p.source_id
+JOIN storage_staged_sources s ON s.id = e.source_id
 WHERE e.batch_id = $1::text::uuid
-ORDER BY s.piece_cid, s.provider_id COLLATE "C", s.provider_scope COLLATE "C",
-    s.reference COLLATE "C", s.access_mode COLLATE "C", s.access_scope COLLATE "C" FOR SHARE OF s
+ORDER BY s.piece_cid, s.provider_id COLLATE "C", s.reference COLLATE "C",
+    s.access_mode COLLATE "C", s.access_scope COLLATE "C" FOR SHARE OF s
 `
 
 func (q *Queries) LockBatchSources(ctx context.Context, batchID string) error {
@@ -206,26 +191,32 @@ func (q *Queries) OverlappingAssignment(ctx context.Context, arg OverlappingAssi
 }
 
 const readBackendWork = `-- name: ReadBackendWork :one
-SELECT d.provider_id, b.nonce, b.intent, b.prepared,
+SELECT d.provider_id, d.payee, b.nonce, b.prepared, pin.chain_id, pin.fwss, pin.verifier, pin.filecoin_pay, pin.payer,
     (b.issued_at IS NOT NULL)::boolean AS issued,
     coalesce(b.status_hash, '')::text AS status_hash, (b.abandoned_at IS NOT NULL)::boolean AS abandoned,
     b.plan_until, b.track_until, clock_timestamp()::timestamptz AS checked_at,
     (d.lost_at IS NULL)::boolean AS target_applies,
-    b.required_profile, d.provider_scope, d.client_dataset_id, b.dataset_id::text AS dataset,
+    b.required_profile, d.client_dataset_id, b.dataset_id::text AS dataset,
     d.creation_tx_hash, d.creation_block_hash, d.creation_block_number,
     coalesce(b.effect_tx_hash, '')::text AS effect_tx_hash, coalesce(b.effect_block_hash, '')::text AS effect_block_hash,
     coalesce(b.effect_block_number, 0)::uint64 AS effect_block_number,
     b.target_dataset_id AS dataset_id,
     coalesce(b.assignment_first, 0)::uint64 AS assignment_first, coalesce(b.assignment_count, 0)::integer AS assignment_count
 FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+CROSS JOIN storage_backend_binding pin
 WHERE b.id = $1::text::uuid
 `
 
 type ReadBackendWorkRow struct {
 	ProviderID          string
+	Payee               string
 	Nonce               uint64
-	Intent              []byte
 	Prepared            []byte
+	ChainID             int64
+	Fwss                string
+	Verifier            string
+	FilecoinPay         string
+	Payer               string
 	Issued              bool
 	StatusHash          string
 	Abandoned           bool
@@ -234,8 +225,7 @@ type ReadBackendWorkRow struct {
 	CheckedAt           pgtype.Timestamptz
 	TargetApplies       bool
 	RequiredProfile     string
-	ProviderScope       string
-	ClientDatasetID     uint64
+	ClientDatasetID     uint256.Int
 	Dataset             string
 	CreationTxHash      string
 	CreationBlockHash   string
@@ -253,9 +243,14 @@ func (q *Queries) ReadBackendWork(ctx context.Context, id string) (ReadBackendWo
 	var i ReadBackendWorkRow
 	err := row.Scan(
 		&i.ProviderID,
+		&i.Payee,
 		&i.Nonce,
-		&i.Intent,
 		&i.Prepared,
+		&i.ChainID,
+		&i.Fwss,
+		&i.Verifier,
+		&i.FilecoinPay,
+		&i.Payer,
 		&i.Issued,
 		&i.StatusHash,
 		&i.Abandoned,
@@ -264,7 +259,6 @@ func (q *Queries) ReadBackendWork(ctx context.Context, id string) (ReadBackendWo
 		&i.CheckedAt,
 		&i.TargetApplies,
 		&i.RequiredProfile,
-		&i.ProviderScope,
 		&i.ClientDatasetID,
 		&i.Dataset,
 		&i.CreationTxHash,
@@ -334,25 +328,5 @@ type SetBackendPreparedParams struct {
 
 func (q *Queries) SetBackendPrepared(ctx context.Context, arg SetBackendPreparedParams) error {
 	_, err := q.db.Exec(ctx, setBackendPrepared, arg.Prepared, arg.ID)
-	return err
-}
-
-const wakeBatchPieces = `-- name: WakeBatchPieces :exec
-UPDATE piece_work w SET plan_after = LEAST(w.plan_after, statement_timestamp())
-FROM storage_batch_entries e JOIN storage_batches b ON b.id = e.batch_id
-WHERE e.batch_id = $1::text::uuid AND (w.piece_cid, w.required_profile) = (e.piece_cid, b.required_profile)
-`
-
-func (q *Queries) WakeBatchPieces(ctx context.Context, batchID string) error {
-	_, err := q.db.Exec(ctx, wakeBatchPieces, batchID)
-	return err
-}
-
-const wakeBatchSourceConsumers = `-- name: WakeBatchSourceConsumers :exec
-UPDATE storage_batch_entries SET source_wake_due = true WHERE batch_id = $1::text::uuid
-`
-
-func (q *Queries) WakeBatchSourceConsumers(ctx context.Context, batchID string) error {
-	_, err := q.db.Exec(ctx, wakeBatchSourceConsumers, batchID)
 	return err
 }

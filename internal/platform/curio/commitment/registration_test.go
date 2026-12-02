@@ -15,25 +15,39 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 const (
 	registrationDataset  = 42
 	registrationProvider = 9
-	registrationClientID = 103
 	registrationHeight   = 12
 )
 
+// Keep the low word equal to the append nonce to catch narrowing in comparisons.
+var registrationClientID = uint256.Int{0: 0x80, 31: 103}
+
 func TestVerifyRegistration(t *testing.T) {
-	f := newRegistrationFixture(t)
-	got, err := f.verify(t, registrationDataset, registrationProvider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.DataSetID != registrationDataset || got.ClientDataSetID != registrationClientID || got.ProviderID != registrationProvider ||
-		got.TxHash != f.txHash || got.BlockHash != f.creationHash || got.BlockNumber != registrationHeight ||
-		!got.Success || !got.Finalized || len(got.PieceIDs) != 0 || got.Payer != f.cfg.Payer || got.Payee != f.cfg.Payee || got.Profile != "standard" {
-		t.Fatalf("incorrect registration: %+v", got)
+	for _, tc := range []struct {
+		name string
+		id   uint256.Int
+	}{
+		{"full width", registrationClientID},
+		{"zero", uint256.Int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRegistrationFixture(t)
+			f.atCreation.ClientDataSetId, f.current.ClientDataSetId = tc.id.Big(), tc.id.Big()
+			got, err := f.verify(t, registrationDataset, registrationProvider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.DataSetID != registrationDataset || got.ClientDataSetID != tc.id || got.ProviderID != registrationProvider ||
+				got.TxHash != f.txHash || got.BlockHash != f.creationHash || got.BlockNumber != registrationHeight ||
+				!got.Success || !got.Finalized || len(got.PieceIDs) != 0 || got.Payer != f.cfg.Payer || got.Payee != f.cfg.Payee || got.Profile != "standard" {
+				t.Fatalf("incorrect registration: %+v", got)
+			}
+		})
 	}
 }
 
@@ -66,12 +80,8 @@ func TestVerifyRegistrationRejectsUnusableCreation(t *testing.T) {
 			id := uintBig(registrationDataset)
 			f.logs[1].Topics[1] = common.BigToHash(id.SetBit(id, 64, 1))
 		}},
-		{"oversized creation client ID", "client dataset ID exceeds uint64", func(_ *testing.T, f *registrationFixture) {
-			id := uintBig(registrationClientID)
-			f.atCreation.ClientDataSetId = id.SetBit(id, 64, 1)
-		}},
 		{"different current client ID", "client dataset ID differs", func(_ *testing.T, f *registrationFixture) {
-			f.current.ClientDataSetId = uintBig(registrationClientID + 1)
+			f.current.ClientDataSetId = uintBig(103)
 		}},
 		{"different current registry provider", "unexpected or terminated binding", func(_ *testing.T, f *registrationFixture) { f.current.ProviderId = uintBig(registrationProvider + 1) }},
 		{"terminated current service", "unexpected or terminated binding", func(_ *testing.T, f *registrationFixture) { f.current.PdpEndEpoch = uintBig(f.headHeight + 1) }},
@@ -106,7 +116,7 @@ func newRegistrationFixture(t *testing.T) *registrationFixture {
 	zero := new(big.Int)
 	info := contractevents.DataSetInfoView{
 		PdpRailId: uintBig(7), CacheMissRailId: zero, CdnRailId: zero, Payer: cfg.Payer, Payee: cfg.Payee,
-		ServiceProvider: cfg.Payee, CommissionBps: zero, ClientDataSetId: uintBig(registrationClientID),
+		ServiceProvider: cfg.Payee, CommissionBps: zero, ClientDataSetId: registrationClientID.Big(),
 		PdpEndEpoch: zero, ProviderId: uintBig(registrationProvider), PendingOneTimePayments: zero,
 		LifecycleReserveBalance: zero, DataSetId: uintBig(registrationDataset),
 	}

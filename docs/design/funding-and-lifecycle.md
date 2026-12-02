@@ -44,7 +44,7 @@ These values describe the observed account rather than reserved capacity for a p
 
 | Condition | Before durable acceptance | After durable acceptance |
 | --- | --- | --- |
-| Exact preflight establishes a client funding/allowance failure | Reject through the normal API error path without creating admission entries, accepted nonce claims, or client-facing operation. | Reconcile issued attempts. An applied definitive failure suppresses only that admission's demand in the [outcome application transaction](storage-workflows.md#inclusion-and-reorgs). |
+| Exact preflight establishes a client funding/allowance failure | Reject through the normal API error path without creating admission entries, accepted nonce claims, or client-facing operation. | Reconcile issued attempts. Only that admission's applicable failure suppresses its [protection demand](storage-workflows.md#inclusion-and-reorgs). |
 | Required client preflight is unavailable or cannot be interpreted reliably | Reject or defer for an unknown dependency result; do not classify it as confirmed client underfunding. | Preserve accepted intent and reconcile when the dependency returns. |
 | Exact client preflight succeeds | Client funding eligibility passes. Apply the known-shortfall gates below using available information. | Reconcile actual execution and reorg outcomes under the durable request identity; preflight reserves no funding. |
 | Original accepted request is replayed | Recover the admission before fresh-admission gates. | Return or recover its retained status and reuse its transaction and entries. |

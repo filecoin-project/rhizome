@@ -84,40 +84,25 @@ func writeConfig(t *testing.T, contents string) {
 	t.Setenv("RHIZOME_CONFIG", path)
 }
 
-func TestProviderDerivedScope(t *testing.T) {
+func TestProviderOrigin(t *testing.T) {
 	p := providerConfig{ID: "sp1", RegistryID: 1, BaseURL: "https://sp.example", Audience: "sp1", Payee: "0x1111111111111111111111111111111111111111", MaxSize: 127}
 	providers, err := loadProviders([]providerConfig{p})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const issuer = "issuer"
 	baseline := providers[0]
 	if baseline.CreationURL != "https://sp.example/tus" {
 		t.Fatalf("wrong creation route: %s", baseline.CreationURL)
 	}
 	p.BaseURL += "/"
 	withSlash, err := loadProviders([]providerConfig{p})
-	if err != nil || withSlash[0].scope(issuer) != baseline.scope(issuer) {
-		t.Fatalf("equivalent origin changed provider scope: %v", err)
+	if err != nil || withSlash[0].CreationURL != baseline.CreationURL {
+		t.Fatalf("equivalent origin changed the upload endpoint: %v", err)
 	}
-	for _, bind := range []struct {
-		name   string
-		change func(*providerConfig)
-	}{
-		{"origin", func(p *providerConfig) { p.PDPURL = "https://other.example" }},
-		{"audience", func(p *providerConfig) { p.Audience = "other" }},
-		{"payee", func(p *providerConfig) { p.Payee = "0x2222222222222222222222222222222222222222" }},
-		{"registry identity", func(p *providerConfig) { p.RegistryID++ }},
-		{"profile", func(p *providerConfig) { p.NativeDevnet = true }},
-	} {
-		changed := baseline
-		bind.change(&changed)
-		if changed.scope(issuer) == baseline.scope(issuer) {
-			t.Errorf("changed %s did not fence provider scope", bind.name)
-		}
-	}
-	if baseline.scope("another-issuer") == baseline.scope(issuer) {
-		t.Fatal("changed issuer did not fence provider scope")
+	p.BaseURL, p.ID = "https://new.example", "renamed"
+	moved, err := loadProviders([]providerConfig{p})
+	if err != nil || moved[0].CreationURL == baseline.CreationURL || moved[0].storageID() != baseline.storageID() {
+		t.Fatalf("moving the SP changed its identity or kept the old route: %v", err)
 	}
 	for _, invalid := range []string{"http://sp.example", "https://sp.example/path", "https://user@sp.example", "https://sp.example?x=1"} {
 		p.BaseURL = invalid

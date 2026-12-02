@@ -3,9 +3,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -91,19 +88,7 @@ type providerConfig struct {
 	NativeDevnet                       bool   `yaml:"native_devnet"`
 }
 
-// Scope fences persisted work from being sent to a different provider
-// service after reconfiguration. Key and signer transport rotation are allowed.
-func (p providerConfig) scope(issuer string) string {
-	profile := "tus"
-	if p.NativeDevnet {
-		profile = "native-devnet"
-	}
-	fields, _ := json.Marshal([]string{"rhizome-provider:v3", profile, issuer, p.Audience,
-		strconv.FormatUint(p.RegistryID, 10), common.HexToAddress(p.Payee).Hex(),
-		p.PDPURL, p.CreationURL, p.RetrievalURL, p.PullURL, p.PullStatusURL, p.RefreshURL})
-	digest := sha256.Sum256(fields)
-	return hex.EncodeToString(digest[:])
-}
+func (p providerConfig) storageID() string { return strconv.FormatUint(p.RegistryID, 10) }
 
 func loadProviders(providers []providerConfig) ([]providerConfig, error) {
 	seen := make(map[string]bool, len(providers))
@@ -113,6 +98,7 @@ func loadProviders(providers []providerConfig) ([]providerConfig, error) {
 		if p.ID == "" || seen[p.ID] || p.RegistryID == 0 || seenRegistry[p.RegistryID] || !validAddress(p.Payee) || p.Audience == "" {
 			return nil, errors.New("provider requires unique id and positive registry_id, payee and audience")
 		}
+		p.Payee = strings.ToLower(common.HexToAddress(p.Payee).Hex())
 		seen[p.ID] = true
 		seenRegistry[p.RegistryID] = true
 		u, err := url.Parse(p.BaseURL)

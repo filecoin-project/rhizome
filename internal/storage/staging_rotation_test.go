@@ -19,7 +19,7 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBackendTest(t)
-			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
+			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -30,11 +30,11 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 			f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
 
 			destination := &protectionSP{id: "B", pulls: make(map[string]PullRequest)}
-			worker := func(store *Store, base, scope string) *Worker {
+			worker := func(store *Store, base string) *Worker {
 				t.Helper()
 				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), Providers: []Provider{
-					{ID: "A", Scope: "scope-a", RetrievalURL: base, Operations: f.sp},
-					{ID: "B", Scope: scope, RetrievalURL: "https://b.test/piece", Operations: destination},
+					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
+					{ID: "B", Payee: testProviderPayee("B"), RetrievalURL: "https://b.test/piece", Operations: destination},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -43,44 +43,38 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 			}
 			const oldBase = "https://a.test/piece"
 			const newBase = "https://rotated.test/piece"
-			original := worker(f.first.store, oldBase+"/", "scope-b")
+			original := worker(f.first.store, oldBase+"/")
 			if planned, err := original.planOne(f.ctx); err != nil || !planned {
 				t.Fatalf("committed pull plan = %v, %v", planned, err)
 			}
 			var id string
 			if err := f.first.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_transfers
-				WHERE source_placement_id IS NOT NULL`).Scan(&id); err != nil {
+				WHERE source_entry_id IS NOT NULL`).Scan(&id); err != nil {
 				t.Fatal(err)
 			}
 			if tc.issued {
 				if err := original.advancePull(f.ctx, f.claim(id)); !errors.Is(err, errLostProviderResponse) {
 					t.Fatalf("first pull response = %v, want lost response", err)
 				}
-				wrongScope := worker(f.second.store, newBase, "scope-b-replacement")
-				if err := wrongScope.advancePull(f.ctx, f.claim(id)); err == nil {
-					t.Fatal("replay accepted a different destination scope")
-				}
 			}
 
-			rotated := worker(f.second.store, newBase, "scope-b")
+			rotated := worker(f.second.store, newBase)
 			if err := rotated.advancePull(f.ctx, f.claim(id)); err != nil {
 				t.Fatal(err)
 			}
-			var state string
 			var issued, finished bool
-			if err := f.second.store.pool.QueryRow(f.ctx, `SELECT p.state, t.issued_at IS NOT NULL, t.finished_at IS NOT NULL
-				FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
-				WHERE t.id = $1::text::uuid`, id).Scan(&state, &issued, &finished); err != nil {
+			if err := f.second.store.pool.QueryRow(f.ctx, `SELECT issued_at IS NOT NULL, finished_at IS NOT NULL
+				FROM storage_transfers WHERE id = $1::text::uuid`, id).Scan(&issued, &finished); err != nil {
 				t.Fatal(err)
 			}
 			if tc.issued {
-				if state != "ready" || !issued || !finished || destination.pulls[id].SourceURL != oldBase+"/"+f.piece {
-					t.Fatalf("issued pull did not finish using the original route: state=%s issued=%v finished=%v request=%+v",
-						state, issued, finished, destination.pulls[id])
+				if !issued || !finished || destination.pulls[id].SourceURL != oldBase+"/"+f.piece {
+					t.Fatalf("issued pull did not finish using the original route: issued=%v finished=%v request=%+v",
+						issued, finished, destination.pulls[id])
 				}
-			} else if state != "canceled" || issued || !finished || len(destination.pulls) != 0 {
-				t.Fatalf("unissued pull was not canceled after route rotation: state=%s issued=%v finished=%v requests=%v",
-					state, issued, finished, destination.pulls)
+			} else if issued || !finished || len(destination.pulls) != 0 {
+				t.Fatalf("unissued pull survived route rotation: issued=%v finished=%v requests=%v",
+					issued, finished, destination.pulls)
 			}
 		})
 	}
@@ -108,7 +102,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := newBackendTest(t)
-			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
+			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -119,19 +113,20 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			now := time.Now()
 			if err := f.first.store.begin(f.ctx, func(tx pgx.Tx) error {
 				return f.first.store.RecordStagedSources(f.ctx, tx, []StagedSource{{
-					PieceCID: f.piece, ProviderID: "B", ProviderScope: "scope-b", AccessMode: PublicSource,
+					PieceCID: f.piece, ProviderID: "B", AccessMode: PublicSource,
 					RetrievalURL: "https://b.test/piece/" + f.piece,
 					ObservedAt: now.Add(-2 * time.Hour), RetainedUntil: now.Add(-time.Hour),
 				}})
 			}); err != nil {
 				t.Fatal(err)
 			}
-			destination := new(routeRecoverySP)
+			f.exec(`UPDATE storage_staged_sources SET staged_at = statement_timestamp() - interval '30 seconds'`)
+			destination := &routeRecoverySP{protectionSP: protectionSP{id: "B", dataset: 22}}
 			worker := func(store *Store, base string) *Worker {
 				t.Helper()
 				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), Providers: []Provider{
-					{ID: "A", Scope: "scope-a", RetrievalURL: base, Operations: f.sp},
-					{ID: "B", Scope: "scope-b", Operations: destination},
+					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
+					{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -140,6 +135,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			}
 			plan := func(w *Worker) {
 				t.Helper()
+				f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
 				if planned, err := w.planOne(f.ctx); err != nil || !planned {
 					t.Fatalf("planOne = %t, %v", planned, err)
 				}
@@ -162,12 +158,14 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			if rotate {
 				replica := worker(f.second.store, newBase)
 				plan(replica)
-				var url string
-				if err := replica.store.pool.QueryRow(f.ctx, `SELECT intent ->> 'SourceURL' FROM storage_transfers
-					WHERE finished_at IS NULL`).Scan(&url); err != nil || url != newBase+"/"+f.piece {
-					t.Fatalf("new route excluded by old pull failure: %q, %v", url, err)
+				var retry string
+				if err := replica.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_transfers
+					WHERE finished_at IS NULL`).Scan(&retry); err != nil {
+					t.Fatal(err)
 				}
-				return
+				if err := replica.advancePull(f.ctx, f.claim(retry)); err != nil || destination.failedRoute != newBase+"/"+f.piece {
+					t.Fatalf("new route excluded by old pull failure: %q, %v", destination.failedRoute, err)
+				}
 			}
 
 			plan(first)
@@ -180,22 +178,18 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			if err := first.advanceRefresh(f.ctx, f.claim(refresh)); err != nil {
 				t.Fatal(err)
 			}
-			for {
-				woke, err := first.wakeOneSource(f.ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !woke {
-					break
-				}
+			if frozen, err := first.freezeOne(f.ctx); err != nil || !frozen {
+				t.Fatalf("renewed local evidence did not recover B's protection: %t, %v", frozen, err)
 			}
-			plan(first)
-			var local bool
-			if err := first.store.pool.QueryRow(f.ctx, `SELECT EXISTS (SELECT 1 FROM storage_placements p
-				JOIN storage_staged_sources s ON p.source_id = s.id
-				WHERE p.state = 'ready' AND p.provider_id = 'B' AND s.provider_id = 'B')`).Scan(&local); err != nil || !local {
-				t.Fatalf("renewed local evidence did not recover B's protection plan: %t, %v", local, err)
+			var fresh string
+			if err := first.store.pool.QueryRow(f.ctx, `SELECT b.id::text FROM storage_batches b
+				JOIN storage_datasets d ON d.id = b.dataset_id WHERE d.provider_id = 'B'`).Scan(&fresh); err != nil {
+				t.Fatal(err)
 			}
+			for range 3 {
+				f.advance(first, fresh)
+			}
+			f.progress([]string{"A", "B"}, nil)
 		})
 	}
 }

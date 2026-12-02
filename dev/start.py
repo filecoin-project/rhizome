@@ -455,8 +455,8 @@ def start(a):
                 'max_size': 64 << 10, 'approved': True, 'endorsed': worker == WORKERS[0],
                 'native_devnet': True,
             })
-            smoke_providers.append({'id': worker.id, 'worker': payee, 'serviceURL': worker.origin,
-                                    'retrievalURL': worker.origin + '/public/'})
+            smoke_providers.append({'id': worker.id, 'registryId': str(registry_id), 'worker': payee,
+                                    'serviceURL': worker.origin, 'retrievalURL': worker.origin + '/public/'})
 
         # JSON is a YAML subset; avoid requiring a Python YAML dependency.
         config_file = work / 'config.yaml'
@@ -497,9 +497,9 @@ def start(a):
         for index, (worker, provider) in enumerate(zip(WORKERS, smoke_providers, strict=True)):
             datasets = []
             for slot in range(DATASETS_PER_PROVIDER):
-                # Reserve a deterministic nonce range separate from native
-                # pull simulations, whose creation nonce comes from a UUID.
-                client_id = (1 << 63) + index * DATASETS_PER_PROVIDER + slot
+                # Exercise full-width FWSS IDs outside the native pull simulation
+                # and the locally chosen backend append nonce ranges.
+                client_id = (1 << 192) + index * DATASETS_PER_PROVIDER + slot
                 dataset = provision_dataset(backend_payer, cast, rpc, worker, provider['worker'], client_id)
                 run_logged(work / f'{worker.id}-register-{slot + 1}.log',
                            bin_dir / 'rhizome', 'register-backend-dataset', worker.id,

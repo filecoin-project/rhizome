@@ -28,9 +28,9 @@ type NonceKey struct {
 type Entry struct {
 	UploadID, PieceCID string
 	// Trusted source observation passed to Accept, not retained in the entry.
-	ProviderID                  ProviderID
-	ProviderScope, RetrievalURL string
-	ObservedAt, RetainedUntil   time.Time
+	ProviderID                ProviderID
+	RetrievalURL              string
+	ObservedAt, RetainedUntil time.Time
 }
 
 type Acceptance struct {
@@ -38,14 +38,14 @@ type Acceptance struct {
 	FWSS            string
 	ClientDatasetID uint256.Int
 	DatasetID       *uint64 // Nil for create-and-add.
-	RequiredProfile  string
+	RequiredProfile string
 	AppendCreation  *txmanager.AppendCreation
-	observedBasis    *txmanager.Basis
+	observedBasis   *txmanager.Basis
 	// MinimumSourceUntil is the acceptance gate, not durable request identity.
 	MinimumSourceUntil time.Time
-	Payee           string
-	AddNonce        NonceKey
-	CreateNonce     *NonceKey
+	Payee              string
+	AddNonce           NonceKey
+	CreateNonce        *NonceKey
 	// Binding is the canonical authorized meaning, excluding interchangeable
 	// signatures and transport-only upload IDs. Call retains the exact first calldata.
 	Binding []byte
@@ -54,21 +54,10 @@ type Acceptance struct {
 	Call    txmanager.Call
 }
 
-type State string
-
-const (
-	StateAccepted  State = "accepted"
-	StateSigned    State = "signed"
-	StateSubmitted State = "submitted"
-	StateConfirmed State = "confirmed"
-	StateReverted  State = "reverted"
-)
-
 type Admission struct {
-	ID string
+	ID         string
 	DatasetRef pgtype.UUID
 	Acceptance
-	State   State
 	Signed  *txmanager.SignedTx
 	Receipt *txmanager.Receipt
 }
@@ -148,7 +137,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	}
 	entries := admission.CreateEntriesParams{
 		UploadIds: make([]pgtype.UUID, len(a.Entries)), PieceCids: make([][]byte, len(a.Entries)),
-		ProviderIds: make([]string, len(a.Entries)), ProviderScopes: make([]string, len(a.Entries)),
+		ProviderIds: make([]string, len(a.Entries)),
 	}
 	pieces := make([]string, len(a.Entries))
 	for i, entry := range a.Entries {
@@ -163,7 +152,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			return Admission{}, fmt.Errorf("%w: entry %d: %w", ErrInvalid, i, err)
 		}
 		entries.PieceCids[i], pieces[i] = piece.Bytes, entry.PieceCID
-		entries.ProviderIds[i], entries.ProviderScopes[i] = string(entry.ProviderID), entry.ProviderScope
+		entries.ProviderIds[i] = string(entry.ProviderID)
 	}
 	var admissionID, datasetRef pgtype.UUID
 	err = s.begin(ctx, func(tx pgx.Tx) error {
@@ -180,23 +169,19 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			return err
 		}
 		datasetRef = ref
-		ids, err := q.AllocateAdmissionIDs(ctx)
-		if err != nil {
-			return err
-		}
-		admissionID = ids.AdmissionID
 		var createNonce *uint256.Int
 		if a.CreateNonce != nil {
 			createNonce = &a.CreateNonce.Nonce
 		}
 		insert := admission.CreateAdmissionParams{
-			ID: admissionID, TransactionRequestID: ids.TransactionRequestID, Client: a.Client,
+			Client:  a.Client,
 			ChainID: a.AddNonce.ChainID, Fwss: a.FWSS, Payer: a.AddNonce.Payer,
 			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce,
 			ClientDatasetID: a.ClientDatasetID, DatasetID: a.DatasetID, ClientDatasetRef: datasetRef,
 			Binding: a.Binding, EntryCount: int32(len(a.Entries)), Payee: a.Payee,
 		}
-		if err := q.CreateAdmission(ctx, insert); err != nil {
+		admissionID, err = q.CreateAdmission(ctx, insert)
+		if err != nil {
 			return err
 		}
 		entries.AdmissionID = admissionID
@@ -218,15 +203,11 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			precondition = &txmanager.AppendPrecondition{Creation: *a.AppendCreation, ClientDatasetID: a.ClientDatasetID,
 				Payer: common.HexToAddress(a.AddNonce.Payer), Payee: common.HexToAddress(a.Payee)}
 		}
-		requestID, err := s.transactions.Enqueue(ctx, tx, ids.TransactionRequestID, txmanager.CallerClient,
-			admissionID, datasetRef, a.Call, a.FWSS, int32(len(a.Entries)), a.DatasetID, precondition)
-		if err != nil {
+		if err := s.transactions.EnqueueClient(ctx, tx, admissionID, datasetRef,
+			a.Call, a.FWSS, int32(len(a.Entries)), a.DatasetID, precondition); err != nil {
 			return err
 		}
-		if requestID != ids.TransactionRequestID {
-			return ErrConflict
-		}
-		if s.registerProofWork != nil {
+		if a.CreateNonce != nil && s.registerProofWork != nil {
 			return s.registerProofWork(ctx, tx, datasetRef, a.AddNonce.ChainID)
 		}
 		return nil
@@ -249,7 +230,7 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 	}
 	a.Entries = ordered
 	a.MinimumSourceUntil, a.observedBasis = time.Time{}, nil
-	return Admission{ID: admissionID.String(), DatasetRef: datasetRef, Acceptance: a, State: StateAccepted}, nil
+	return Admission{ID: admissionID.String(), DatasetRef: datasetRef, Acceptance: a}, nil
 }
 
 func (s *Store) CurrentAdmissionBasis(ctx context.Context, chainID int64) (txmanager.Basis, error) {
@@ -282,11 +263,7 @@ func (s *Store) FirstHash(ctx context.Context, id string) (string, error) {
 	if err := uid.Scan(id); err != nil {
 		return "", ErrNotFound
 	}
-	requestID, err := s.q.AdmissionRequestID(ctx, uid)
-	if err != nil {
-		return "", notFound(err)
-	}
-	hash, err := s.transactions.FirstHash(ctx, requestID)
+	hash, err := s.transactions.FirstHash(ctx, uid)
 	return hash, notFound(err)
 }
 
@@ -332,7 +309,7 @@ func (s *Store) statusByHash(ctx context.Context, deployment Deployment, hash st
 	if request.CallerModule != txmanager.CallerClient {
 		return AdmissionStatus{}, ErrNotFound
 	}
-	row, err := s.q.StatusAdmission(ctx, admission.StatusAdmissionParams{ID: request.OperationID,
+	row, err := s.q.StatusAdmission(ctx, admission.StatusAdmissionParams{ID: request.ID,
 		ChainID: deployment.ChainID, Fwss: deployment.FWSS})
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
@@ -356,11 +333,11 @@ func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, e
 	if err != nil {
 		return Admission{}, notFound(err)
 	}
-	request, err := s.transactions.GetRequest(ctx, row.TransactionRequestID)
+	request, err := s.transactions.GetRequest(ctx, id)
 	if err != nil {
 		return Admission{}, err
 	}
-	a := Admission{ID: row.ID.String(), DatasetRef: row.ClientDatasetRef, State: State(request.State), Signed: request.Signed, Receipt: request.Outcome.Receipt,
+	a := Admission{ID: row.ID.String(), DatasetRef: row.ClientDatasetRef, Signed: request.Signed, Receipt: request.Outcome.Receipt,
 		Acceptance: Acceptance{
 			Client: row.Client, FWSS: row.Fwss, Payee: row.Payee, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
 			RequiredProfile: row.RequiredProfile, AppendCreation: request.AppendCreation,

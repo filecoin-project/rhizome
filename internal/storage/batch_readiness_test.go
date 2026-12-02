@@ -23,11 +23,14 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
-	registerTestDataset(t, ctx, writer, binding, "A", "scope-a", 21)
+	if err := writer.begin(ctx, func(tx pgx.Tx) error { return writer.InstallBinding(ctx, tx, binding) }); err != nil {
+		t.Fatal(err)
+	}
+	registerTestDataset(t, ctx, writer, binding, "A", 21)
+	sp := &protectionSP{id: "A", dataset: 21}
 	w, err := NewWorker(freezer, Config{
 		Binding: binding, Assessment: testAssessment("A"),
-		Providers: []Provider{{ID: "A", Scope: "scope-a", RetrievalURL: "https://a.test/piece",
-			Operations: &protectionSP{id: "A", dataset: 21}}},
+		Providers: []Provider{{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -50,11 +53,11 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	now := time.Now()
 	sources := make([]StagedSource, len(pieces))
 	for i, piece := range pieces {
-		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
+		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour)}
 	}
 	if err := writer.begin(ctx, func(tx pgx.Tx) error {
-		if err := writer.LockProtection(ctx, tx, pieces, placementprofile.Standard); err != nil {
+		if err := writer.ScheduleProtection(ctx, tx, pieces, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := writer.RecordStagedSources(ctx, tx, sources); err != nil {
@@ -67,12 +70,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for range pieces {
-		if planned, err := w.planOne(ctx); err != nil || !planned {
-			t.Fatalf("plan staged piece: work=%v, err=%v", planned, err)
-		}
-	}
-	if _, err := writer.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = statement_timestamp() -
+	if _, err := writer.pool.Exec(ctx, `UPDATE storage_staged_sources SET staged_at = statement_timestamp() -
 		CASE WHEN piece_cid = $1 THEN interval '2 seconds' ELSE interval '1 second' END`, want.Bytes); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +80,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := writer.LockProtection(ctx, tx, []string{withdrawn}, placementprofile.Standard); err != nil {
+	if err := writer.ScheduleProtection(ctx, tx, []string{withdrawn}, placementprofile.Standard); err != nil {
 		t.Fatal(err)
 	}
 	type freezeResult struct {
@@ -136,6 +134,26 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	frozen, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
 	if err != nil || len(frozen) != 1 || !bytes.Equal(frozen[0], want.Bytes) {
 		t.Fatalf("frozen pieces = %x, err=%v; want only %x", frozen, err, want.Bytes)
+	}
+	// A later withdrawal may leave a surplus placement, but cannot veto an
+	// otherwise applicable frozen batch or change its entries.
+	if err := writer.begin(ctx, func(tx pgx.Tx) error {
+		if err := writer.ScheduleProtection(ctx, tx, pieces[1:], placementprofile.Standard); err != nil {
+			return err
+		}
+		return setTestDemand(t, ctx, writer, tx, binding, remainingAdmission, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := &backendTest{t: t, ctx: ctx, first: w, second: w}
+	var batch string
+	if err := writer.pool.QueryRow(ctx, `SELECT id::text FROM storage_batches`).Scan(&batch); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w, batch)
+	f.advance(w, batch)
+	if len(sp.adds) != 1 || sp.adds[0].ID != batch || len(sp.adds[0].PieceCIDs) != 1 || sp.adds[0].PieceCIDs[0] != want.String() {
+		t.Fatalf("withdrawal after freeze changed the submitted batch: %+v", sp.adds)
 	}
 }
 

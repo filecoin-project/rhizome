@@ -13,7 +13,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestBaselineInstall(t *testing.T) {
@@ -110,66 +109,6 @@ func TestUnsignedDomainsRejectOutOfRange(t *testing.T) {
 		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
 			t.Errorf("%s: want check violation, got %v", query, err)
 		}
-	}
-}
-
-func TestReceiptOutcomeIDs(t *testing.T) {
-	ctx, pools := testdb.Postgres(t, 1)
-	pool := pools[0]
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	const fwss = "0x0000000000000000000000000000000000000001"
-	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{ChainID: 1, FWSS: common.HexToAddress(fwss)})
-	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
-		t.Fatal(err)
-	}
-	var requestID pgtype.UUID
-	err := pool.QueryRow(ctx, `INSERT INTO tx_requests (
-		id, caller_module, caller_operation_id, wake_key,
-		expected_entry_count, chain_id, fwss, sender, target, value, gas_limit, calldata
-	) VALUES (gen_random_uuid(), 'client', gen_random_uuid(), gen_random_uuid(), 1, 1, $1, 'sender', $1, 0, 1, '\x01')
-	RETURNING id`, fwss).Scan(&requestID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
-		VALUES ($1, 1, 1, 'hash', '\x01', true)`, requestID); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, tc := range []struct {
-		name                        string
-		success, hasDataset, hasIDs bool
-		wantValid                   bool
-	}{
-		{"success_with_both", true, true, true, true},
-		{"success_with_dataset_only", true, true, false, false},
-		{"success_with_piece_only", true, false, true, false},
-		{"proof_success_without_membership_ids", true, false, false, true},
-		{"revert_with_both", false, true, true, false},
-		{"revert_with_dataset_only", false, true, false, false},
-		{"revert_with_piece_only", false, false, true, false},
-		{"revert_with_neither", false, false, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pieces := []uint64{}
-			if tc.hasIDs {
-				pieces = []uint64{math.MaxUint64}
-			}
-			_, err := pool.Exec(ctx, `INSERT INTO tx_receipts (request_id, attempt_number, block_hash, block_number, success, dataset_id, piece_ids)
-				VALUES ($1, 1, $2, 1, $3, CASE WHEN $4 THEN 1 END, $5::numeric[]::uint64[])`, requestID, tc.name, tc.success, tc.hasDataset, pieces)
-			if tc.wantValid {
-				if err != nil {
-					t.Fatal(err)
-				}
-				return
-			}
-			var pgErr *pgconn.PgError
-			if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "receipts_outcome_ids_check" {
-				t.Fatalf("want receipt outcome ID check violation, got %v", err)
-			}
-		})
 	}
 }
 

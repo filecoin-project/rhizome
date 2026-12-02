@@ -45,34 +45,33 @@ func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
 	return scopes, nil
 }
 
-// Enqueue persists or recovers an exact call in the caller's acceptance transaction.
-func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, operation, wake pgtype.UUID, call Call,
-	fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) (pgtype.UUID, error) {
-	return s.enqueue(ctx, tx, id, caller, "", operation, wake, call, fwss, entryCount, datasetID, appendPin)
+// EnqueueClient stores the exact call under the new admission's ID in the acceptance transaction.
+func (s *Store) EnqueueClient(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call,
+	fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) error {
+	return s.enqueue(ctx, tx, id, CallerClient, wake, call, fwss, entryCount, datasetID, appendPin)
 }
 
 // EnqueueProof retains the original Proving call in its action transaction.
 // The action and the request share a stable ID; wake identifies the dataset.
-func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, fwss, scope string) error {
-	_, err := s.enqueue(ctx, tx, id, CallerProving, scope, id, wake, call, fwss, 0, nil, nil)
-	return err
+func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call, fwss string) error {
+	return s.enqueue(ctx, tx, id, CallerProving, wake, call, fwss, 0, nil, nil)
 }
 
-func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, scope string, operation, wake pgtype.UUID,
-	call Call, fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) (pgtype.UUID, error) {
+func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, wake pgtype.UUID,
+	call Call, fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) error {
 	q := s.q.WithTx(tx)
 	if (appendPin != nil) != (caller == CallerClient && datasetID != nil) {
-		return pgtype.UUID{}, fmt.Errorf("%w: Client append requires its original creation", ErrInvalid)
+		return fmt.Errorf("%w: Client append requires its original creation", ErrInvalid)
 	}
 	if caller == CallerClient {
 		bound, err := q.ClientAdmissionBound(ctx, transactions.ClientAdmissionBoundParams{
-			AdmissionID: operation, RequestID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake,
+			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake,
 		})
 		if err != nil {
-			return pgtype.UUID{}, err
+			return err
 		}
 		if !bound {
-			return pgtype.UUID{}, fmt.Errorf("%w: client transaction requires its exact admission and dataset", ErrInvalid)
+			return fmt.Errorf("%w: client transaction requires its exact admission and dataset", ErrInvalid)
 		}
 	}
 	if caller == CallerProving {
@@ -80,16 +79,16 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 			ID: id, WakeKey: wake, ChainID: call.ChainID, Fwss: fwss,
 		})
 		if err != nil {
-			return pgtype.UUID{}, err
+			return err
 		}
 		if !bound {
-			return pgtype.UUID{}, fmt.Errorf("%w: proof transaction requires its exact action and dataset work", ErrInvalid)
+			return fmt.Errorf("%w: proof transaction requires its exact action and dataset work", ErrInvalid)
 		}
 	}
 	if err := senderlane.Ensure(ctx, tx, call.ChainID, call.Sender); err != nil {
-		return pgtype.UUID{}, err
+		return err
 	}
-	args := transactions.EnqueueParams{ID: id, CallerModule: caller, CallerScope: scope, CallerOperationID: operation, WakeKey: wake,
+	args := transactions.EnqueueParams{ID: id, CallerModule: caller, WakeKey: wake,
 		ChainID: call.ChainID, Fwss: fwss, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	if appendPin != nil {
@@ -97,10 +96,10 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 			ID: appendPin.Creation.RequestID, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, Sender: call.Sender, Target: call.Target,
 		})
 		if err != nil {
-			return pgtype.UUID{}, err
+			return err
 		}
 		if !signed {
-			return pgtype.UUID{}, fmt.Errorf("%w: append creation has no signed attempt in this route", ErrNotFound)
+			return fmt.Errorf("%w: append creation has no signed attempt in this route", ErrNotFound)
 		}
 		args.AppendCreationRequestID = appendPin.Creation.RequestID
 		args.AppendCreationBlock = &appendPin.Creation.Block.BlockNumber
@@ -109,14 +108,11 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller, 
 		args.AppendPayer = pgtype.Text{String: strings.ToLower(appendPin.Payer.Hex()), Valid: true}
 		args.AppendPayee = pgtype.Text{String: strings.ToLower(appendPin.Payee.Hex()), Valid: true}
 	}
-	retained, err := q.Enqueue(ctx, args)
-	if errors.Is(err, pgx.ErrNoRows) {
-		retained, err = q.MatchEnqueue(ctx, transactions.MatchEnqueueParams(args))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return pgtype.UUID{}, ErrConflict
-		}
+	count, err := q.Enqueue(ctx, args)
+	if err == nil && count == 0 {
+		return ErrConflict
 	}
-	return retained, err
+	return err
 }
 
 // FWSSClaim binds an on-chain nonce to the exact authorized create or add role.
@@ -186,16 +182,14 @@ func (s *Store) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {
 	return row.Hash, err
 }
 
-// Outcome is the current applicable transaction evidence. When revalidation is
-// required the caller must leave its applied revision and domain decision unchanged.
+// Outcome is the current applicable transaction evidence.
 type Outcome struct {
-	Revision, InclusionRevision int64
-	Receipt                     *Receipt
-	Stopped, Canceled           bool
-	RevalidationRequired        bool
+	Receipt              *Receipt
+	Stopped, Canceled    bool
+	RevalidationRequired bool
 }
 
-// Basis is the chain reconciliation token locked for an outcome application.
+// Basis identifies a chain's current reconciliation branch.
 type Basis struct {
 	chainID int64
 	branch  int64
@@ -208,32 +202,16 @@ func (s *Store) CurrentBasis(ctx context.Context, chainID int64) (Basis, error) 
 	return Basis{chainID: chainID, branch: branch}, err
 }
 
-// LockBasis must precede caller domain locks and the request lock.
+// LockBasis must precede caller domain locks.
 func (s *Store) LockBasis(ctx context.Context, tx pgx.Tx, chainID int64) (Basis, error) {
 	branch, err := chainevidence.ShareBasis(ctx, tx, chainID)
 	return Basis{chainID: chainID, branch: branch}, err
 }
 
-func (s *Store) ReadOutcome(ctx context.Context, tx pgx.Tx, id pgtype.UUID, basis Basis) (Outcome, error) {
-	q := s.q.WithTx(tx)
-	if _, err := q.LockOutcomeRequest(ctx, id); err != nil {
-		return Outcome{}, err
-	}
-	row, err := q.ReadRequest(ctx, id)
-	if err != nil {
-		return Outcome{}, err
-	}
-	if row.ChainID != basis.chainID || row.Branch != basis.branch {
-		return Outcome{}, fmt.Errorf("%w: request does not match the locked chain basis", ErrInvalid)
-	}
-	return readOutcome(row), nil
-}
-
 // Request projects the exact call, original hash and current applicable outcome.
 type Request struct {
 	CallerModule   string
-	OperationID    pgtype.UUID
-	State          string
+	ID             pgtype.UUID
 	Call           Call
 	Signed         *SignedTx
 	Outcome        Outcome
@@ -245,13 +223,8 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
-	outcome := readOutcome(row)
-	state := row.State
-	if outcome.RevalidationRequired {
-		state = "submitted"
-	}
-	req := Request{CallerModule: row.CallerModule, OperationID: row.CallerOperationID, State: state, Outcome: outcome, Call: readCall(row)}
-	req.AppendCreation = readAppendCreation(&row)
+	req := Request{CallerModule: row.CallerModule, ID: row.ID, Outcome: readOutcome(row),
+		Call: readCall(row), AppendCreation: readAppendCreation(&row)}
 	if row.SignedHash.Valid {
 		req.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}
@@ -272,7 +245,7 @@ func readCall(row transactions.ReadRequestRow) Call {
 }
 
 func readOutcome(row transactions.ReadRequestRow) Outcome {
-	o := Outcome{Revision: row.OutcomeRevision, InclusionRevision: row.InclusionRevision.Int64, Stopped: row.State == "stopped"}
+	o := Outcome{Stopped: row.State == "stopped"}
 	if !row.BlockHash.Valid {
 		return o
 	}
@@ -280,7 +253,14 @@ func readOutcome(row transactions.ReadRequestRow) Outcome {
 		return Outcome{RevalidationRequired: true}
 	}
 	o.Canceled = row.State == "canceled"
-	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash.String, BlockHash: row.BlockHash.String, BlockNumber: *row.BlockNumber, Success: row.Success.Bool,
-		DatasetID: row.DatasetID, PieceIDs: row.PieceIds, Raw: row.Raw}
+	var pieces []uint64
+	if row.ReceiptFirstPieceID != nil {
+		pieces = make([]uint64, row.ExpectedEntryCount)
+		for i := range pieces {
+			pieces[i] = *row.ReceiptFirstPieceID + uint64(i)
+		}
+	}
+	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash, BlockHash: row.BlockHash.String, BlockNumber: *row.BlockNumber,
+		Success: row.State == "confirmed", DatasetID: row.DatasetID, PieceIDs: pieces}
 	return o
 }

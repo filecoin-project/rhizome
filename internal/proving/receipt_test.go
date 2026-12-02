@@ -22,7 +22,7 @@ import (
 
 func TestDurableProofActionRoundTrip(t *testing.T) {
 	state := expected{
-		Version: 1, Kind: Prove, Dataset: 7,
+		Kind: Prove, Dataset: 7,
 		Schedule: schedule{Activation: 10, Deadline: 30, Challenge: 24, Period: 10, Count: 1, Range: 20, Window: 5},
 		Seed:     common.HexToHash("0xbeef"),
 		Targets:  []target{{Piece: 3, Leaf: 4, CID: common.HexToHash("0xcafe")}},
@@ -37,20 +37,14 @@ func TestDurableProofActionRoundTrip(t *testing.T) {
 		Value:    value,
 		GasLimit: 100_000_000,
 	}
-	// Use the original fingerprint encoding to exercise recovery of saved actions.
-	var amount [32]byte
-	state.CallHash = crypto.Keccak256Hash(fee.FillBytes(amount[:]), call.Data)
 	action := &Action{state: state, call: call}
 	payload, err := action.PersistedState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := RestoreAction(action.Key(), payload, call)
+	restored, err := RestoreAction(payload, call)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if restored.Kind() != Prove || restored.Dataset() != 7 || restored.Key() != action.Key() {
-		t.Fatalf("restored wrong proof identity: %s, %d, %s", restored.Kind(), restored.Dataset(), restored.Key())
 	}
 	if !reflect.DeepEqual(restored.state, state) {
 		t.Fatalf("restored altered proof preconditions: %+v", restored.state)
@@ -61,40 +55,36 @@ func TestDurableProofActionRoundTrip(t *testing.T) {
 	}
 }
 
-func TestRestoreActionRejectsMismatchedCall(t *testing.T) {
+func TestRestoreActionRejectsMismatchedCallOrContext(t *testing.T) {
 	state := expected{
-		Version: 1, Kind: Advance, Dataset: 7,
+		Kind: Advance, Dataset: 7,
 		Schedule: schedule{Activation: 10, Deadline: 20, Period: 10}, NextChallenge: 28, NextDeadline: 30,
 	}
 	call := Call{Data: pdp.PackNextProvingPeriod(uintArg(7), uintArg(28), nil), GasLimit: 100_000_000}
-	state.CallHash = callHash(call.Data, call.Value)
 	for _, tt := range []struct {
 		name   string
-		change func(*common.Hash, *expected, *Call)
+		change func(*expected, *Call)
 	}{
-		{"different challenge in the same period", func(_ *common.Hash, _ *expected, c *Call) {
-			c.Data = pdp.PackNextProvingPeriod(uintArg(7), uintArg(29), nil)
-		}},
-		{"different value", func(_ *common.Hash, _ *expected, c *Call) { c.Value = uint256.FromUint64(1) }},
-		{"different dataset even with a matching fingerprint", func(_ *common.Hash, e *expected, c *Call) {
+		{"different dataset", func(_ *expected, c *Call) {
 			c.Data = pdp.PackNextProvingPeriod(uintArg(8), uintArg(28), nil)
-			e.CallHash = callHash(c.Data, c.Value)
 		}},
-		{"different selector even with a matching fingerprint", func(_ *common.Hash, e *expected, c *Call) {
+		{"different selector", func(_ *expected, c *Call) {
 			c.Data = pdp.PackProvePossession(uintArg(7), nil)
-			e.CallHash = callHash(c.Data, c.Value)
 		}},
-		{"wrong semantic key", func(key *common.Hash, _ *expected, _ *Call) { key[0] ^= 1 }},
-		{"missing transition precondition", func(_ *common.Hash, e *expected, _ *Call) { e.NextChallenge = 0 }},
+		{"missing transition precondition", func(e *expected, _ *Call) { e.NextChallenge = 0 }},
+		{"missing proof targets", func(e *expected, c *Call) {
+			e.Kind, e.Schedule.Count = Prove, 1
+			c.Data = pdp.PackProvePossession(uintArg(7), nil)
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			key, state, call := state.key(), state, call
-			tt.change(&key, &state, &call)
+			state, call := state, call
+			tt.change(&state, &call)
 			payload, err := json.Marshal(&state)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := RestoreAction(key, payload, call); err == nil {
+			if _, err := RestoreAction(payload, call); err == nil {
 				t.Fatal("restored an action with mismatched durable data")
 			}
 		})

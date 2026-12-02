@@ -102,7 +102,6 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	const fwss = "0x1111111111111111111111111111111111111111"
 	const providerID = "eligible-provider"
 	const creation = "https://provider.example/deployment/tus"
-	const providerScope = "provider-binding"
 	signer, err := staging.NewSigner("msp", "test-key", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +121,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
 				selections++
 				return UploadProvider{
-					ID: ProviderID(id), Scope: providerScope, CreationURL: creation, Audience: "provider", MaxSize: 1024,
+					ID: ProviderID(id), CreationURL: creation, Audience: "provider", MaxSize: 1024,
 					ServiceURL: "https://provider.example/deployment", RetrievalURL: "https://provider.example/deployment/public",
 					Refresh: func(context.Context, staging.RefreshRequest) (staging.RefreshResult, error) {
 						t.Fatal("preflight contacted provider instead of returning staging authority")
@@ -198,7 +197,7 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 		t.Fatalf("preflight = %d %q, decode error = %v", w.Code, w.Body, err)
 	}
 	if db.deployment != (Deployment{ChainID: 314, FWSS: fwss}) ||
-		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil || db.upload.ProviderScope != providerScope ||
+		db.upload.ProviderID != providerID || db.upload.Constraints.Size != nil ||
 		grant.UploadID != db.upload.ID || grant.CreationURL != creation || grant.UploadGrant == "" ||
 		grant.MaxSize != 1024 || !grant.CreationExpiresAt.Equal(db.upload.Constraints.CreationDeadline) {
 		t.Fatalf("preflight grant does not match scoped upload: response = %+v, upload = %+v", grant, db.upload)
@@ -243,10 +242,10 @@ type preflightStore struct {
 }
 
 func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment Deployment, client string, provider ProviderID,
-	providerScope string, constraints UploadConstraints) (Upload, error) {
+	constraints UploadConstraints) (Upload, error) {
 	s.deployment = deployment
 	s.upload = Upload{ID: "11111111-1111-1111-1111-111111111111", Client: client,
-		ProviderID: provider, ProviderScope: providerScope, Constraints: constraints}
+		ProviderID: provider, Constraints: constraints}
 	return s.upload, nil
 }
 
@@ -330,11 +329,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	nonceKey := NonceKey{ChainID: deployment.ChainID, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(2)}
 	retrievalPrefix := pieceServer.URL + "/provider%2Fpublic/"
 	const selectedID ProviderID = "selected"
-	const providerScope = "original-binding"
-	const reboundScope = "rebound"
 	constraints := UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}
-	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, providerScope, constraints))(t)
-	rebound := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, reboundScope, constraints))(t)
+	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, constraints))(t)
+	other := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "other-provider", constraints))(t)
 	witnessReady, sufficientRetention, providerFound := true, true, false
 	funding, capacity := Unknown, Unknown
 	eligible := 3
@@ -352,7 +349,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		cfg: Config{
 			Chain: cfg, Client: cfg.Sender, BasePath: "/msp", MinimumRetention: time.Hour,
 			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
-				return UploadProvider{ID: selectedID, Scope: providerScope, RetrievalURL: retrievalPrefix,
+				return UploadProvider{ID: selectedID, RetrievalURL: retrievalPrefix,
 					Refresh: refresh}, providerFound && id == provider.ID(selectedID)
 			},
 			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding, Capacity: capacity} },
@@ -393,8 +390,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatalf("external append made %d source requests before rejection", got)
 	}
 
-	// The receipt is already canonical, but neither a Tx outcome nor Client's
-	// projection exists. The SDK can append immediately using the signed attempt.
+	// The SDK can append using the signed attempt before Txmanager records
+	// the creation's canonical receipt.
 	seed := acceptance(upload, "3", testPieceB)
 	seed = withCreate(seed, *create.CreateNonce)
 	seed.FWSS, seed.Payee, seed.AddNonce = deployment.FWSS, cfg.Payee.Hex(), core.nonceKey(create.AddNonce)
@@ -428,7 +425,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	blocked(errSourceUnconfirmed.Error())
 	providerFound = true
-	blockedResponse(postPair(requestCtx, "42", upload.ID, rebound.ID, data), errSourceUnconfirmed.Error())
+	blockedResponse(postPair(requestCtx, "42", upload.ID, other.ID, data), errSourceUnconfirmed.Error())
 	if got := heads.Load(); got != 0 {
 		t.Fatalf("%d source HEADs ran before the batch's bindings were validated", got)
 	}
@@ -455,10 +452,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	var createdID pgtype.UUID
 	requireError(t, createdID.Scan(created.ID), nil)
-	creationRequestID := must(admissions.q.AdmissionRequestID(ctx, createdID))(t)
 	anchor := evm.View{BlockHash: wire.head.Hash, BlockNumber: uint64(*wire.head.Number)}
 	if saved.DatasetRef != created.DatasetRef || saved.AppendCreation == nil ||
-		*saved.AppendCreation != (txmanager.AppendCreation{RequestID: creationRequestID, Block: anchor}) {
+		*saved.AppendCreation != (txmanager.AppendCreation{RequestID: createdID, Block: anchor}) {
 		t.Fatalf("immediate SDK append did not pin the original local creation: %+v", saved)
 	}
 	if len(saved.Entries) != 2 {
@@ -472,8 +468,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	assertInterests := func() {
 		t.Helper()
 		var count int
-		err := pools[1].QueryRow(ctx, `SELECT count(*) FROM client_entries e JOIN client_admissions a ON a.id = e.admission_id
-			WHERE a.id = $1::text::uuid AND NOT a.failed`, saved.ID).Scan(&count)
+		err := pools[1].QueryRow(ctx, `SELECT count(*) FROM client_protection_demand
+			WHERE admission_id = $1::text::uuid`, saved.ID).Scan(&count)
 		if err != nil || count != 2 {
 			t.Fatalf("repeated piece has %d protected interests; want 2 (error: %v)", count, err)
 		}
@@ -510,14 +506,13 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, writerWork.RecordReceipt(ctx, creationClaim, txmanager.Receipt{TxHash: signed.Hash().Hex(),
 		BlockHash: wire.head.Hash.Hex(), BlockNumber: uint64(*wire.head.Number),
 		Success: true, DatasetID: new(datasetID), PieceIDs: []uint64{0}}, time.Hour), nil)
-	// Published canonical evidence suffices even while Client's projection
-	// remains missing and the receipt RPC is temporarily unavailable.
+	// Published canonical evidence suffices even while receipt RPC is unavailable.
 	wire.receipt = nil
 	appendRequest := evm.Request{Payer: cfg.Sender, DataSetID: new(datasetID), PieceCIDs: []string{cid, cid}, ExtraData: data}
 	preflight := func(want evm.View) {
 		t.Helper()
 		intent, id, err := core.verifyAuthorizationAgainstChain(ctx, appendRequest)
-		if err != nil || id != creationRequestID || intent.Append == nil || intent.Append.Creation != want {
+		if err != nil || id != createdID || intent.Append == nil || intent.Append.Creation != want {
 			t.Fatalf("append preflight did not resolve tracked creation at %+v: pin=%+v, request=%s, err=%v",
 				want, intent.Append, id, err)
 		}
@@ -529,7 +524,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	remine := evm.View{BlockHash: common.HexToHash("0x4321"), BlockNumber: anchor.BlockNumber}
 	wire.setCreation(t, signed, datasetID, initial, remine.BlockHash)
 	preflight(remine)
-	published := must(worker.GetRequest(ctx, creationRequestID))(t).Outcome.Receipt
+	published := must(worker.GetRequest(ctx, createdID))(t).Outcome.Receipt
 	if published == nil || published.BlockHash != anchor.BlockHash.Hex() {
 		t.Fatalf("read-only append preflight changed the worker's published creation: %+v", published)
 	}

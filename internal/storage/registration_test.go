@@ -10,6 +10,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
+	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -30,9 +31,10 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		t.Fatal(err)
 	}
 
-	r := DatasetRegistration{ProviderID: "A", ProviderScope: "service-A", RegistryID: 10,
+	r := DatasetRegistration{ProviderID: "A",
 		Payer: address("4"), Payee: address("5"), Profile: placementprofile.Standard, Branch: 1,
-		Creation: Inclusion{TxHash: hash("1"), BlockHash: hash("2"), BlockNumber: 35, DataSetID: 8, ClientDataSetID: 105, Success: true, Finalized: true}}
+		Creation: Inclusion{TxHash: hash("1"), BlockHash: hash("2"), BlockNumber: 35, DataSetID: 8,
+			ClientDataSetID: uint256.Int{23: 1, 31: 105}, Success: true, Finalized: true}}
 	mustRegister := func(s *Store, registration DatasetRegistration) string {
 		t.Helper()
 		id, err := s.RegisterDataset(ctx, registration)
@@ -43,7 +45,7 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	}
 	count := func(want int) {
 		t.Helper()
-		got, err := other.EligibleDestinations(ctx, r.Profile, []string{"A", "B"}, []string{"service-A", "service-B"})
+		got, err := other.EligibleDestinations(ctx, r.Profile, []string{"A", "B"}, []string{address("5"), address("6")})
 		if err != nil || got != want {
 			t.Fatalf("eligible providers = %d, %v; want %d", got, err, want)
 		}
@@ -53,9 +55,12 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		t.Fatalf("replay returned %s, want original %s", got, id)
 	}
 	sibling := r
-	sibling.Creation.TxHash, sibling.Creation.DataSetID, sibling.Creation.ClientDataSetID = hash("3"), 9, 106
+	sibling.Creation.TxHash, sibling.Creation.DataSetID, sibling.Creation.ClientDataSetID = hash("3"), 9, uint256.Int{}
 	second := mustRegister(db, sibling)
 	count(1)
+	if got, err := other.EligibleDestinations(ctx, r.Profile, []string{"A"}, []string{address("6")}); err != nil || got != 0 {
+		t.Fatalf("mismatched configured payee counted as eligible: %d, %v", got, err)
+	}
 	if err := other.SetDatasetEligible(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +71,7 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	count(0)
 
 	replacement := r
-	replacement.ProviderID, replacement.ProviderScope, replacement.RegistryID = "B", "service-B", 11
+	replacement.ProviderID, replacement.Payee = "B", address("6")
 	replacement.Creation.BlockHash = hash("4")
 	if _, err := other.RegisterDataset(ctx, replacement); err == nil {
 		t.Fatal("registered another incarnation while the numeric dataset ID was still live")

@@ -124,7 +124,7 @@ async function checkRegistrations() {
   for (const { providerId, dataSetId, creationTxHash } of rows) {
     const registration = backendDatasets.get(dataSetId)
     assert(registration, `unexpected registered backend dataset ${dataSetId}`)
-    assert.equal(providerId, registration.provider.id)
+    assert.equal(providerId, registration.provider.registryId)
     assert.equal(creationTxHash, registration.creationTxHash)
   }
 }
@@ -148,10 +148,8 @@ async function waitForBackend(uploads) {
       ) ORDER BY wanted.idx, p.provider_id, p.id), '[]'::json)
       FROM wanted
       JOIN storage_established_placements p ON p.piece_cid = wanted.cid AND p.required_profile = 'standard'
-      JOIN storage_batch_entries e ON e.placement_id = p.id
-      JOIN storage_batches b ON b.id = e.batch_id
-      JOIN storage_datasets d ON d.id = b.dataset_id AND d.profile = p.required_profile
-        AND d.provider_id = p.provider_id AND d.provider_scope = p.provider_scope AND d.assigned_dataset_id = p.dataset_id
+      JOIN storage_batches b ON b.id = p.batch_id
+      JOIN storage_datasets d ON d.id = b.dataset_id
     `)
     const covered = uploads.map((_, index) =>
       [...new Set(rows.filter((row) => row.index === index).map(({ providerId }) => providerId))].sort())
@@ -168,7 +166,7 @@ async function waitForBackend(uploads) {
     for (const row of rows) {
       const registration = backendDatasets.get(row.dataSetId)
       assert(registration, `placement used a backend dataset not provisioned by this run: ${row.dataSetId}`)
-      assert.equal(row.providerId, registration.provider.id)
+      assert.equal(row.providerId, registration.provider.registryId)
       assert.equal(row.creationTxHash, registration.creationTxHash)
     }
     return rows
@@ -321,12 +319,10 @@ function storedReceipt(hash) {
         'id', a.id,
         'requestId', tx.id,
         'state', CASE WHEN tx.state = 'confirmed' AND ci.admission_id IS NULL
-                      THEN 'unapplied' ELSE tx.state END,
+                      THEN 'pending' ELSE tx.state END,
         'nonce', tx.sender_nonce::text,
         'blockHash', tx.receipt_block_hash,
         'attempts', (SELECT count(*) FROM tx_attempts WHERE request_id = tx.id),
-        'history', (SELECT count(*) FROM tx_receipts WHERE request_id = tx.id),
-        'inclusions', (SELECT count(*) FROM client_inclusions WHERE admission_id = a.id),
         'uploads', (SELECT json_agg(json_build_object('uploadId', e.upload_id, 'providerId', u.provider_id,
           'pieceCidHex', encode(e.piece_cid, 'hex')) ORDER BY e.entry_index) FROM client_entries e
           JOIN client_uploads u ON (u.id, u.client, u.chain_id, u.fwss) = (e.upload_id, e.client, e.chain_id, e.fwss)
@@ -337,11 +333,8 @@ function storedReceipt(hash) {
       )
       FROM tx_attempts origin
       JOIN tx_requests tx ON tx.id = origin.request_id
-      JOIN client_admissions a ON a.transaction_request_id = tx.id
-      JOIN chain_reconciliation_basis b ON b.chain_id = tx.chain_id
-      LEFT JOIN client_inclusions ci ON ci.admission_id = a.id AND ci.inclusion_revision = a.current_inclusion_revision
-        AND ci.inclusion_revision = tx.inclusion_revision AND ci.block_hash = tx.receipt_block_hash
-        AND tx.validated_branch = b.branch
+      JOIN client_admissions a ON a.id = tx.id
+      LEFT JOIN client_applicable_inclusions ci ON ci.admission_id = a.id
       WHERE origin.chain_id = ${config.chainId} AND origin.signed_hash = '${hash.toLowerCase()}'
     `)
 }
@@ -377,8 +370,6 @@ async function exerciseReorg(dir, snapshot, append) {
   assert.equal(reconciled.requestId, first.requestId)
   assert.equal(reconciled.nonce, first.nonce)
   assert.equal(reconciled.attempts, first.attempts)
-  assert.equal(reconciled.history, first.history + 1)
-  assert.equal(reconciled.inclusions, first.inclusions + 1)
   assert.deepEqual(reconciled.memberships, first.memberships)
   const piece = await client.readContract({
     ...chain.contracts.pdp, functionName: 'getPieceCid', args: [append.dataSetId, append.pieceId],
@@ -467,7 +458,7 @@ async function runUpload(dir, phase, data, existing) {
 
   await writeJSON(join(dir, `${phase}-receipt.json`), receipt)
   return { dataSetId: outcome.dataSetId, clientDataSetId: commit.clientDataSetId, pieceId, pieceCid: expectedCID,
-    uploadId, uploadProviderId: provider.id, txHash: outcome.txHash, confirmedTxHash }
+    uploadId, uploadProviderId: provider.registryId, txHash: outcome.txHash, confirmedTxHash }
 }
 
 await checkRegistrations()

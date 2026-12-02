@@ -48,8 +48,8 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	}
 	restricted := testPublicSource(cid, "A", "A-live", "https://restricted.test/piece", now, now.Add(4*time.Hour))
 	restricted.AccessMode, restricted.AccessScope = RestrictedSource, "tenant-a"
-	rebound := testPublicSource(cid, "A", "A-old", "https://old.test/piece", now, now.Add(4*time.Hour))
-	record(first, []StagedSource{restricted, rebound})
+	unconfigured := testPublicSource(cid, "unconfigured", "", "https://old.test/piece", now, now.Add(4*time.Hour))
+	record(first, []StagedSource{restricted, unconfigured})
 	record(first, sources)
 	// A delayed observation with a longer guarantee must not replace the
 	// newer route or increase its known retention.
@@ -58,7 +58,6 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	reader := &Worker{store: second}
 	for _, source := range sources {
 		reader.providerIDs = append(reader.providerIDs, source.ProviderID)
-		reader.providerScopes = append(reader.providerScopes, source.ProviderScope)
 		reader.routeBases = append(reader.routeBases, "")
 	}
 	got, err := reader.WitnessSources(ctx, cid)
@@ -67,9 +66,9 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	}
 }
 
-func testPublicSource(cid, provider, scope, route string, observed, retained time.Time) StagedSource {
+func testPublicSource(cid, provider, reference, route string, observed, retained time.Time) StagedSource {
 	return StagedSource{
-		PieceCID: cid, ProviderID: provider, ProviderScope: scope, RetrievalURL: route, AccessMode: PublicSource,
+		PieceCID: cid, ProviderID: provider, Reference: reference, RetrievalURL: route, AccessMode: PublicSource,
 		ObservedAt: observed, RetainedUntil: retained,
 	}
 }
@@ -171,7 +170,7 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 			}
 			accept := func(observation StagedSource) error {
 				return acceptor.begin(ctx, func(tx pgx.Tx) error {
-					if err := acceptor.LockProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+					if err := acceptor.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
 						return err
 					}
 					return acceptor.AcceptStagedSources(ctx, tx, []StagedSource{observation}, now.Add(30*time.Minute))
@@ -189,46 +188,35 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 	}
 }
 
-func TestPostgresStagedSourceWakeSurvivesWriterAndDoesNotGrantAccess(t *testing.T) {
+func TestPostgresRestrictedStageCannotSatisfyPublicDemand(t *testing.T) {
 	f := newBackendTest(t)
-	writer := f.first.store
-	const otherProfile = "indexed" // Future profile: Storage keys are independent of current admission support.
-	if err := writer.begin(f.ctx, func(tx pgx.Tx) error {
-		return writer.LockProtection(f.ctx, tx, []string{f.piece}, otherProfile)
-	}); err != nil {
+	f.exec(`UPDATE storage_staged_sources SET access_mode = 'restricted', access_scope = 'tenant-a'`)
+	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+	w, err := NewWorker(f.second.store, Config{
+		Binding: f.first.binding, Assessment: testAssessment("A", "B"),
+		Providers: []Provider{
+			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: new(protectionSP)},
+		},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	f.exec(`UPDATE piece_work SET plan_after = NULL`)
-	f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp(), wake_due = false`)
-	now := time.Now()
-	source := testPublicSource(f.piece, "A", "scope-a", "https://private.test/piece/"+f.piece, now, now.Add(time.Hour))
-	source.AccessMode, source.AccessScope = RestrictedSource, "tenant-a"
-	if err := writer.begin(f.ctx, func(tx pgx.Tx) error {
-		return writer.RecordStagedSources(f.ctx, tx, []StagedSource{source})
-	}); err != nil {
-		t.Fatal(err)
+	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
+	if planned, err := w.planOne(f.ctx); err != nil || !planned {
+		t.Fatalf("revisit demanded piece: %v, %v", planned, err)
 	}
-	// No planner key was directly woken by the source writer. Another
-	// replica consumes its durable marker and can now reconcile both profiles.
-	if planned, err := f.second.planOne(f.ctx); err != nil || planned {
-		t.Fatalf("planning should remain asleep until fanout: %v, %v", planned, err)
+	if frozen, err := w.freezeOne(f.ctx); err != nil || frozen {
+		t.Fatalf("restricted copy fed a public batch: %v, %v", frozen, err)
 	}
-	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
-		t.Fatalf("takeover source fanout: %v, %v", woke, err)
-	}
-	for range 2 {
-		if planned, err := f.second.planOne(f.ctx); err != nil || !planned {
-			t.Fatalf("one profile missed the source wake: %v, %v", planned, err)
-		}
-	}
-	if got, err := f.second.Progress(f.ctx, f.piece); err != nil || len(got.PlannedProviders) != 0 {
-		t.Fatalf("restricted copy satisfied public demand: %+v, %v", got, err)
+	if got, err := w.Progress(f.ctx, f.piece); err != nil || len(got.PlannedProviders) != 0 {
+		t.Fatalf("restricted copy fed a public pull: %+v, %v", got, err)
 	}
 }
 
 func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
 	f := newBackendTest(t)
-	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
+	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
 	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
 		t.Errorf("issued pull against a lost source: %+v", req)
 		return PullResult{DefinitiveFailure: true}, nil
@@ -236,8 +224,8 @@ func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
 	w, err := NewWorker(f.second.store, Config{
 		Binding: f.first.binding, Assessment: testAssessment("A", "B"),
 		Providers: []Provider{
-			{ID: "A", Scope: "scope-a", Operations: f.sp},
-			{ID: "B", Scope: "scope-b", Operations: destination},
+			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
 		},
 	})
 	if err != nil {
@@ -251,13 +239,13 @@ func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_transfers WHERE source_id IS NOT NULL`).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp(), wake_due = true`)
+	f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp()`)
 	if err := w.advancePull(f.ctx, f.claim(id)); err != nil {
 		t.Fatal(err)
 	}
 	var vetoed bool
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT p.state = 'canceled' AND t.issued_at IS NULL AND t.finished_at IS NOT NULL
-		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id WHERE t.id = $1::text::uuid`, id).
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT issued_at IS NULL AND finished_at IS NOT NULL
+		FROM storage_transfers WHERE id = $1::text::uuid`, id).
 		Scan(&vetoed); err != nil || !vetoed {
 		t.Fatalf("unissued pull survived confirmed source loss: vetoed=%v, %v", vetoed, err)
 	}
@@ -286,7 +274,7 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	installTestDeployment(t, ctx, pools[0], binding)
 	const admission = "00000000-0000-4000-8000-000000000001"
 	if err := first.begin(ctx, func(tx pgx.Tx) error {
-		if err := first.LockProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+		if err := first.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := first.RecordStagedSources(ctx, tx, []StagedSource{initial}); err != nil {
@@ -330,7 +318,7 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	cfg := Config{
 		Binding:    binding,
 		Assessment: testAssessment("A"),
-		Providers:  []Provider{{ID: "A", Scope: "test-A", Operations: operations}},
+		Providers:  []Provider{{ID: "A", Payee: testProviderPayee("A"), Operations: operations}},
 	}
 	worker, err := NewWorker(first, cfg)
 	if err != nil {
@@ -381,9 +369,9 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	if err != nil || !slices.Equal(got, []string{fresh.RetrievalURL}) {
 		t.Fatalf("late failure hid newer witness route: %v, %v", got, err)
 	}
-	var failed bool
-	if err := second.pool.QueryRow(ctx, `SELECT failed AND finished_at IS NOT NULL FROM storage_refreshes WHERE id = $1::text::uuid`, claim.id).
-		Scan(&failed); err != nil || !failed {
-		t.Fatalf("exact refresh failure not recorded: %t, %v", failed, err)
+	var finished bool
+	if err := second.pool.QueryRow(ctx, `SELECT finished_at IS NOT NULL FROM storage_refreshes WHERE id = $1::text::uuid`, claim.id).
+		Scan(&finished); err != nil || !finished {
+		t.Fatalf("definitive refresh result remained pending: finished=%t, %v", finished, err)
 	}
 }

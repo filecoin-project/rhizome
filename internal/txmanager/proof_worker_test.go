@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -23,8 +22,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-const testProofScope = "test-proof"
 
 func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *txmanager.Store) (pgtype.UUID, txmanager.Call) {
 	t.Helper()
@@ -44,13 +41,13 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO proof_actions
-			(id,dataset_id,chain_id,semantic_key,expected,is_proof,verifier_dataset_id,creation_inclusion_revision,
+			(id,dataset_id,chain_id,expected,is_proof,verifier_dataset_id,
 			 creation_block_number,creation_block_hash,creation_tx_hash)
-			VALUES (gen_random_uuid(),$1,$2,'test-action',$3,true,$4::numeric,1,1,'block','tx') RETURNING id`,
+			VALUES (gen_random_uuid(),$1,$2,$3,true,$4::numeric,1,'block','tx') RETURNING id`,
 			wake, deployment.ChainID, call.Data, dataset).Scan(&id); err != nil {
 			return err
 		}
-		return store.EnqueueProof(ctx, tx, id, wake, call, deployment.FWSS, testProofScope)
+		return store.EnqueueProof(ctx, tx, id, wake, call, deployment.FWSS)
 	}), nil)
 	return id, call
 }
@@ -80,9 +77,6 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	cfg.FWSS = common.HexToAddress(deployment.FWSS)
 	withoutProof := txmanager.New(store, chain, cfg, obs, logger, nil)
 	requireError(t, withoutProof.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
-	wrongProof := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger,
-		&proofPolicyFixture{t: t, scope: "other-proof"})
-	requireError(t, wrongProof.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
 	right := txmanager.New(store, chain, cfg, obs, logger, &proofPolicyFixture{t: t, id: id, call: call})
 	requireError(t, right.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
@@ -154,7 +148,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 		if !bytes.Equal(raw, cancel.Raw) {
 			t.Fatalf("obsolete proof was rebroadcast: %x", raw)
 		}
-		if r, err := next.RequestByHash(sendCtx, call.ChainID, cancel.Hash.Hex()); err != nil || r.OperationID != id {
+		if r, err := next.RequestByHash(sendCtx, call.ChainID, cancel.Hash.Hex()); err != nil || r.ID != id {
 			t.Fatalf("replacement escaped before its exact operation was recorded: %+v %v", r, err)
 		}
 		return errors.New("cancellation response lost")
@@ -221,7 +215,7 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	var due bool
 	requireError(t, pools[0].QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM tx_requests r JOIN proof_dataset_work w ON w.dataset_id = r.wake_key
-		WHERE r.id = $1 AND r.apply_due_at IS NOT NULL AND w.due_at <= clock_timestamp())`, id).Scan(&due), nil)
+		WHERE r.id = $1 AND w.due_at <= clock_timestamp())`, id).Scan(&due), nil)
 	if !due {
 		t.Fatal("terminal proof outcome did not make its caller due")
 	}
@@ -252,12 +246,6 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	if old := must(store.GetRequest(ctx, id))(t); !old.Outcome.Stopped || old.Outcome.Receipt != nil {
 		t.Fatalf("signed but unissued proof did not stop: %+v", old)
 	}
-	proofWork := proving.NewStore(pools[0])
-	lease := must(proofWork.Claim(ctx, call.ChainID, time.Minute))(t)
-	if plan := must(proofWork.ReconcileOutcome(ctx, lease, store))(t); plan {
-		t.Fatal("proof worker skipped applying the stopped action")
-	}
-
 	// A later valid action can produce identical signed bytes at the released
 	// nonce. An earlier unissued attempt must not occupy the hash forever.
 	policy.id, _ = enqueueProof(t, ctx, pools[0], store)
@@ -271,7 +259,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	}
 	chain.broadcast = func(sendCtx context.Context, raw []byte) error {
 		bound := must(store.RequestByHash(sendCtx, call.ChainID, signed.Hash.Hex()))(t)
-		if bound.OperationID != policy.id || !bytes.Equal(raw, signed.Raw) {
+		if bound.ID != policy.id || !bytes.Equal(raw, signed.Raw) {
 			t.Fatalf("send did not use the new action's durable attempt: %+v", bound)
 		}
 		return nil
@@ -301,14 +289,6 @@ type proofPolicyFixture struct {
 	valid        bool
 	mined, block common.Hash
 	lookups      []common.Hash
-	scope        string
-}
-
-func (p *proofPolicyFixture) ProofScope() string {
-	if p.scope != "" {
-		return p.scope
-	}
-	return testProofScope
 }
 
 func (p *proofPolicyFixture) assertAction(id pgtype.UUID, call txmanager.Call) {

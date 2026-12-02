@@ -11,11 +11,11 @@ import (
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
-func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
+func TestPostgresOrderedMembershipAndRevalidation(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	const providerID ProviderID = "devnet-curio"
 	constraints := testUploadConstraints()
-	u := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", providerID, testUploadScope, constraints))(t)
+	u := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", providerID, constraints))(t)
 	const dataset = uint64(math.MaxUint64)
 	const piece = uint64(math.MaxUint64 - 1)
 	created, pin, creationResult := settledCreation(t, ctx, writer, u, dataset, time.Hour)
@@ -27,9 +27,9 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	for _, entry := range input.Entries[:2] {
 		requireStagedSource(t, ctx, reader, entry)
 	}
-	if _, err := reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("accepted entry exposed as on-chain membership: %v", err)
-	}
+	current := must(reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t)
+	_, err := reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece)
+	requireError(t, err, ErrNotFound)
 
 	writerWork, readerWork := writer.transactions, reader.transactions
 	claim := must(writerWork.ClaimDue(ctx, time.Minute))(t)
@@ -44,17 +44,7 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 	if status.DatasetID == nil || *status.DatasetID != dataset || len(status.PieceIDs) != 3 || status.PieceIDs[1] != piece {
 		t.Fatalf("status lost uint64 IDs or entry order: %+v", status)
 	}
-	if _, err := reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("published transaction exposed unapplied membership: %v", err)
-	}
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
-	current := must(reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t)
-	_, err := reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece)
-	requireError(t, err, ErrNotFound)
-	wake := nextOutcome(t, ctx, reader, admitted.ID)
-	requireError(t, reader.applyOutcome(ctx, wake), nil)
-	current = must(reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t)
-	if current.VerifierDatasetID != dataset || current.CreationInclusionRevision <= 0 ||
+	if current.VerifierDatasetID != dataset ||
 		current.CreationHash != pin.Block.BlockHash.Hex() || current.CreationTx != creationResult.TxHash {
 		t.Fatalf("proving route lost the exact managed creation: %+v", current)
 	}
@@ -62,7 +52,7 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 		t.Fatalf("another chain discovered confirmed dataset: %v", err)
 	}
 	if m := must(reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece))(t); m.PieceCID != testPieceB ||
-		m.AdmissionID != admitted.ID || m.FWSS != testDeployment.FWSS || m.EntryIndex != 1 || m.InclusionRevision <= 0 {
+		m.AdmissionID != admitted.ID || m.FWSS != testDeployment.FWSS || m.EntryIndex != 1 {
 		t.Fatalf("membership lost its exact ordered assignment: %+v", m)
 	}
 	if m := must(reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece+1))(t); m.PieceCID != testPieceA || m.EntryIndex != 2 {
@@ -73,8 +63,6 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 		t.Fatal("revalidation selected an unrelated operation")
 	}
 	requireError(t, readerWork.ClearReceipt(ctx, claim, 0), nil)
-	wake = nextOutcome(t, ctx, writer, admitted.ID)
-	requireError(t, writer.applyOutcome(ctx, wake), nil)
 	if _, err := writer.MembershipForDataset(ctx, input.Call.ChainID, current, piece); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("orphaned membership still exposed: %v", err)
 	}
@@ -86,27 +74,20 @@ func TestPostgresDiscoverAppliedMemberships(t *testing.T) {
 		t.Fatalf("claimed %s, expected stale creation %s", claim.ID, created.ID)
 	}
 	requireError(t, readerWork.RecordReceipt(ctx, claim, creationResult, time.Hour), nil)
-	requireError(t, writer.applyOutcome(ctx, nextOutcome(t, ctx, writer, created.ID)), nil)
 	if restored := must(writer.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t); restored != current {
 		t.Fatalf("unchanged creation did not recover its identity: %+v", restored)
 	}
 	if _, err := writer.MembershipForDataset(ctx, input.Call.ChainID, current, piece); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("revalidated creation restored the orphaned append: %v", err)
 	}
-	for _, pending := range must(reader.q.DueOutcomes(ctx, initialOutcomeCursor()))(t) {
-		if pending.AdmissionID.String() == admitted.ID {
-			t.Fatal("orphaned inclusion still has an unconsumed wake")
-		}
-	}
 }
 
 func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	tm := writer.transactions
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadConstraints()))(t)
 	const dataset = uint64(21)
 	created, pin, creationResult := settledCreation(t, ctx, writer, upload, dataset, 2*time.Hour)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
 	receipt := func(block string, piece uint64) txmanager.Receipt {
 		return txmanager.Receipt{BlockHash: "0x" + strings.Repeat(block, 64), BlockNumber: 8,
 			Success: true, DatasetID: new(dataset), PieceIDs: []uint64{piece}}
@@ -128,7 +109,6 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 		must(tm.ReserveNonce(ctx, claim, 0))(t)
 		requireError(t, tm.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: "0x" + strings.Repeat(hash, 64), Raw: []byte{1}}), nil)
 		requireError(t, tm.RecordReceipt(ctx, claim, result, delay), nil)
-		requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, a.ID)), nil)
 		return a
 	}
 
@@ -140,8 +120,7 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 		t.Fatalf("original piece 2 mapped to %+v, want admission %s", old, b.ID)
 	}
 	requireError(t, tm.ClearReceipt(ctx, claimFor(b), 0), nil)
-	// A receipt on the previous local branch is hidden even before Client
-	// consumes any wake; it must not be used for witnesses or discovery.
+	// Receipts on the previous local branch cannot authorize witnesses.
 	for _, piece := range []uint64{1, 2} {
 		_, err := reader.MembershipForDataset(ctx, testDeployment.ChainID, current, piece)
 		requireError(t, err, ErrNotFound)
@@ -151,15 +130,13 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 	requireError(t, tm.ClearReceipt(ctx, claimFor(a), 0), nil)
 	requireError(t, tm.RecordReceipt(ctx, claimFor(created), creationResult, time.Hour), nil)
 
-	// B can take A's former ID before A's Client wake is consumed.
+	// B can take A's former ID on the new branch.
 	requireError(t, tm.RecordReceipt(ctx, claimFor(b), receipt("3", 1), time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, b.ID)), nil)
 	member := must(reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 1))(t)
-	if member.AdmissionID != b.ID || member.PieceCID != testPieceB || member.InclusionRevision <= old.InclusionRevision {
+	if member.AdmissionID != b.ID || member.PieceCID != testPieceB {
 		t.Fatalf("replacement inclusion did not atomically assign the swapped ID: %+v", member)
 	}
 	requireError(t, tm.RecordReceipt(ctx, claimFor(a), receipt("4", 2), time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, a.ID)), nil)
 	if m := must(reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 2))(t); m.AdmissionID != a.ID || m.PieceCID != testPieceA {
 		t.Fatalf("wrong membership for swapped piece 2: %+v", m)
 	}
@@ -172,10 +149,9 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 
 func TestPostgresReplacementCreationReusesOnlyVerifierID(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadConstraints()))(t)
 	const dataset = uint64(21)
 	original, _, _ := settledCreation(t, ctx, writer, upload, dataset, 0)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, original.ID)), nil)
 	old := must(reader.CurrentDataset(ctx, testDeployment.ChainID, original.DatasetRef))(t)
 	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
 	requireError(t, writer.transactions.ClearReceipt(ctx, claim, 0), nil)
@@ -192,7 +168,6 @@ func TestPostgresReplacementCreationReusesOnlyVerifierID(t *testing.T) {
 	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: "0x" + strings.Repeat("5", 64), Raw: []byte{1}}), nil)
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: "0x" + strings.Repeat("6", 64),
 		BlockNumber: 2, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{0}}, time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, replacement.ID)), nil)
 	if replacement.DatasetRef == original.DatasetRef {
 		t.Fatal("the new creation inherited the replaced dataset's stable identity")
 	}
@@ -210,10 +185,9 @@ func TestPostgresReplacementCreationReusesOnlyVerifierID(t *testing.T) {
 func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	tm := writer.transactions
-	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadScope, testUploadConstraints()))(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-a", testUploadConstraints()))(t)
 	const dataset = uint64(21)
 	created, pin, creationResult := settledCreation(t, ctx, writer, upload, dataset, time.Hour)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
 
 	input := acceptance(upload, "72", testPieceB)
 	input.AppendCreation = &pin
@@ -233,7 +207,6 @@ func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 	appendResult := txmanager.Receipt{TxHash: hash, BlockHash: "0x" + strings.Repeat("b", 64),
 		BlockNumber: 8, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{1}}
 	requireError(t, tm.RecordReceipt(ctx, claim, appendResult, time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, appended.ID)), nil)
 	original := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
 	if m := must(reader.MembershipForDataset(ctx, testDeployment.ChainID, original, 1))(t); m.AdmissionID != appended.ID {
 		t.Fatalf("original creation did not expose the accepted membership: %+v", m)
@@ -247,39 +220,10 @@ func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 	requireError(t, tm.RecordReceipt(ctx, claimFor(appended), appendResult, time.Hour), nil)
 	creationResult.BlockHash = "0x" + strings.Repeat("c", 64)
 	requireError(t, tm.RecordReceipt(ctx, claimFor(created), creationResult, time.Hour), nil)
-	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
 	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
 	if current.CreationHash != creationResult.BlockHash || current.CreationTx != original.CreationTx {
 		t.Fatalf("wrong incarnation after re-inclusion: %+v", current)
 	}
 	_, err = reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 1)
 	requireError(t, err, ErrNotFound)
-}
-
-func TestInclusionStartRejectsInexactAssignments(t *testing.T) {
-	const maxID = uint64(math.MaxUint64)
-	dataset := uint64(21)
-	for _, tc := range []struct {
-		name string
-		ids  []uint64
-		want uint64
-		err  error
-	}{
-		{"ends at uint64 maximum", []uint64{maxID - 2, maxID - 1, maxID}, maxID - 2, nil},
-		{"wrong count", []uint64{4, 5}, 0, ErrInvalid},
-		{"gap", []uint64{4, 5, 7}, 0, ErrInvalid},
-		{"out of order", []uint64{5, 4, 6}, 0, ErrInvalid},
-		{"repeated assigned ID", []uint64{4, 4, 5}, 0, ErrInvalid},
-		{"overflow", []uint64{maxID - 1, maxID, 0}, 0, ErrInvalid},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first, err := inclusionStart(&txmanager.Receipt{Success: true, DatasetID: &dataset, PieceIDs: tc.ids}, &dataset, 3)
-			requireError(t, err, tc.err)
-			if first != tc.want {
-				t.Fatalf("first assigned piece ID = %d, want %d", first, tc.want)
-			}
-		})
-	}
-	_, err := inclusionStart(&txmanager.Receipt{Success: true, DatasetID: new(uint64(22)), PieceIDs: []uint64{4}}, &dataset, 1)
-	requireError(t, err, ErrInvalid)
 }

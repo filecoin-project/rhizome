@@ -2,11 +2,8 @@ package proving
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -28,22 +25,14 @@ type Worker struct {
 	proving        *Adapter
 	chainCfg       evm.Config
 	fwss           string
-	scope          string
 	obs            *telemetry.Instruments
 	logger         *slog.Logger
 }
 
 func NewWorker(saved *Store, admission *clientservice.Store, witnessSources func(context.Context, string) ([]string, error),
 	transactions *txmanager.Store, prover *Adapter, cfg evm.Config, obs *telemetry.Instruments, logger *slog.Logger) *Worker {
-	scopeHash := sha256.New()
-	// Retained scopes use the decimal chain ID and checksummed addresses.
-	for _, item := range []string{strconv.FormatInt(cfg.ChainID, 10), cfg.Verifier.Hex(), cfg.FWSS.Hex(), cfg.Sender.Hex()} {
-		_, _ = scopeHash.Write([]byte(item))
-		_, _ = scopeHash.Write([]byte{0})
-	}
 	return &Worker{saved: saved, admission: admission, witnessSources: witnessSources, transactions: transactions, proving: prover, chainCfg: cfg,
-		fwss:  strings.ToLower(cfg.FWSS.Hex()),
-		scope: "devnet-proof/" + hex.EncodeToString(scopeHash.Sum(nil)), obs: obs, logger: logger}
+		fwss: strings.ToLower(cfg.FWSS.Hex()), obs: obs, logger: logger}
 }
 
 func (w *Worker) Run(claims, drained context.Context) {

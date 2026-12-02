@@ -150,7 +150,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}()
 	transactions := txmanager.NewStore(pool, txmanager.Wakes{Dataset: proving.WakeDataset})
 	admissions := clientservice.NewStore(pool, transactions, storageDB).
-		WithProofWorkRegister(proving.RegisterDataset).WithProofWorkWake(proving.WakeDataset)
+		WithProofWorkRegister(proving.RegisterDataset)
 	workDB := proving.NewStore(pool)
 	required, err := admissions.RequiredDeployments(startup)
 	if err != nil {
@@ -176,14 +176,15 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	var eligibleProviders, eligibleScopes []string
+	var eligibleProviders, eligiblePayees []string
 	for _, p := range protectionCfg.Providers {
 		if protectionCfg.Assessment.EligibleReplica(provider.ID(p.ID)) {
-			eligibleProviders, eligibleScopes = append(eligibleProviders, p.ID), append(eligibleScopes, p.Scope)
+			eligibleProviders = append(eligibleProviders, p.ID)
+			eligiblePayees = append(eligiblePayees, p.Payee)
 		}
 	}
 	clientCfg.EligibleDestinations = func(ctx context.Context, profile string) (int, error) {
-		return storageDB.EligibleDestinations(ctx, profile, eligibleProviders, eligibleScopes)
+		return storageDB.EligibleDestinations(ctx, profile, eligibleProviders, eligiblePayees)
 	}
 	for _, client := range cfg.clients {
 		clientSigner := signer.Bind(signerScope(client))
@@ -212,7 +213,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	return serveHTTP(ctx, cfg, pool, api, workers, proofWorkers, admissions, protection, obs, logger)
+	return serveHTTP(ctx, cfg, pool, api, workers, proofWorkers, protection, obs, logger)
 }
 
 func connectSigner(ctx context.Context, cfg config) (*signer.Client, error) {
@@ -236,7 +237,7 @@ func signerScope(cfg clientConfig) signer.Scope {
 }
 
 func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler http.Handler,
-	worker []*txmanager.Worker, proofWorker []*proving.Worker, admissions *clientservice.Store,
+	worker []*txmanager.Worker, proofWorker []*proving.Worker,
 	protection *storage.Worker, obs *telemetry.Instruments, logger *slog.Logger) error {
 	var draining atomic.Bool
 	admin := http.NewServeMux()
@@ -303,7 +304,6 @@ func serveHTTP(ctx context.Context, cfg config, pool *pgxpool.Pool, apiHandler h
 		workers.Go(func() { w.Run(claims, workerCtx) })
 	}
 	report := func(error) { logger.Warn("reconciliation worker interrupted") }
-	workers.Go(func() { runClaims(claims, workerCtx, admissions.RunOutcomes, report) })
 	workers.Go(func() {
 		runClaims(claims, workerCtx, func(ctx context.Context) error { return protection.Run(ctx, workerCtx) }, report)
 	})

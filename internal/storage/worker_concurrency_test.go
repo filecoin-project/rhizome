@@ -35,18 +35,18 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	if err := left.begin(ctx, func(tx pgx.Tx) error { return left.InstallBinding(ctx, tx, binding) }); err != nil {
 		t.Fatal(err)
 	}
-	datasetID := registerTestDataset(t, ctx, left, binding, "B", "test-B", 22)
+	datasetID := registerTestDataset(t, ctx, left, binding, "B", 22)
 
 	now := time.Now()
 	retainedUntil := now.Add(time.Hour)
 	accept := func(index int, cid, providerID string) {
 		t.Helper()
 		if err := right.begin(ctx, func(tx pgx.Tx) error {
-			if err := right.LockProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+			if err := right.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
 				return err
 			}
 			if err := right.RecordStagedSources(ctx, tx, []StagedSource{{
-				PieceCID: cid, ProviderID: providerID, ProviderScope: "test-" + providerID, AccessMode: PublicSource,
+				PieceCID: cid, ProviderID: providerID, AccessMode: PublicSource,
 				RetrievalURL: "https://source.test/piece/" + cid,
 				ObservedAt: now, RetainedUntil: retainedUntil,
 			}}); err != nil {
@@ -77,8 +77,8 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		return resultFor(req, "stale"), nil
 	}}
 	cfg := Config{Binding: binding, Assessment: testAssessment("B"), Providers: []Provider{
-		{ID: "B", Scope: "test-B", Operations: held},
-		{ID: "A", Scope: "test-A", Operations: new(protectionSP)},
+		{ID: "B", Payee: testProviderPayee("B"), Operations: held},
+		{ID: "A", Payee: testProviderPayee("A"), Operations: new(protectionSP)},
 	}}
 	worker, err := NewWorker(left, cfg)
 	if err != nil {
@@ -167,7 +167,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	}
 
 	var untouched, queued bool
-	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NULL AND t.result_source_id IS NULL AND
+	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NULL AND
 		w.generation = $2 AND w.lease_until > clock_timestamp() AND
 		NOT EXISTS (SELECT 1 FROM storage_staged_sources WHERE reference = 'stale'),
 		EXISTS (SELECT 1 FROM storage_io WHERE id = $3::text::uuid AND kind = 'backend'
@@ -195,108 +195,19 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recovered bool
-	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NOT NULL AND s.reference = 'recovered'
-		AND p.state = 'canceled' AND w.lease_until IS NULL
-		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id JOIN storage_io w ON w.id = t.id
-		JOIN storage_staged_sources s ON s.id = t.result_source_id
+	if err := right.pool.QueryRow(ctx, `SELECT t.finished_at IS NOT NULL AND w.lease_until IS NULL
+		AND EXISTS (SELECT 1 FROM storage_staged_sources s WHERE s.piece_cid = t.piece_cid
+			AND s.provider_id = t.provider_id AND s.reference = 'recovered')
+		FROM storage_transfers t JOIN storage_io w USING (id)
 		WHERE t.id = $1::text::uuid`, original.ID).Scan(&recovered); err != nil || !recovered {
 		t.Fatalf("takeover did not commit the recovered pull: %t, %v", recovered, err)
 	}
 }
 
-func TestPostgresProtectionCountsRenamedSPOnce(t *testing.T) {
-	f := newBackendTest(t)
-	old := f.newBatch()
-	f.advance(f.first, old)
-	f.advance(f.first, old) // The old alias has already escaped with a saved status handle.
-
-	const renamed, renamedScope, renamedDataset = "renamed", "scope-renamed", 22
-	var dataset string
-	if err := f.first.store.pool.QueryRow(f.ctx, `INSERT INTO storage_datasets
-		(provider_id, provider_scope, registry_id, profile, payer, payee, assigned_dataset_id, client_dataset_id,
-		 creation_tx_hash, creation_block_hash, creation_block_number)
-		SELECT $1, $2, registry_id, profile, payer, payee, $3::numeric, $3::numeric, $4, $4, 8
-		FROM storage_datasets WHERE id = $5::text::uuid RETURNING id::text`,
-		renamed, renamedScope, uint64(renamedDataset), hash(renamedDataset), f.dataset).Scan(&dataset); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	if err := f.first.store.begin(f.ctx, func(tx pgx.Tx) error {
-		return f.first.store.RecordStagedSources(f.ctx, tx, []StagedSource{{
-			PieceCID: f.piece, ProviderID: renamed, ProviderScope: renamedScope, AccessMode: PublicSource,
-			RetrievalURL: "https://renamed.test/piece/" + f.piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour),
-		}})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sp := &protectionSP{id: renamed, dataset: renamedDataset}
-	cfg := Config{Binding: f.first.binding, Assessment: testAssessment(renamed),
-		Providers: []Provider{{ID: renamed, Scope: renamedScope, Operations: sp}}}
-	w, err := NewWorker(f.second.store, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := func(w *Worker) {
-		t.Helper()
-		f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
-		if planned, err := w.planOne(f.ctx); err != nil || !planned {
-			t.Fatalf("plan protection across rename = %t, %v", planned, err)
-		}
-	}
-
-	plan(w)
-	if got, err := w.Progress(f.ctx, f.piece); err != nil ||
-		len(got.EstablishedProviders) != 0 || !slices.Equal(got.PlannedProviders, []string{"A"}) {
-		t.Fatalf("rename hid or duplicated escaped protection: %+v, %v", got, err)
-	}
-	if frozen, err := w.freezeOne(f.ctx); err != nil || frozen {
-		t.Fatalf("rename created another batch while old work covered the SP: %t, %v", frozen, err)
-	}
-
-	f.expirePlan(old)
-	f.exec(`UPDATE storage_batches SET retry_after = statement_timestamp() - interval '1 second'
-		WHERE id = $1::text::uuid`, old)
-	plan(w)
-	if frozen, err := w.freezeOne(f.ctx); err != nil || !frozen {
-		t.Fatalf("expired work prevented a replacement at the renamed SP: %t, %v", frozen, err)
-	}
-	var replacement string
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_batches WHERE dataset_id = $1::text::uuid`,
-		dataset).Scan(&replacement); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		f.advance(w, replacement)
-	}
-	f.advance(f.first, old) // The escaped Add is allowed to confirm late on the original alias.
-	var relationships int
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT count(*) FROM storage_established_placements`).
-		Scan(&relationships); err != nil || relationships != 2 {
-		t.Fatalf("late observation should preserve both exact relationships: %d, %v", relationships, err)
-	}
-
-	registerTestDataset(t, f.ctx, f.second.store, f.first.binding, "B", "scope-b", 23)
-	registerTestDataset(t, f.ctx, f.second.store, f.first.binding, "C", "scope-c", 24)
-	cfg.Assessment = testAssessment(renamed, "B", "C")
-	cfg.Providers = append(cfg.Providers,
-		Provider{ID: "B", Scope: "scope-b", Operations: &protectionSP{id: "B"}},
-		Provider{ID: "C", Scope: "scope-c", Operations: &protectionSP{id: "C"}})
-	repair, err := NewWorker(f.second.store, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan(repair)
-	got, err := repair.Progress(f.ctx, f.piece)
-	if err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) ||
-		!slices.Equal(got.PlannedProviders, []string{"B", "C"}) {
-		t.Fatalf("two aliases for one established SP must leave a two-SP deficit: %+v, %v", got, err)
-	}
-}
-
 func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 	f := newBackendTest(t)
-	first := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
-	second := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 23)
+	first := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 22)
+	second := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", 23)
 	f.exec(`UPDATE storage_datasets SET eligible = false WHERE id = $1::text::uuid`, second)
 	var pulls []PullRequest
 	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
@@ -306,8 +217,8 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 	}}
 	w, err := NewWorker(f.second.store, Config{Binding: f.first.binding, Assessment: testAssessment("B"),
 		Providers: []Provider{
-			{ID: "A", Scope: "scope-a", Operations: f.sp},
-			{ID: "B", Scope: "scope-b", Operations: destination},
+			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -371,8 +282,8 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	var canceled bool
-	if err := w.store.pool.QueryRow(f.ctx, `SELECT p.state = 'canceled' AND t.issued_at IS NULL AND t.finished_at IS NOT NULL
-		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id WHERE t.id = $1::text::uuid`,
+	if err := w.store.pool.QueryRow(f.ctx, `SELECT issued_at IS NULL AND finished_at IS NOT NULL
+		FROM storage_transfers WHERE id = $1::text::uuid`,
 		original.id).Scan(&canceled); err != nil || !canceled || len(pulls) != 0 {
 		t.Fatalf("unlocked destination authorized first issue: canceled=%t, pulls=%+v, err=%v", canceled, pulls, err)
 	}
@@ -381,9 +292,7 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 	if err := w.advancePull(f.ctx, retry); err != nil {
 		t.Fatal(err)
 	}
-	want := PullRequest{ID: retry.id, PieceCID: f.piece, ByteLimit: 127,
-		SourceProviderID: "A", SourceScope: "scope-a", SourceURL: "https://a.test/piece/" + f.piece, SourceAccessMode: PublicSource,
-		DestinationProviderID: "B", DestinationScope: "scope-b", DestinationAccessMode: PublicSource}
+	want := PullRequest{ID: retry.id, PieceCID: f.piece, ByteLimit: 127, SourceURL: "https://a.test/piece/" + f.piece}
 	if !slices.Equal(pulls, []PullRequest{want}) {
 		t.Fatalf("fresh pull with the newly eligible destination: got %+v, want %+v", pulls, want)
 	}
