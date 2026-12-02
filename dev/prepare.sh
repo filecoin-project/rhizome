@@ -6,7 +6,7 @@ cache=${RHIZOME_DEV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rhizome-dev}
 
 # The Anvil recipe's Skiff helper rejects any other Curio revision. Do not
 # change it (or the developer's extern branches) to bypass that check.
-anvil_rev=f82d4216c94e18a7238404d3b687d3ead67e385c
+anvil_rev=b54b913422ca369e122f80c934b1bd6ba1ec5ef3
 curio_rev=f5a416f633d82d293e278e7b1bb4ca135e0b6e16
 fwss_rev=$(<"$root/dev/fwss.rev")
 evm_rev=98409233b4ed9fb79efa013fe17ad42b155adf03

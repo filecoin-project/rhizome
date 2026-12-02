@@ -14,8 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -263,7 +265,16 @@ func RestoreAction(key common.Hash, state []byte, call Call) (*Action, error) {
 	return &Action{state: e, call: call}, nil
 }
 
-func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan, error) {
+func (a *Adapter) creationApplies(ctx context.Context, view evm.View, creation clientservice.DatasetIncarnation) (bool, error) {
+	ancestor := evm.View{BlockNumber: creation.CreationBlock}
+	if err := ancestor.BlockHash.UnmarshalText([]byte(creation.CreationHash)); err != nil {
+		return false, fmt.Errorf("decode retained proving creation hash: %w", err)
+	}
+	return chainevidence.IsAncestor(ctx, a.client, view, ancestor)
+}
+
+func (a *Adapter) Plan(ctx context.Context, incarnation clientservice.DatasetIncarnation, source Source) (Plan, error) {
+	dataset := incarnation.VerifierDatasetID
 	if dataset == 0 {
 		return Plan{}, errors.New("a verifier dataset ID is required")
 	}
@@ -273,6 +284,10 @@ func (a *Adapter) Plan(ctx context.Context, dataset uint64, source Source) (Plan
 		return Plan{}, err
 	}
 	plan := Plan{View: view}
+	applies, err := a.creationApplies(ctx, view, incarnation)
+	if err != nil || !applies {
+		return plan, err
+	}
 	s, err := a.state(ctx, view, dataset)
 	if err != nil {
 		return plan, err
@@ -322,13 +337,20 @@ func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm
 
 // Check verifies that exactly the retained action can still be sent. A false
 // result is positive evidence of obsolescence, not an RPC or simulation error.
-func (a *Adapter) Check(ctx context.Context, action *Action) (bool, error) {
+func (a *Adapter) Check(ctx context.Context, action *Action, incarnation clientservice.DatasetIncarnation) (bool, error) {
 	e, call := action.state, action.Call()
 	if call.GasLimit == 0 || call.GasLimit > maxFEVMGas {
 		return false, errors.New("invalid persisted proving gas limit")
 	}
 	view, err := a.latest(ctx)
 	if err != nil {
+		return false, err
+	}
+	if view.BlockNumber < incarnation.CreationBlock {
+		return false, errors.New("proving head is behind the retained dataset creation")
+	}
+	applies, err := a.creationApplies(ctx, view, incarnation)
+	if err != nil || !applies {
 		return false, err
 	}
 	s, err := a.state(ctx, view, e.Dataset)

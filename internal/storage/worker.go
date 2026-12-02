@@ -36,14 +36,14 @@ const (
 // request. Prepare signs but does not issue the backend operation. Submit
 // sends the persisted request unchanged at most once; for an addition, its
 // separate anchor is current finalized creation for the same dataset. Observe
-// only uses the persisted provider status handle, and an absent result never
-// proves a reorg.
+// uses only the saved provider status handle and verifies the exact creation
+// before returning an inclusion. Unknown evidence never proves loss.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
 	Refresh(context.Context, RefreshRequest) (RefreshResult, error)
 	Prepare(context.Context, Intent) ([]byte, error)
 	Submit(ctx context.Context, request []byte, creation *Inclusion) (string, error)
-	Observe(ctx context.Context, request []byte, originalHash string, previous *Inclusion) (Observation, error)
+	Observe(ctx context.Context, request []byte, originalHash string, creation, previous *Inclusion) (Observation, error)
 }
 
 type Provider struct {
@@ -62,7 +62,8 @@ type Config struct {
 
 type PullRequest struct {
 	ID, SourceProviderID, SourceURL, DestinationProviderID, PieceCID string
-	DestinationScope                                                 string
+	SourceScope, SourceAccessMode, SourceAccessScope                  string
+	DestinationScope, DestinationAccessMode, DestinationAccessScope  string
 	ByteLimit                                                        uint64
 }
 
@@ -115,9 +116,10 @@ type Worker struct {
 	binding        Binding
 	providers      map[string]Provider
 	providerIDs    []string
-	routeProviders []string
+	providerScopes []string
 	routeBases     []string
-	assessment     *provider.Policy
+	eligible       []string
+	eligibleScopes []string
 	logger         *slog.Logger
 }
 
@@ -133,11 +135,11 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	w := &Worker{store: s, binding: binding, logger: logger, assessment: cfg.Assessment,
+	w := &Worker{store: s, binding: binding, logger: logger,
 		providers: make(map[string]Provider, len(cfg.Providers)),
 		providerIDs: make([]string, 0, len(cfg.Providers))}
 	for _, p := range cfg.Providers {
-		if p.ID == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
+		if p.ID == "" || p.Scope == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
 			return nil, fmt.Errorf("invalid or duplicate storage provider %q", p.ID)
 		}
 		if p.RetrievalURL != "" {
@@ -145,26 +147,31 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 				return nil, fmt.Errorf("invalid retrieval route for storage provider %q", p.ID)
 			}
 			p.RetrievalURL = strings.TrimRight(p.RetrievalURL, "/")
-			w.routeProviders = append(w.routeProviders, p.ID)
-			w.routeBases = append(w.routeBases, p.RetrievalURL)
 		}
 		w.providers[p.ID] = p
 		w.providerIDs = append(w.providerIDs, p.ID)
 	}
 	slices.Sort(w.providerIDs)
+	w.providerScopes = make([]string, 0, len(w.providerIDs))
+	w.routeBases = make([]string, 0, len(w.providerIDs))
+	for _, id := range w.providerIDs {
+		p := w.providers[id]
+		w.providerScopes = append(w.providerScopes, p.Scope)
+		w.routeBases = append(w.routeBases, p.RetrievalURL)
+		if cfg.Assessment.EligibleReplica(provider.ID(id)) {
+			w.eligible = append(w.eligible, id)
+			w.eligibleScopes = append(w.eligibleScopes, p.Scope)
+		}
+	}
 	return w, nil
 }
 
-// eligibleIDs snapshots the configured assessment before acquiring SQL locks.
-// The provider list and policy are immutable after worker startup.
-func (w *Worker) eligibleIDs() []string {
-	ids := make([]string, 0, len(w.providerIDs))
-	for _, id := range w.providerIDs {
-		if w.assessment.EligibleReplica(provider.ID(id)) {
-			ids = append(ids, id)
-		}
-	}
-	return ids
+// The provider list and configured eligibility are immutable after startup.
+func (w *Worker) eligibleIDs() []string { return w.eligible }
+
+func (w *Worker) isEligible(providerID string) bool {
+	_, ok := slices.BinarySearch(w.eligible, providerID)
+	return ok
 }
 
 // Run stops starting work at claimCtx cancellation. SQL planning and freezing
@@ -189,6 +196,12 @@ func (w *Worker) runPlanning(claimCtx context.Context) {
 	defer idle.Stop()
 	for claimCtx.Err() == nil {
 		ctx, cancel := context.WithTimeout(claimCtx, 2*time.Second)
+		woke, wakeErr := w.wakeOneSource(ctx)
+		cancel()
+		if claimCtx.Err() != nil {
+			return
+		}
+		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
 		planned, planErr := w.planOne(ctx)
 		cancel()
 		if claimCtx.Err() != nil {
@@ -197,11 +210,11 @@ func (w *Worker) runPlanning(claimCtx context.Context) {
 		ctx, cancel = context.WithTimeout(claimCtx, 2*time.Second)
 		frozen, freezeErr := w.freezeOne(ctx)
 		cancel()
-		if err := errors.Join(planErr, freezeErr); err != nil {
+		if err := errors.Join(wakeErr, planErr, freezeErr); err != nil {
 			if claimCtx.Err() == nil {
 				w.logger.Warn("storage planning remains due", "error_class", fmt.Sprintf("%T", err))
 			}
-		} else if planned || frozen {
+		} else if woke || planned || frozen {
 			continue
 		}
 		select {

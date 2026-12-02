@@ -21,18 +21,18 @@ SELECT gen_random_uuid()::uuid AS admission_id, gen_random_uuid()::uuid AS trans
 -- name: CreateAdmission :exec
 INSERT INTO client_admissions
     (id, transaction_request_id, client, chain_id, fwss, payer, add_nonce, create_nonce, client_dataset_id, dataset_id,
-     binding, entry_count, payee)
+     client_dataset_ref, binding, entry_count, payee)
 VALUES (sqlc.arg(id), sqlc.arg(transaction_request_id), sqlc.arg(client),
         sqlc.arg(chain_id)::bigint, sqlc.arg(fwss), sqlc.arg(payer),
         sqlc.arg(add_nonce)::"numeric", sqlc.narg(create_nonce)::"numeric",
         sqlc.arg(client_dataset_id)::"numeric", sqlc.narg(dataset_id)::numeric,
-        sqlc.arg(binding), sqlc.arg(entry_count), sqlc.arg(payee));
+        sqlc.arg(client_dataset_ref), sqlc.arg(binding), sqlc.arg(entry_count), sqlc.arg(payee));
 
 -- name: CreateEntries :execrows
 INSERT INTO client_entries (admission_id, client, chain_id, fwss, entry_index, upload_id, piece_cid)
 SELECT a.id, a.client, a.chain_id, a.fwss, e.n - 1, e.upload_id, e.piece_cid
 FROM client_admissions a
-CROSS JOIN ROWS FROM (unnest(sqlc.arg(upload_ids)::uuid[]), unnest(sqlc.arg(piece_cids)::text[]),
+CROSS JOIN ROWS FROM (unnest(sqlc.arg(upload_ids)::uuid[]), unnest(sqlc.arg(piece_cids)::bytea[]),
                      unnest(sqlc.arg(provider_ids)::text[]), unnest(sqlc.arg(provider_scopes)::text[]))
     WITH ORDINALITY AS e(upload_id, piece_cid, provider_id, provider_scope, n)
 JOIN client_uploads u ON u.id = e.upload_id
@@ -41,9 +41,10 @@ WHERE a.id = sqlc.arg(admission_id) AND u.client = a.client
   AND u.provider_id = e.provider_id AND u.provider_scope = e.provider_scope;
 
 -- name: ReadAdmission :one
-SELECT id, transaction_request_id, client, chain_id, fwss, payer, add_nonce,
-       create_nonce, client_dataset_id, dataset_id, binding, payee
-FROM client_admissions WHERE id = $1;
+SELECT a.id, a.transaction_request_id, a.client, a.chain_id, a.fwss, a.payer, a.add_nonce,
+       a.create_nonce, a.client_dataset_id, a.dataset_id, a.client_dataset_ref,
+       a.binding, a.payee, d.required_profile
+FROM client_admissions a JOIN client_datasets d ON d.id = a.client_dataset_ref WHERE a.id = $1;
 
 -- name: AdmissionRequestID :one
 SELECT transaction_request_id FROM client_admissions WHERE id = $1;
@@ -60,32 +61,29 @@ FROM client_entries WHERE admission_id = $1 ORDER BY entry_index;
 -- name: EntryPieces :many
 SELECT piece_cid FROM client_entries WHERE admission_id = $1 ORDER BY entry_index;
 
--- name: RegisterOutcomeWake :exec
-INSERT INTO client_admission_work (admission_id) VALUES ($1);
-
--- name: WakeOutcome :execrows
-UPDATE client_admission_work SET due_at = least(due_at, clock_timestamp()) WHERE admission_id = $1;
-
 -- name: DueOutcomes :many
-SELECT w.admission_id, w.due_at, a.chain_id
-FROM client_admission_work w JOIN client_admissions a ON a.id = w.admission_id
-WHERE w.due_at <= statement_timestamp()
-    AND (w.due_at, w.admission_id) > (sqlc.arg(after_due)::timestamptz, sqlc.arg(after_id)::uuid)
-ORDER BY w.due_at, w.admission_id LIMIT 32;
+SELECT t.caller_operation_id AS admission_id, t.apply_due_at AS due_at, t.chain_id
+FROM tx_requests t
+WHERE t.caller_module = 'client' AND t.apply_due_at <= statement_timestamp()
+    AND (t.apply_due_at, t.caller_operation_id) > (sqlc.arg(after_due)::timestamptz, sqlc.arg(after_id)::uuid)
+ORDER BY t.apply_due_at, t.caller_operation_id LIMIT 32;
 
--- name: ConsumeOutcomeWake :execrows
-UPDATE client_admission_work SET due_at = NULL
-WHERE admission_id = $1 AND due_at <= clock_timestamp();
+-- name: LockAdmissionDataset :one
+SELECT d.id FROM client_datasets d
+JOIN client_admissions a ON a.client_dataset_ref = d.id
+WHERE a.id = $1 FOR NO KEY UPDATE OF d;
 
 -- name: LockAdmission :one
-SELECT transaction_request_id, applied_outcome_revision, current_inclusion_revision, failed, entry_count,
-       dataset_id
-FROM client_admissions WHERE id = $1 FOR UPDATE;
+SELECT a.transaction_request_id, a.applied_outcome_revision, a.current_inclusion_revision, a.failed, a.entry_count,
+       a.dataset_id, a.client_dataset_ref, d.required_profile
+FROM client_admissions a JOIN client_datasets d ON d.id = a.client_dataset_ref
+WHERE a.id = $1 FOR UPDATE OF a;
 
 -- name: InsertInclusion :execrows
-INSERT INTO client_inclusions (admission_id, inclusion_revision, chain_id, dataset_id, block_hash, first_piece_id, entry_count)
+INSERT INTO client_inclusions (admission_id, inclusion_revision, chain_id, dataset_id, block_hash, block_number,
+                               transaction_hash, first_piece_id, entry_count)
 SELECT id, sqlc.arg(inclusion_revision)::bigint, chain_id, sqlc.arg(dataset_id)::numeric, sqlc.arg(block_hash)::text,
-       sqlc.arg(first_piece_id)::numeric, entry_count
+       sqlc.arg(block_number)::numeric, sqlc.arg(transaction_hash)::text, sqlc.arg(first_piece_id)::numeric, entry_count
 FROM client_admissions WHERE id = sqlc.arg(admission_id) AND entry_count = sqlc.arg(entry_count)::integer;
 
 -- name: ApplyOutcome :exec
@@ -93,25 +91,19 @@ UPDATE client_admissions SET applied_outcome_revision = sqlc.arg(outcome_revisio
     current_inclusion_revision = sqlc.narg(inclusion_revision)
 WHERE id = sqlc.arg(id);
 
--- name: Membership :many
+-- name: MembershipForDataset :many
 SELECT e.piece_cid, i.admission_id, e.entry_index, i.inclusion_revision, a.fwss
-FROM client_inclusions i
-JOIN client_admissions a ON a.id = i.admission_id AND a.current_inclusion_revision = i.inclusion_revision
-JOIN tx_requests t ON t.id = a.transaction_request_id AND t.inclusion_revision = i.inclusion_revision
-JOIN chain_reconciliation_basis b ON b.chain_id = i.chain_id AND b.branch = t.validated_branch
+FROM client_dataset_creations c
+JOIN client_admissions a ON a.client_dataset_ref = c.id
+JOIN client_applicable_inclusions i ON i.admission_id = a.id AND i.dataset_id = c.dataset_id
 JOIN client_entries e ON e.admission_id = i.admission_id
     AND e.entry_index = CASE WHEN i.piece_range @> sqlc.arg(piece)::numeric
                             THEN (sqlc.arg(piece)::numeric - i.first_piece_id)::integer END
-WHERE numrange(i.chain_id::numeric, i.chain_id::numeric, '[]') @> sqlc.arg(chain_id)::bigint::numeric
-    AND numrange(i.dataset_id, i.dataset_id, '[]') @> sqlc.arg(dataset)::numeric
+WHERE c.chain_id = sqlc.arg(chain_id)::bigint AND c.id = sqlc.arg(dataset_ref)::uuid
+    AND c.dataset_id = sqlc.arg(dataset_id)::numeric AND c.inclusion_revision = sqlc.arg(creation_revision)::bigint
+    AND c.creation_block = sqlc.arg(creation_block)::numeric AND c.creation_hash = sqlc.arg(creation_hash)::text
+    AND c.creation_tx = sqlc.arg(creation_tx)::text
+    AND (a.create_nonce IS NOT NULL OR (i.append_creation_request_id, i.append_creation_block, i.append_creation_hash) =
+                                      (c.creation_request_id, c.creation_block, c.creation_hash))
     AND i.piece_range @> sqlc.arg(piece)::numeric
 LIMIT 2;
-
--- name: NextProvingDataset :one
-SELECT i.dataset_id FROM client_inclusions i
-JOIN client_admissions a ON a.id = i.admission_id AND a.current_inclusion_revision = i.inclusion_revision
-JOIN tx_requests t ON t.id = a.transaction_request_id AND t.inclusion_revision = i.inclusion_revision
-JOIN chain_reconciliation_basis b ON b.chain_id = i.chain_id AND b.branch = t.validated_branch
-WHERE i.chain_id = sqlc.arg(chain_id)::bigint AND a.fwss = sqlc.arg(fwss)::text
-  AND i.dataset_id > sqlc.arg(after_dataset)::numeric
-ORDER BY i.dataset_id LIMIT 1;

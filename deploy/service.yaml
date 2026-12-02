@@ -1,5 +1,6 @@
 # Admission-to-protection slice. Use a namespace with NetworkPolicy enforcement.
-# Set the same image digest in migrate.yaml and install the baseline first.
+# Set the same image digest in migrate.yaml. Install the baseline and register
+# backend destinations before rolling out this Deployment (see README.md).
 # Provision ConfigMap rhizome-config and Secrets rhizome-runtime and rhizome-grant
 # in the workload namespace. See README.md for their keys and configuration.
 # When changing ConfigMap or Secret values, restart the Deployment to reload them.

@@ -1,4 +1,4 @@
-// Package storage owns backend protection demand and its independent effects.
+// Package storage owns protection planning, sources, placements, and independent backend effects.
 package storage
 
 import (
@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -14,26 +13,27 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Interest identifies one ordered admission entry, even when it shares a CID
-// with another entry. Only Protect can change after the interest is created.
-type Interest struct {
-	AdmissionID string
-	EntryIndex  int
-	PieceCID    string
-	Protect     bool
-}
+// ErrStagedSourceUnavailable means acceptance must retry with fresh source evidence.
+var ErrStagedSourceUnavailable = errors.New("staged source no longer qualifies")
 
-// StagedSource is an admission-time observation of a parked copy identified
-// by provider and PieceCID. Retention does not establish witness validity.
+const (
+	PublicSource     = "public"
+	RestrictedSource = "restricted"
+)
+
+// StagedSource is an attributed observation of an exact parked copy. An empty
+// Reference identifies a direct upload by PieceCID at that provider and access binding.
 type StagedSource struct {
-	PieceCID, ProviderID, RetrievalURL string
-	ObservedAt, RetainedUntil          time.Time
+	PieceCID, ProviderID, ProviderScope, Reference, RetrievalURL string
+	AccessMode, AccessScope                                     string
+	ObservedAt, RetainedUntil                                   time.Time
 }
 
 // Binding identifies the single deployment against which this store protects pieces.
@@ -114,104 +114,133 @@ func verifyBinding(ctx context.Context, q *storagesql.Queries, b Binding) error 
 	return err
 }
 
-// LockPieces takes the coordination locks in canonical byte order. Call it
-// before recording staged sources, applying interests, or acquiring FWSS
-// nonce or operation locks.
-func (s *Store) LockPieces(ctx context.Context, tx pgx.Tx, cids []string) error {
+// LockProtection creates and locks work for one profile in canonical CID order.
+// Call before mutating Client demand, locking sources, or claiming FWSS nonces.
+func (s *Store) LockProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
+	keys, err := protectionKeys(cids)
+	if err != nil || len(keys) == 0 {
+		return err
+	}
+	if err := storagesql.New(tx).EnsureProtectionWork(ctx, storagesql.EnsureProtectionWorkParams{
+		PieceCids: keys, RequiredProfile: profile,
+	}); err != nil {
+		return err
+	}
+	return lockProtection(ctx, tx, keys, profile)
+}
+
+// WakeProtection schedules the already locked work in the caller's transaction.
+func (s *Store) WakeProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
+	keys, err := protectionKeys(cids)
+	if err != nil || len(keys) == 0 {
+		return err
+	}
+	return wakeProtectionKeys(ctx, tx, keys, profile)
+}
+
+func protectionKeys(cids []string) ([][]byte, error) {
 	keys := make([][]byte, 0, len(cids))
 	for _, cid := range cids {
 		piece, err := piececid.ParseText(cid)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		keys = append(keys, piece.Bytes)
 	}
-	if len(keys) == 0 {
-		return nil
-	}
-	if err := storagesql.New(tx).EnsurePieces(ctx, keys); err != nil {
-		return err
-	}
-	return lockPieces(ctx, tx, keys)
+	return keys, nil
 }
 
 // The binary form is used for preexisting placement/operation references.
-func lockPieces(ctx context.Context, tx pgx.Tx, keys [][]byte) error {
+func lockProtection(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	return storagesql.New(tx).LockPieces(ctx, keys)
+	return storagesql.New(tx).LockProtectionWork(ctx, storagesql.LockProtectionWorkParams{
+		PieceCids: keys, RequiredProfile: profile,
+	})
 }
 
-func duePiece(ctx context.Context, tx pgx.Tx, key []byte) error {
-	return storagesql.New(tx).WakePiece(ctx, key)
+func wakeProtection(ctx context.Context, tx pgx.Tx, key []byte, profile string) error {
+	return wakeProtectionKeys(ctx, tx, [][]byte{key}, profile)
 }
 
-// RecordStagedSources records attributed parking observations under the piece
-// locks and wakes reconciliation atomically when an observation changes a source.
+func wakeProtectionKeys(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
+	return storagesql.New(tx).WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
+		PieceCids: keys, RequiredProfile: profile,
+	})
+}
+
+// RecordStagedSources durably publishes observations and any resulting source wakes.
 func (s *Store) RecordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource) error {
+	return recordStagedSources(ctx, tx, sources, nil)
+}
+
+// AcceptStagedSources merges observations under the exact source locks and
+// checks the current guarantee before Client publishes demand in the same transaction.
+func (s *Store) AcceptStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource, minimumRetainedUntil time.Time) error {
+	return recordStagedSources(ctx, tx, sources, &minimumRetainedUntil)
+}
+
+func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource, minimum *time.Time) error {
+	type observedSource struct {
+		cid []byte
+		StagedSource
+	}
+	ordered := make([]observedSource, 0, len(sources))
 	for _, source := range sources {
 		piece, err := piececid.ParseText(source.PieceCID)
 		if err != nil {
 			return err
 		}
-		if source.ProviderID == "" || !validURL(source.RetrievalURL) || source.ObservedAt.IsZero() || !source.RetainedUntil.After(source.ObservedAt) {
-			return errors.New("staged source requires provider, retrieval URL, and retention evidence")
+		if source.ProviderID == "" || source.ProviderScope == "" || !validURL(source.RetrievalURL) ||
+			source.ObservedAt.IsZero() || !source.RetainedUntil.After(source.ObservedAt) ||
+			!(source.AccessMode == PublicSource && source.AccessScope == "" || source.AccessMode == RestrictedSource && source.AccessScope != "") {
+			return errors.New("staged source requires provider binding, read access, retrieval URL, and retention evidence")
 		}
-		changed, err := saveSource(ctx, tx, piece.Bytes, source.ProviderID, "", source.RetrievalURL, source.ObservedAt, source.RetainedUntil)
-		if err != nil {
-			return err
+		if minimum != nil && source.AccessMode != PublicSource {
+			return ErrStagedSourceUnavailable
 		}
-		if changed {
-			if err := duePiece(ctx, tx, piece.Bytes); err != nil {
-				return err
+		ordered = append(ordered, observedSource{piece.Bytes, source})
+	}
+	// Match the exact-source order used by batch rechecks. Preserve the
+	// order of equal observations; timestamps, not visit order, resolve evidence.
+	slices.SortStableFunc(ordered, func(a, b observedSource) int {
+		if n := bytes.Compare(a.cid, b.cid); n != 0 {
+			return n
+		}
+		left := [...]string{a.ProviderID, a.ProviderScope, a.Reference, a.AccessMode, a.AccessScope}
+		right := [...]string{b.ProviderID, b.ProviderScope, b.Reference, b.AccessMode, b.AccessScope}
+		for i, value := range left {
+			if n := strings.Compare(value, right[i]); n != 0 {
+				return n
 			}
 		}
+		return 0
+	})
+	q := storagesql.New(tx)
+	for _, source := range ordered {
+		if err := saveSource(ctx, q, source.cid, source.StagedSource); err != nil {
+			return err
+		}
 	}
-	return nil
-}
-
-// ApplyInterests applies already-validated entry decisions under their piece
-// locks. Parking observations are independent of entry demand.
-func (s *Store) ApplyInterests(ctx context.Context, tx pgx.Tx, changes []Interest) error {
-	for _, change := range changes {
-		piece, err := piececid.ParseText(change.PieceCID)
+	if minimum == nil {
+		return nil
+	}
+	// An upsert can discard stale evidence; HEAD does not prove retention.
+	for _, source := range ordered {
+		usable, err := q.LockExactSource(ctx, storagesql.LockExactSourceParams{
+			PieceCid: source.cid, ProviderID: source.ProviderID, ProviderScope: source.ProviderScope,
+			Reference: source.Reference, AccessMode: source.AccessMode, AccessScope: source.AccessScope,
+			RetrievalUrl: source.RetrievalURL, MinRetention: timestamp(*minimum),
+		})
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !usable {
+			return ErrStagedSourceUnavailable
+		}
 		if err != nil {
 			return err
 		}
-		if err := applyInterest(ctx, tx, piece.Bytes, change); err != nil {
-			return fmt.Errorf("apply interest %s/%d: %w", change.AdmissionID, change.EntryIndex, err)
-		}
 	}
 	return nil
-}
-
-func applyInterest(ctx context.Context, tx pgx.Tx, key []byte, change Interest) error {
-	q := storagesql.New(tx)
-	entryIndex := int64(change.EntryIndex)
-	existing, err := q.ReadInterest(ctx, storagesql.ReadInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex})
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		if !change.Protect {
-			return errors.New("new interest requires demand")
-		}
-		if err := q.AddInterest(ctx, storagesql.AddInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex, PieceCid: key}); err != nil {
-			return err
-		}
-	case err != nil:
-		return err
-	default:
-		if !bytes.Equal(existing.PieceCid, key) {
-			return errors.New("interest piece identity is immutable")
-		}
-		if existing.Protect == change.Protect {
-			return nil
-		}
-		if err := q.UpdateInterest(ctx, storagesql.UpdateInterestParams{AdmissionID: change.AdmissionID, EntryIndex: entryIndex, Protect: change.Protect}); err != nil {
-			return err
-		}
-	}
-	return duePiece(ctx, tx, key)
 }
 
 func validURL(text string) bool {
@@ -220,15 +249,12 @@ func validURL(text string) bool {
 		u.RawQuery == "" && !u.ForceQuery && !strings.Contains(text, "#")
 }
 
-func saveSource(ctx context.Context, tx pgx.Tx, cid []byte, provider, ref, retrieval string, observed, retained time.Time) (bool, error) {
-	// Older evidence cannot replace a newer route or revive a lost copy.
-	// Equal evidence may extend a live guarantee without changing its route.
-	// A fresh observation after loss starts a new retention guarantee.
-	n, err := storagesql.New(tx).SaveSource(ctx, storagesql.SaveSourceParams{
-		PieceCid: cid, ProviderID: provider, Reference: ref, RetrievalUrl: retrieval,
-		ObservedAt: timestamp(observed), RetainedUntil: timestamp(retained),
+func saveSource(ctx context.Context, q *storagesql.Queries, cid []byte, source StagedSource) error {
+	return q.SaveSource(ctx, storagesql.SaveSourceParams{
+		PieceCid: cid, ProviderID: source.ProviderID, ProviderScope: source.ProviderScope, Reference: source.Reference,
+		AccessMode: source.AccessMode, AccessScope: source.AccessScope, RetrievalUrl: source.RetrievalURL,
+		ObservedAt: timestamp(source.ObservedAt), RetainedUntil: timestamp(source.RetainedUntil),
 	})
-	return n != 0, err
 }
 
 const witnessSourceLimit = 8
@@ -243,24 +269,28 @@ func (w *Worker) WitnessSources(ctx context.Context, pieceCID string) ([]string,
 	}
 	return w.store.q.WitnessRoutes(ctx, storagesql.WitnessRoutesParams{
 		PieceCid: piece.Bytes, PieceText: piece.String(),
-		RouteProviders: w.routeProviders, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
+		ProviderIds: w.providerIDs, ProviderScopes: w.providerScopes, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
 	})
 }
 
-// Progress reports current exact placement work by distinct provider. Physical
-// sources alone and canceled placements never count as protection.
+// Progress reports current placement work by distinct SP using a representative
+// provider name. Physical sources alone and canceled placements never count.
 type Progress struct {
 	EstablishedProviders []string `json:"establishedProviders"`
 	PlannedProviders     []string `json:"plannedProviders"`
 }
 
 func (w *Worker) Progress(ctx context.Context, cid string) (Progress, error) {
+	return w.progress(ctx, cid, placementprofile.Standard)
+}
+
+func (w *Worker) progress(ctx context.Context, cid, profile string) (Progress, error) {
 	piece, err := piececid.ParseText(cid)
 	if err != nil {
 		return Progress{}, err
 	}
 	rows, err := w.store.q.ProviderCoverage(ctx, storagesql.ProviderCoverageParams{
-		PieceCid: piece.Bytes, EligibleProviders: w.eligibleIDs(),
+		PieceCid: piece.Bytes, RequiredProfile: profile,
 	})
 	if err != nil {
 		return Progress{}, err
@@ -273,7 +303,5 @@ func (w *Worker) Progress(ctx context.Context, cid string) (Progress, error) {
 			p.PlannedProviders = append(p.PlannedProviders, row.ProviderID)
 		}
 	}
-	slices.Sort(p.EstablishedProviders)
-	slices.Sort(p.PlannedProviders)
 	return p, nil
 }

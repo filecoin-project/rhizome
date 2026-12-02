@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
@@ -20,12 +21,16 @@ import (
 )
 
 // Receipt returns canonical inclusion of the exact signed attempt. Success
-// denotes the intended effect; a replay that executes on a different period
+// denotes the intended effect; execution on a different creation or period
 // consumes the nonce but is not evidence for the saved action. Raw retains the
 // original RPC status. Missing or orphaned inclusion remains unresolved.
-func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, action *Action) (*evm.Inclusion, error) {
+func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, action *Action, incarnation clientservice.DatasetIncarnation) (*evm.Inclusion, error) {
 	call := action.Call()
 	return a.receipt(ctx, hash, action.Dataset(), call.Data, call.Value, func(ctx context.Context, view evm.View, logs []*types.Log) (bool, error) {
+		applies, err := a.creationApplies(ctx, view, incarnation)
+		if err != nil || !applies {
+			return false, err
+		}
 		if action.Kind() == Prove {
 			return a.proofEffect(ctx, view, action.state, call.Value, logs)
 		}

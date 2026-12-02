@@ -64,6 +64,32 @@ func sdkAppend(t *testing.T, cfg Config) Request {
 	return Request{Payer: cfg.Sender, DataSetID: new(uint64(42)), PieceCIDs: []string{cidB}, ExtraData: mustPack(t, contractevents.FWSSAdd, big.NewInt(2), [][]string{}, [][]string{}, common.FromHex(fixtureAppend))}
 }
 
+func TestSignedIndexingMetadataIsUnsupported(t *testing.T) {
+	cfg := fixtureConfig()
+	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}
+	keys, values := []string{"withIPFSIndexing"}, []string{"false"}
+	clientID := big.NewInt(12345)
+	digest := fwsshash.Digest(a.domain, fwsshash.CreateDataSet(clientID, cfg.Payee, hashMetadata(keys, values)))
+	key, err := crypto.HexToECDSA(fixtureKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := crypto.Sign(digest[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := mustPack(t, contractevents.FWSSCreate, cfg.Sender, clientID, keys, values, sig)
+	req := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
+	_, add, err := payloadWires(true, req.ExtraData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ExtraData = mustPack(t, contractevents.PDPCreateAndAdd, create, add)
+	if _, err := a.VerifySignedRequest(req, nil); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), keys[0]) {
+		t.Fatalf("valid signed indexing requirement was not explicitly rejected: %v", err)
+	}
+}
+
 func TestSynapseAuthorizations(t *testing.T) {
 	cfg := fixtureConfig()
 	a := &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)}

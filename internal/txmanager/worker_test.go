@@ -18,7 +18,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
-	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -27,21 +26,14 @@ import (
 func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
-	other := clientservice.Deployment{ChainID: deployment.ChainID, FWSS: "0x" + strings.Repeat("b", 40)}
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	installDeployment(t, ctx, pools[0], other.FWSS)
 	work := newTxStore(pools[0])
-	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
-	size := uint64(127)
-	upload := must(admissions.CreateDeploymentUpload(ctx, other, "alice", "provider-A", "provider-binding",
-		clientservice.UploadConstraints{PieceCID: "bafkzcibcaac542av3szurbbscwuu3zjssvfwbpsvbjf6y3tukvlgl2nf5rha6pa",
-			Size: &size, MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}))(t)
-	input := acceptance([2]clientservice.Upload{upload, upload}, 81)
-	input.AddNonce.FWSS = other.FWSS
+	admissions := admissionsForTest(pools[0], work)
+	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	admission := must(admissions.Accept(ctx, input))(t)
 	required := must(work.RequiredScopes(ctx))(t)
 	if len(required) != 1 || required[0] != (txmanager.ExecutionScope{
-		ChainID: other.ChainID, FWSS: other.FWSS, Sender: input.Call.Sender, Target: input.Call.Target,
+		ChainID: deployment.ChainID, FWSS: deployment.FWSS, Sender: input.Call.Sender, Target: input.Call.Target,
 	}) {
 		t.Fatalf("retained execution scopes = %+v", required)
 	}
@@ -59,10 +51,10 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 		broadcast: func(context.Context, []byte) error { return nil },
 	}
 	cfg := evm.Config{ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender),
-		Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
+		Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress("0x" + strings.Repeat("b", 40))}
 	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
 	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
-	cfg.FWSS = common.HexToAddress(other.FWSS)
+	cfg.FWSS = common.HexToAddress(deployment.FWSS)
 	right := txmanager.New(work, chain, cfg, obs, logger, nil)
 	requireError(t, right.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
@@ -71,9 +63,8 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 		t.Fatalf("selected deployment's admission was not submitted: %s", saved.State)
 	}
 
-	// A second FWSS on the same chain shares the sender reservation, even
-	// though a different worker owns each admission.
-	firstInput := acceptance(scopedUploads(t, ctx, admissions), 81)
+	// Another admission on the same chain shares the sender reservation.
+	firstInput := acceptance(scopedUploads(t, ctx, admissions), 82)
 	first := must(admissions.Accept(ctx, firstInput))(t)
 	firstClaim := must(work.ClaimDue(ctx, time.Minute))(t)
 	if firstClaim.ID != first.ID {
@@ -97,7 +88,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	acceptor := clientservice.NewStore(pools[0], newTxStore(pools[0]), storage.New(pools[0]))
+	acceptor := admissionsForTest(pools[0], newTxStore(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, acceptor), 81)
 	value, ok := uint256.FromBig(new(big.Int).Lsh(big.NewInt(1), 255))
 	if !ok {
@@ -137,7 +128,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
 
-	reader := clientservice.NewStore(pools[1], work, storage.New(pools[1]))
+	reader := admissionsForTest(pools[1], work)
 	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
 	if saved.State != clientservice.StateSubmitted || saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
 		t.Fatalf("original admission %s did not publish the submitted hash %s: state=%s signed=%+v",
@@ -150,7 +141,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
-	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
+	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	input := acceptance(scopedUploads(t, ctx, one), 81)
 	input.Call.Value = uint256.FromUint64(7)
 	admission := must(one.Accept(ctx, input))(t)
@@ -248,8 +239,8 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	status := must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 	wantIDs := []uint64{502, 500, 501}
 	if status.Hash != signed.Hash.Hex() || status.Success == nil || !*status.Success ||
-		status.DatasetID == nil || *status.DatasetID != *input.DatasetID || !slices.Equal(status.PieceIDs, wantIDs) {
-		t.Fatalf("status after takeover = %+v, want successful transaction %s for dataset %d with ordered pieces %v", status, signed.Hash, *input.DatasetID, wantIDs)
+		status.DatasetID == nil || *status.DatasetID != *inclusion.DataSetID || !slices.Equal(status.PieceIDs, wantIDs) {
+		t.Fatalf("status after takeover = %+v, want successful transaction %s for dataset %d with ordered pieces %v", status, signed.Hash, *inclusion.DataSetID, wantIDs)
 	}
 }
 
@@ -258,7 +249,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	initialWork := newTxStore(pools[0])
-	reader := clientservice.NewStore(pools[0], initialWork, storage.New(pools[0]))
+	reader := admissionsForTest(pools[0], initialWork)
 	input := acceptance(scopedUploads(t, ctx, reader), 81)
 	admission := must(reader.Accept(ctx, input))(t)
 	scope := evm.Config{
@@ -342,7 +333,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		}
 		if want == nil {
 			if saved.State != clientservice.StateSubmitted || saved.Receipt != nil || status.Success != nil ||
-				status.DatasetID == nil || *status.DatasetID != *input.DatasetID || len(status.PieceIDs) != 0 {
+				status.DatasetID != nil || len(status.PieceIDs) != 0 {
 				t.Fatalf("orphaned outcome still current: state=%s receipt=%+v status=%+v", saved.State, saved.Receipt, status)
 			}
 			return
@@ -350,7 +341,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		if saved.State != clientservice.StateConfirmed || saved.Receipt == nil ||
 			saved.Receipt.BlockHash != want.BlockHash.Hex() || saved.Receipt.BlockNumber != want.BlockNumber ||
 			!bytes.Equal(saved.Receipt.Raw, want.Raw) || status.Success == nil || !*status.Success ||
-			status.DatasetID == nil || *status.DatasetID != *input.DatasetID || !slices.Equal(status.PieceIDs, ids) {
+			status.DatasetID == nil || *status.DatasetID != *want.DataSetID || !slices.Equal(status.PieceIDs, ids) {
 			t.Fatalf("inclusion at block %d not published: state=%s receipt=%+v status=%+v",
 				want.BlockNumber, saved.State, saved.Receipt, status)
 		}
@@ -380,13 +371,16 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 }
 
 type takeoverChain struct {
-	t         *testing.T
-	want      []string
-	nonce     uint64
-	canonical func(uint64, common.Hash) bool
-	sign      func(uint64, []byte, uint256.Int, uint64) evm.Signed
-	broadcast func(context.Context, []byte) error
-	receipt   func(context.Context, common.Hash, []byte, uint256.Int) *evm.Inclusion
+	t                    *testing.T
+	want                 []string
+	nonce                uint64
+	canonical            func(uint64, common.Hash) bool
+	sign                 func(uint64, []byte, uint256.Int, uint64) evm.Signed
+	broadcast            func(context.Context, []byte) error
+	receipt              func(context.Context, common.Hash, []byte, uint256.Int) *evm.Inclusion
+	checkAppend          func(evm.AppendBinding) bool
+	checkAppendInclusion func(evm.AppendBinding, *evm.Inclusion) bool
+	appendCancellation   func(uint64) uint64
 }
 
 func (c *takeoverChain) step(name string) {
@@ -432,4 +426,196 @@ func (c *takeoverChain) Broadcast(ctx context.Context, raw []byte) error {
 func (c *takeoverChain) Receipt(ctx context.Context, hash common.Hash, data []byte, value uint256.Int) (*evm.Inclusion, error) {
 	c.step("receipt")
 	return c.receipt(ctx, hash, data, value), nil
+}
+
+func (c *takeoverChain) CheckAppend(_ context.Context, pin evm.AppendBinding) (bool, error) {
+	if c.checkAppend == nil {
+		return true, nil
+	}
+	c.step("append route")
+	return c.checkAppend(pin), nil
+}
+
+func (c *takeoverChain) CheckAppendInclusion(_ context.Context, pin evm.AppendBinding, included *evm.Inclusion) (bool, error) {
+	if c.checkAppendInclusion == nil {
+		return true, nil
+	}
+	c.step("append inclusion")
+	return c.checkAppendInclusion(pin, included), nil
+}
+
+func (c *takeoverChain) AppendCancellation(_ context.Context, dataset uint64) (uint64, error) {
+	c.step("append cancellation")
+	return c.appendCancellation(dataset), nil
+}
+
+func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	pool := pools[0]
+	requireError(t, postgres.Migrate(ctx, pool), nil)
+	installDeployment(t, ctx, pool, deployment.FWSS)
+	transactions := newTxStore(pool)
+	admissions := admissionsForTest(pool, transactions)
+	uploads := scopedUploads(t, ctx, admissions)
+	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21)
+	input := target.acceptance(uploads, 81)
+	saved := must(admissions.Accept(ctx, input))(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+	cfg := evm.Config{ChainID: deployment.ChainID, FWSS: common.HexToAddress(deployment.FWSS),
+		Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target)}
+	signed := evm.Signed{Hash: common.HexToHash("0x0123"), Raw: []byte{1, 2}}
+	originalIsCurrent := true
+	checkPin := func(pin evm.AppendBinding) {
+		t.Helper()
+		if pin.DatasetID != *input.DatasetID || pin.ClientDatasetID != input.ClientDatasetID ||
+			pin.Creation != input.AppendCreation.Block ||
+			pin.Payer != common.HexToAddress(input.AddNonce.Payer) || pin.Payee != common.HexToAddress(input.Payee) {
+			t.Fatalf("worker retargeted the accepted append: %+v", pin)
+		}
+	}
+	chain := &takeoverChain{t: t, nonce: 42,
+		sign: func(uint64, []byte, uint256.Int, uint64) evm.Signed { return signed },
+		checkAppend: func(pin evm.AppendBinding) bool {
+			checkPin(pin)
+			return originalIsCurrent
+		},
+		broadcast: func(_ context.Context, raw []byte) error {
+			if !bytes.Equal(raw, signed.Raw) {
+				t.Fatalf("worker replaced the accepted signed bytes: %x", raw)
+			}
+			return nil
+		},
+		receipt: func(_ context.Context, hash common.Hash, _ []byte, _ uint256.Int) *evm.Inclusion {
+			if hash != signed.Hash {
+				t.Fatalf("worker did not poll original signed hash: %s", hash)
+			}
+			return &evm.Inclusion{BlockNumber: 9, BlockHash: common.HexToHash("0x0999"),
+				Success: true, DataSetID: input.DatasetID, PieceIDs: []uint64{7, 8, 9}, Raw: []byte("receipt from replacement branch")}
+		},
+		checkAppendInclusion: func(pin evm.AppendBinding, _ *evm.Inclusion) bool {
+			checkPin(pin)
+			return false
+		},
+	}
+	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	reconcile := func(want ...string) {
+		t.Helper()
+		chain.want = want
+		_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE caller_operation_id = $1::text::uuid`, saved.ID)
+		requireError(t, err, nil)
+		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+		chain.requireDone()
+	}
+	reconcile("append route", "sender nonce", "sign", "append route", "broadcast")
+	if got := must(admissions.FirstHash(ctx, saved.ID))(t); got != signed.Hash.Hex() {
+		t.Fatalf("guard discarded the SDK hash: %s", got)
+	}
+	originalIsCurrent = false
+
+	// The receipt can be a real canonical transaction after the old
+	// incarnation is replaced, but it does not satisfy this admission.
+	reconcile("receipt", "append inclusion")
+	status := must(admissions.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
+	if status.Success == nil || *status.Success || len(status.PieceIDs) != 0 {
+		t.Fatalf("reused verifier ID incorrectly produced accepted memberships: %+v", status)
+	}
+}
+
+func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	pool := pools[0]
+	requireError(t, postgres.Migrate(ctx, pool), nil)
+	installDeployment(t, ctx, pool, deployment.FWSS)
+	requests := newTxStore(pool)
+	admissions := admissionsForTest(pool, requests)
+	uploads := scopedUploads(t, ctx, admissions)
+	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21)
+	input := target.acceptance(uploads, 91)
+	old := must(admissions.Accept(ctx, input))(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+	cfg := proofConfig(input.Call)
+	original := evm.Signed{Hash: common.HexToHash("0x1111"), Raw: []byte{1}}
+	cancellation := evm.Signed{Hash: common.HexToHash("0x2222"), Raw: []byte{2}}
+	routeValid, cancellationMined := false, false
+	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 42}}
+	chain.checkAppend = func(evm.AppendBinding) bool { return routeValid }
+	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
+		if nonce != 42 {
+			t.Fatalf("obsolete unissued append reserved nonce %d", nonce)
+		}
+		return original
+	}
+	chain.broadcast = func(_ context.Context, raw []byte) error {
+		want := original.Raw
+		if !routeValid {
+			want = cancellation.Raw
+		}
+		if !bytes.Equal(raw, want) {
+			t.Fatalf("broadcast %x, want %x", raw, want)
+		}
+		return nil
+	}
+	chain.appendCancellation = func(dataset uint64) uint64 {
+		if dataset != *input.DatasetID {
+			t.Fatalf("cancellation targeted dataset %d", dataset)
+		}
+		return 300_000
+	}
+	chain.replace = func(raw, data []byte, gas uint64) evm.Signed {
+		if !bytes.Equal(raw, original.Raw) || !bytes.Equal(data, evm.AppendCancellationData(*input.DatasetID)) || gas != 300_000 {
+			t.Fatal("cancellation did not reuse the original nonce for an inert verifier call")
+		}
+		return cancellation
+	}
+	chain.receipt = func(_ context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
+		if hash == original.Hash {
+			return nil
+		}
+		if hash != cancellation.Hash || !bytes.Equal(data, evm.AppendCancellationData(*input.DatasetID)) || value != (uint256.Int{}) {
+			t.Fatal("receipt did not poll either retained transaction")
+		}
+		if !cancellationMined {
+			return nil
+		}
+		return &evm.Inclusion{BlockNumber: 10, BlockHash: common.HexToHash("0x9"), Success: true}
+	}
+	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	pass := func(want ...string) {
+		t.Helper()
+		chain.want = want
+		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+		chain.requireDone()
+	}
+	pass("append route")
+	_, err = admissions.FirstHash(ctx, old.ID)
+	requireError(t, err, txmanager.ErrStopped)
+	accepted := must(admissions.Accept(ctx, target.acceptance(uploads, 92)))(t)
+	routeValid = true
+	pass("append route", "sender nonce", "sign", "append route", "broadcast")
+
+	due := func() {
+		t.Helper()
+		_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp()
+			WHERE caller_operation_id = $1::text::uuid`, accepted.ID)
+		requireError(t, err, nil)
+	}
+	routeValid = false
+	due()
+	pass("receipt", "append route", "append cancellation", "replace", "broadcast")
+	cancellationMined = true
+	due()
+	pass("receipt", "receipt")
+	status := must(admissions.DeploymentStatusByHash(ctx, deployment, original.Hash.Hex()))(t)
+	if status.Hash != original.Hash.Hex() || status.Success == nil || *status.Success || len(status.PieceIDs) != 0 {
+		t.Fatalf("canceled append lost its original response alias or reported a successful append: %+v", status)
+	}
+	latest := must(admissions.Accept(ctx, target.acceptance(uploads, 93)))(t)
+	next := must(requests.ClaimDue(ctx, time.Hour))(t)
+	if nonce := must(requests.ReserveNonce(ctx, next, 42))(t); nonce != 43 || next.ID != latest.ID {
+		t.Fatalf("cancellation did not unblock the next sender nonce: %s %d", next.ID, nonce)
+	}
 }

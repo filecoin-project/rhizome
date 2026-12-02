@@ -17,6 +17,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,14 +28,15 @@ var errLostProviderResponse = errors.New("provider applied the request but its r
 const testPieceIDBase = 1 << 63
 
 type protectionSP struct {
-	id                                                   string
-	dataset                                              uint64
-	pulls                                                map[string]PullRequest
-	lostPull, createSeen, createFinal, fork              bool
-	adds                                                 []Intent
-	refresh                                              *RefreshRequest
-	refreshCalls                                         int
-	loseNextAdd                                          bool
+	id           string
+	dataset      uint64
+	pulls        map[string]PullRequest
+	lostPull     bool
+	fork         bool
+	adds         []Intent
+	refresh      *RefreshRequest
+	refreshCalls int
+	loseNextAdd  bool
 }
 
 func (p *protectionSP) Pull(_ context.Context, req PullRequest) (PullResult, error) {
@@ -68,8 +70,8 @@ func (p *protectionSP) Refresh(_ context.Context, req RefreshRequest) (RefreshRe
 }
 
 func (p *protectionSP) Prepare(_ context.Context, intent Intent) ([]byte, error) {
-	if intent.ProviderID != p.id || intent.Creation != nil && !p.createFinal {
-		return nil, errors.New("prepared AddPieces before finalized creation")
+	if a := intent.Creation; intent.ProviderID != p.id || a == nil || !a.Finalized || a.BlockHash == "" || len(intent.PieceCIDs) == 0 {
+		return nil, errors.New("prepared AddPieces without a registered creation")
 	}
 	return json.Marshal(intent)
 }
@@ -79,32 +81,24 @@ func (p *protectionSP) Submit(_ context.Context, request []byte, creation *Inclu
 	if err := json.Unmarshal(request, &intent); err != nil {
 		return "", err
 	}
-	if intent.Creation == nil {
-		return hash(p.dataset), nil
-	}
-	if creation == nil || !creation.Finalized || creation.DataSetID != p.dataset {
-		return "", errors.New("submitted without the canonical finalized creation")
+	if creation == nil || intent.Creation == nil || !creation.Finalized || !sameEffect(creation, intent.Creation) {
+		return "", errors.New("submitted without the original registered creation")
 	}
 	p.adds = append(p.adds, intent)
 	if p.loseNextAdd {
 		p.loseNextAdd = false
 		return "", errLostProviderResponse
 	}
-	return hash(p.dataset*100 + uint64(len(p.adds))), nil
+	return hash(creation.DataSetID*100 + uint64(len(p.adds))), nil
 }
 
-func (p *protectionSP) Observe(_ context.Context, request []byte, submitted string, previous *Inclusion) (Observation, error) {
+func (p *protectionSP) Observe(_ context.Context, request []byte, submitted string, _ *Inclusion, previous *Inclusion) (Observation, error) {
 	var intent Intent
 	if err := json.Unmarshal(request, &intent); err != nil {
 		return Observation{}, err
 	}
 	if submitted == "" {
 		return Observation{}, errors.New("observed backend operation without a saved status handle")
-	}
-	if intent.Creation == nil {
-		p.createFinal, p.createSeen = p.createSeen, true
-		return Observation{Inclusion: &Inclusion{TxHash: submitted, BlockHash: hash(500 + p.dataset), BlockNumber: 8,
-			DataSetID: p.dataset, ClientDataSetID: intent.Nonce, Success: true, Finalized: p.createFinal}}, nil
 	}
 	if p.fork && previous != nil {
 		p.fork = false
@@ -124,9 +118,12 @@ func (p *protectionSP) Observe(_ context.Context, request []byte, submitted stri
 	for i := range ids {
 		ids[i] = testPieceIDBase + uint64(100*batch+i)
 	}
-	block := p.dataset*100 + uint64(batch)
+	block := intent.Creation.DataSetID*100 + uint64(batch)
+	if submitted != hash(block) {
+		return Observation{}, errors.New("observed a different AddPieces status resource")
+	}
 	return Observation{Inclusion: &Inclusion{TxHash: submitted, BlockHash: hash(block), BlockNumber: 10,
-		DataSetID: p.dataset, ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: ids, Success: true}}, nil
+		DataSetID: intent.Creation.DataSetID, ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: ids, Success: true}}, nil
 }
 
 func hash(n uint64) string { return fmt.Sprintf("0x%064x", n) }
@@ -158,6 +155,80 @@ func installTestDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 	})
 }
 
+// These fixtures seed verified registrations and accepted Client rows without a
+// chain endpoint. Storage must still reconcile the real demand view and FK graph.
+func registerTestDataset(t *testing.T, ctx context.Context, store *Store, binding Binding, provider, scope string, dataset uint64) string {
+	t.Helper()
+	var id string
+	if err := store.pool.QueryRow(ctx, `INSERT INTO storage_datasets
+		(provider_id, provider_scope, registry_id, profile, payer, payee, assigned_dataset_id, client_dataset_id,
+		 creation_tx_hash, creation_block_hash, creation_block_number)
+		VALUES ($1, $2, $3::numeric, $4, $5, $6, $7::numeric, $7::numeric, $8, $8, 8)
+		RETURNING id::text`, provider, scope, uint64(provider[0]), placementprofile.Standard, binding.Payer,
+		fmt.Sprintf("0x%040x", provider[0]), dataset, hash(dataset)).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, binding Binding, admissionID string, entries []string) error {
+	t.Helper()
+	if len(entries) == 0 {
+		if _, err := tx.Exec(ctx, `UPDATE client_admissions SET failed = true, applied_outcome_revision = 1
+			WHERE id = $1::text::uuid`, admissionID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE piece_work w SET plan_after = LEAST(w.plan_after, clock_timestamp())
+			FROM client_entries e WHERE e.admission_id = $1::text::uuid AND e.piece_cid = w.piece_cid AND w.required_profile = $2`,
+			admissionID, placementprofile.Standard)
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO chain_reconciliation_basis (chain_id) VALUES ($1) ON CONFLICT DO NOTHING`, binding.ChainID); err != nil {
+		return err
+	}
+	const client, payee = "test-client", "0x0000000000000000000000000000000000000010"
+	if _, err := tx.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES ($1, $2) ON CONFLICT DO NOTHING`, binding.ChainID, binding.Payer); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `WITH dataset AS (
+			INSERT INTO client_datasets (chain_id, fwss, payer, payee, client_dataset_id, required_profile)
+			VALUES ($2, $3, $4, $5, abs(hashtextextended($1::text, 0)::numeric) + 1, $6)
+			RETURNING id, client_dataset_id
+		), request AS (
+			INSERT INTO tx_requests
+				(id, caller_module, caller_operation_id, wake_key, chain_id, fwss, sender, target,
+				 value, gas_limit, calldata, expected_entry_count)
+			VALUES ($1::text::uuid, 'client', $1::text::uuid, $1::text::uuid, $2, $3, $4, $3, 0, 1, '\x01'::bytea, $7)
+			RETURNING id
+		)
+		INSERT INTO client_admissions
+			(id, transaction_request_id, client, chain_id, fwss, payer, payee, add_nonce, create_nonce,
+			 client_dataset_id, client_dataset_ref, binding, entry_count)
+		SELECT request.id, request.id, $8, $2, $3, $4, $5, dataset.client_dataset_id + 1, dataset.client_dataset_id,
+			dataset.client_dataset_id, dataset.id, '\x01'::bytea, $7
+		FROM dataset, request`, admissionID, binding.ChainID, binding.FWSS, binding.Payer, payee,
+		placementprofile.Standard, len(entries), client); err != nil {
+		return err
+	}
+	for i, cid := range entries {
+		piece, err := piececid.ParseText(cid)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `WITH upload AS (
+				INSERT INTO client_uploads (client, chain_id, fwss, provider_id, provider_scope, creation_deadline, max_size, piece_cid, piece_size)
+				VALUES ($2, $3, $4, 'A', 'scope-a', clock_timestamp() + interval '1 hour', $5::numeric, $6, $5)
+				RETURNING id
+			)
+			INSERT INTO client_entries (admission_id, entry_index, client, chain_id, fwss, upload_id, piece_cid)
+			SELECT $1::text::uuid, $7, $2, $3, $4, upload.id, $8 FROM upload`,
+			admissionID, client, binding.ChainID, binding.FWSS, int64(piece.RawSize()), cid, i, piece.Bytes); err != nil {
+			return err
+		}
+	}
+	return store.WakeProtection(ctx, tx, entries, placementprofile.Standard)
+}
+
 func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	if err := postgres.Migrate(ctx, pools[0]); err != nil {
@@ -179,10 +250,13 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	a := &protectionSP{id: "A", dataset: math.MaxUint64, pulls: make(map[string]PullRequest)}
 	b := &protectionSP{id: "B", dataset: 22, pulls: make(map[string]PullRequest)}
 	c := &protectionSP{id: "C", dataset: 23, pulls: make(map[string]PullRequest)}
+	registerTestDataset(t, ctx, left, binding, "A", "scope-a", a.dataset)
+	bDataset := registerTestDataset(t, ctx, left, binding, "B", "scope-b", b.dataset)
+	registerTestDataset(t, ctx, left, binding, "C", "scope-c", c.dataset)
 	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), Providers: []Provider{
-		{ID: "A", Operations: a, RetrievalURL: "https://a.test/piece"},
-		{ID: "B", Operations: b, RetrievalURL: "https://b.test/piece"},
-		{ID: "C", Operations: c, RetrievalURL: "https://c.test/piece"},
+		{ID: "A", Scope: "scope-a", Operations: a, RetrievalURL: "https://a.test/piece"},
+		{ID: "B", Scope: "scope-b", Operations: b, RetrievalURL: "https://b.test/piece"},
+		{ID: "C", Scope: "scope-c", Operations: c, RetrievalURL: "https://c.test/piece"},
 	}}
 	w, err := NewWorker(left, cfg)
 	if err != nil {
@@ -194,38 +268,37 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	}
 	p, q := testPiece(t, 7), testPiece(t, 8)
 	now := time.Now()
-	const admissionID = "00000000-0000-4000-8000-000000000001"
-	sources := make([]StagedSource, 0, 3)
-	interests := make([]Interest, 0, 3)
-	for i, key := range []string{p, p, q} {
-		retained := now.Add(time.Hour)
-		if key == p {
-			retained = now.Add(5 * time.Minute)
-		}
-		if i != 1 {
-			sources = append(sources, StagedSource{PieceCID: key, ProviderID: "A", RetrievalURL: "https://a.test/piece/" + key,
-				ObservedAt: now, RetainedUntil: retained})
-		}
-		interests = append(interests, Interest{AdmissionID: admissionID, EntryIndex: i, PieceCID: key, Protect: true})
+	const duplicateAdmission = "00000000-0000-4000-8000-000000000001"
+	const remainingAdmission = "00000000-0000-4000-8000-000000000002"
+	sources := []StagedSource{
+		{PieceCID: p, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
+			RetrievalURL: "https://a.test/piece/" + p, ObservedAt: now, RetainedUntil: now.Add(5 * time.Minute)},
+		{PieceCID: q, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
+			RetrievalURL: "https://a.test/piece/" + q, ObservedAt: now, RetainedUntil: now.Add(time.Hour)},
 	}
-	apply := func(store *Store, keys []string, staged []StagedSource, changes []Interest) {
+	apply := func(store *Store, keys []string, fn func(pgx.Tx) error) {
 		t.Helper()
 		if err := store.begin(ctx, func(tx pgx.Tx) error {
-			if err := store.LockPieces(ctx, tx, keys); err != nil {
+			if err := store.LockProtection(ctx, tx, keys, placementprofile.Standard); err != nil {
 				return err
 			}
-			if len(staged) != 0 {
-				if err := store.RecordStagedSources(ctx, tx, staged); err != nil {
-					return err
-				}
-			}
-			return store.ApplyInterests(ctx, tx, changes)
+			return fn(tx)
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	apply(left, []string{p, p, q}, sources, interests)
-	apply(right, []string{p}, nil, []Interest{{AdmissionID: admissionID, EntryIndex: 0, PieceCID: p}})
+	apply(left, []string{p, q}, func(tx pgx.Tx) error {
+		if err := left.RecordStagedSources(ctx, tx, sources); err != nil {
+			return err
+		}
+		if err := setTestDemand(t, ctx, left, tx, binding, duplicateAdmission, []string{p, p}); err != nil {
+			return err
+		}
+		return setTestDemand(t, ctx, left, tx, binding, remainingAdmission, []string{p, q})
+	})
+	apply(right, []string{p}, func(tx pgx.Tx) error {
+		return setTestDemand(t, ctx, right, tx, binding, duplicateAdmission, nil)
+	})
 	raceWorkers := func(run func(*Worker) (bool, error)) {
 		t.Helper()
 		start := make(chan struct{})
@@ -316,7 +389,8 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		var details []byte
 		err := right.pool.QueryRow(ctx, `SELECT json_build_object(
 			'placements', (SELECT json_agg(ARRAY[provider_id, state]) FROM storage_placements),
-			'operations', (SELECT json_agg(ARRAY[provider_id, kind, (effect_tx_hash IS NOT NULL)::text]) FROM storage_backend_operations),
+			'batches', (SELECT json_agg(ARRAY[d.provider_id, (b.effect_tx_hash IS NOT NULL)::text])
+				FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id),
 			'work', (SELECT json_agg(ARRAY[kind, generation::text, due_at::text, lease_until::text]) FROM storage_io))`).Scan(&details)
 		t.Logf("protection did not converge: %s (%v)", details, err)
 	}
@@ -337,7 +411,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	// Reproduce the original digest input, including a quoted chain ID and
 	// unquoted unsigned identifiers, so retained authorizations stay identical.
 	wantDigest := sha256.Sum256(fmt.Appendf(nil,
-		`{"ID":%q,"ProviderID":"A","ProviderScope":"","Binding":{"ChainID":"314159","FWSS":%q,"Verifier":%q,"FilecoinPay":%q,"Payer":%q},"Nonce":%d,"DataSetID":%d,"ClientDataSetID":%d,"PieceCIDs":[%q,%q]}`,
+		`{"ID":%q,"ProviderID":"A","ProviderScope":"scope-a","Binding":{"ChainID":"314159","FWSS":%q,"Verifier":%q,"FilecoinPay":%q,"Payer":%q},"Nonce":%d,"DataSetID":%d,"ClientDataSetID":%d,"PieceCIDs":[%q,%q]}`,
 		batch, binding.FWSS, binding.Verifier, binding.FilecoinPay, binding.Payer, add.Nonce,
 		add.Creation.DataSetID, add.Creation.ClientDataSetID, add.PieceCIDs[0], add.PieceCIDs[1]))
 	if !slices.Equal(digest, wantDigest[:]) {
@@ -390,7 +464,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	assertProgress(takeover, p, []string{"B", "C"}, nil)
 	reconcileBatch()
 	assertMembership(batch, nil) // A stale status cannot reestablish the orphan.
-	if _, err := right.pool.Exec(ctx, `UPDATE storage_backend_operations SET retry_after = clock_timestamp() WHERE id = $1::text::uuid`, batch); err != nil {
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_batches SET retry_after = clock_timestamp() WHERE id = $1::text::uuid`, batch); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -405,8 +479,8 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatalf("orphaned batch was not replaced: %t, %v", frozen, err)
 	}
 	var fresh string
-	if err := right.pool.QueryRow(ctx, `SELECT id::text FROM storage_backend_operations WHERE provider_id = 'A'
-		AND kind = 'add' AND id <> $1::text::uuid`, batch).Scan(&fresh); err != nil {
+	if err := right.pool.QueryRow(ctx, `SELECT b.id::text FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+		WHERE d.provider_id = 'A' AND b.id <> $1::text::uuid`, batch).Scan(&fresh); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -417,11 +491,12 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	assertMembership(fresh, []uint64{testPieceIDBase + 200, testPieceIDBase + 201})
 	assertProgress(takeover, p, providers, nil)
 
-	// With the staging guarantees exhausted and B no longer eligible for
-	// protection, D can still pull directly from a trusted committed copy.
+	// With the staging guarantees exhausted and B's exact registered dataset
+	// lost, D can repair directly from a remaining committed copy.
 	d := &protectionSP{id: "D", dataset: 24, pulls: make(map[string]PullRequest)}
-	cfg.Assessment = testAssessment("A", "C", "D")
-	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Operations: d, RetrievalURL: "https://d.test/piece"})
+	registerTestDataset(t, ctx, right, binding, "D", "scope-d", d.dataset)
+	cfg.Assessment = testAssessment("A", "B", "C", "D")
+	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Scope: "scope-d", Operations: d, RetrievalURL: "https://d.test/piece"})
 	future, err := NewWorker(right, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -430,8 +505,28 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		SET observed_at = clock_timestamp() - interval '2 hours', retained_until = clock_timestamp() - interval '1 hour'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := right.pool.Exec(ctx, `UPDATE storage_pieces SET plan_after = clock_timestamp()`); err != nil {
+	for i := 0; ; i++ {
+		if i >= 32 {
+			t.Fatal("source wakes did not drain before dataset loss")
+		}
+		woke, err := future.wakeOneSource(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !woke {
+			break
+		}
+	}
+	if _, err := right.pool.Exec(ctx, `UPDATE piece_work SET plan_after = NULL`); err != nil {
 		t.Fatal(err)
+	}
+	if err := right.MarkDatasetLost(ctx, bDataset); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if woke, err := future.wakeOneSource(ctx); err != nil || !woke {
+			t.Fatalf("publish committed loss wake: woke=%v err=%v", woke, err)
+		}
 	}
 	if planned, err := future.planOne(ctx); err != nil || !planned {
 		t.Fatalf("committed-source plan: planned=%v err=%v", planned, err)
@@ -451,6 +546,23 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatalf("committed witness route %q missing after staging expires: %v, %v", request.SourceURL, witnesses, err)
 	}
 	assertProgress(future, request.PieceCID, []string{"A", "C"}, []string{"D"})
+	if _, err := right.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = clock_timestamp() WHERE provider_id = 'D' AND state = 'ready'`); err != nil {
+		t.Fatal(err)
+	}
+	if frozen, err := future.freezeOne(ctx); err != nil || !frozen {
+		t.Fatalf("repair batch freeze: frozen=%v err=%v", frozen, err)
+	}
+	var repairBatch string
+	if err := right.pool.QueryRow(ctx, `SELECT b.id::text FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+		WHERE d.provider_id = 'D'`).Scan(&repairBatch); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := future.advanceBackend(ctx, claimOperation(repairBatch)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertProgress(future, request.PieceCID, []string{"A", "C", "D"}, nil)
 }
 
 func TestCommitDeadlineKeepsUrgencyInsideRetention(t *testing.T) {

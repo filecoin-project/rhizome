@@ -2,7 +2,6 @@ package clientservice
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -10,21 +9,23 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func (s *Store) acceptInterests(ctx context.Context, tx pgx.Tx, id pgtype.UUID, pieces []string, entries []Entry) error {
-	if err := s.storage.LockPieces(ctx, tx, pieces); err != nil {
+func (s *Store) acceptProtection(ctx context.Context, tx pgx.Tx, pieces []string, a Acceptance) error {
+	if err := s.storage.LockProtection(ctx, tx, pieces, a.RequiredProfile); err != nil {
 		return err
 	}
-	seen := make(map[storage.StagedSource]struct{}, len(entries))
-	staged := make([]storage.StagedSource, 0, len(entries))
-	for _, entry := range entries {
+	seen := make(map[storage.StagedSource]struct{}, len(a.Entries))
+	staged := make([]storage.StagedSource, 0, len(a.Entries))
+	for _, entry := range a.Entries {
 		source := storage.StagedSource{
 			PieceCID: entry.PieceCID, ProviderID: string(entry.ProviderID), RetrievalURL: entry.RetrievalURL,
+			ProviderScope: entry.ProviderScope, AccessMode: storage.PublicSource,
 			ObservedAt: entry.ObservedAt, RetainedUntil: entry.RetainedUntil,
 		}
 		if _, exists := seen[source]; exists {
@@ -33,23 +34,14 @@ func (s *Store) acceptInterests(ctx context.Context, tx pgx.Tx, id pgtype.UUID, 
 		seen[source] = struct{}{}
 		staged = append(staged, source)
 	}
-	// Storage applies the loss cutoff to each observation and merges guarantees.
+	// Merge same-source observations in evidence order, not signed entry order.
 	slices.SortStableFunc(staged, func(a, b storage.StagedSource) int {
 		return a.ObservedAt.Compare(b.ObservedAt)
 	})
-	if err := s.storage.RecordStagedSources(ctx, tx, staged); err != nil {
+	if err := s.storage.AcceptStagedSources(ctx, tx, staged, a.MinimumSourceUntil); err != nil {
 		return err
 	}
-	return s.storage.ApplyInterests(ctx, tx, entryInterests(id, pieces, true))
-}
-
-func entryInterests(id pgtype.UUID, pieces []string, protect bool) []storage.Interest {
-	interests := make([]storage.Interest, len(pieces))
-	admissionID := id.String()
-	for i, piece := range pieces {
-		interests[i] = storage.Interest{AdmissionID: admissionID, EntryIndex: i, PieceCID: piece, Protect: protect}
-	}
-	return interests
+	return s.storage.WakeProtection(ctx, tx, pieces, a.RequiredProfile)
 }
 
 const outcomeBatchSize = 32
@@ -99,24 +91,37 @@ func initialOutcomeCursor() admission.DueOutcomesParams {
 	}
 }
 
-var errWakeNotDue = errors.New("admission outcome wake is no longer due")
-
 func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow) error {
-	err := s.begin(ctx, func(tx pgx.Tx) error {
+	return s.begin(ctx, func(tx pgx.Tx) error {
 		basis, err := s.transactions.LockBasis(ctx, tx, work.ChainID)
 		if err != nil {
 			return err
 		}
 		q := s.q.WithTx(tx)
+		if _, err := q.LockAdmissionDataset(ctx, work.AdmissionID); err != nil {
+			return err
+		}
 		current, err := q.LockAdmission(ctx, work.AdmissionID)
 		if err != nil {
 			return err
 		}
-		pieces, err := q.EntryPieces(ctx, work.AdmissionID)
+		cids, err := q.EntryPieces(ctx, work.AdmissionID)
 		if err != nil {
 			return err
 		}
-		if err := s.storage.LockPieces(ctx, tx, pieces); err != nil {
+		pieces := make([]string, len(cids))
+		for i, data := range cids {
+			piece, err := piececid.ParseBinary(data)
+			if err != nil {
+				return err
+			}
+			pieces[i] = piece.String()
+		}
+		if err := s.storage.LockProtection(ctx, tx, pieces, current.RequiredProfile); err != nil {
+			return err
+		}
+		due, err := s.transactions.ConsumeApplication(ctx, tx, current.TransactionRequestID)
+		if err != nil || !due {
 			return err
 		}
 		outcome, err := s.transactions.ReadOutcome(ctx, tx, current.TransactionRequestID, basis)
@@ -124,7 +129,7 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 			return err
 		}
 		if outcome.RevalidationRequired || outcome.Revision == current.AppliedOutcomeRevision {
-			return consumeOutcomeWake(ctx, q, work.AdmissionID)
+			return nil
 		}
 		if outcome.InclusionRevision != 0 && current.CurrentInclusionRevision.Int64 != outcome.InclusionRevision {
 			receipt := outcome.Receipt
@@ -134,7 +139,8 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 			}
 			n, err := q.InsertInclusion(ctx, admission.InsertInclusionParams{
 				AdmissionID: work.AdmissionID, InclusionRevision: outcome.InclusionRevision, DatasetID: *receipt.DatasetID,
-				BlockHash: receipt.BlockHash, FirstPieceID: first, EntryCount: current.EntryCount,
+				BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber, TransactionHash: receipt.TxHash,
+				FirstPieceID: first, EntryCount: current.EntryCount,
 			})
 			if err != nil {
 				return err
@@ -143,22 +149,23 @@ func (s *Store) applyOutcome(ctx context.Context, work admission.DueOutcomesRow)
 				return fmt.Errorf("%w: inclusion does not match admission", ErrInvalid)
 			}
 		}
-		failed := outcome.Receipt != nil && !outcome.Receipt.Success
-		if failed != current.Failed {
-			if err := s.storage.ApplyInterests(ctx, tx, entryInterests(work.AdmissionID, pieces, !failed)); err != nil {
-				return err
-			}
-		}
+		failed := outcome.Stopped || outcome.Canceled || outcome.Receipt != nil && !outcome.Receipt.Success
 		if err := q.ApplyOutcome(ctx, admission.ApplyOutcomeParams{ID: work.AdmissionID, OutcomeRevision: outcome.Revision,
 			Failed: failed, InclusionRevision: pgtype.Int8{Int64: outcome.InclusionRevision, Valid: outcome.InclusionRevision != 0}}); err != nil {
 			return err
 		}
-		return consumeOutcomeWake(ctx, q, work.AdmissionID)
-	})
-	if errors.Is(err, errWakeNotDue) {
+		if failed != current.Failed {
+			if err := s.storage.WakeProtection(ctx, tx, pieces, current.RequiredProfile); err != nil {
+				return err
+			}
+		}
+		if s.wakeProofWork != nil {
+			if err := s.wakeProofWork(ctx, tx, current.ClientDatasetRef); err != nil {
+				return err
+			}
+		}
 		return nil
-	}
-	return err
+	})
 }
 
 func inclusionStart(receipt *txmanager.Receipt, dataset *uint64, count int32) (uint64, error) {
@@ -176,12 +183,4 @@ func inclusionStart(receipt *txmanager.Receipt, dataset *uint64, count int32) (u
 		}
 	}
 	return first, nil
-}
-
-func consumeOutcomeWake(ctx context.Context, q *admission.Queries, id pgtype.UUID) error {
-	count, err := q.ConsumeOutcomeWake(ctx, id)
-	if err == nil && count == 0 {
-		return errWakeNotDue
-	}
-	return err
 }

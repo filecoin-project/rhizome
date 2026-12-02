@@ -1,0 +1,133 @@
+package clientservice
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/storage"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
+	ctx, writer, reader := newAdmissionStores(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	create := withCreate(acceptance(upload, "71", testPieceA), uint256.FromUint64(54))
+	create.Call.Value = uint256.FromUint64(1000)
+	appendIntent := acceptance(upload, "72", testPieceB)
+	unknown := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	appendIntent.AppendCreation = &txmanager.AppendCreation{RequestID: unknown,
+		Block: evm.View{BlockNumber: 8, BlockHash: common.HexToHash("0xaa")}}
+	// No locally owned creation means neither a new stable dataset nor demand.
+	_, err := reader.Accept(ctx, appendIntent)
+	requireError(t, err, ErrNotFound)
+	requireAcceptanceWrites(t, ctx, writer, 0, 0, 0)
+	created := must(writer.Accept(ctx, create))(t)
+	var admissionID pgtype.UUID
+	requireError(t, admissionID.Scan(created.ID), nil)
+	appendIntent.AppendCreation.RequestID = must(writer.q.AdmissionRequestID(ctx, admissionID))(t)
+	_, err = reader.Accept(ctx, appendIntent)
+	requireError(t, err, txmanager.ErrNotFound)
+
+	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
+	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
+	hash := "0x" + strings.Repeat("b", 64)
+	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	wrong := appendIntent
+	wrong.AppendCreation = new(*appendIntent.AppendCreation)
+	wrong.AppendCreation.RequestID = unknown
+	_, err = reader.Accept(ctx, wrong)
+	requireError(t, err, ErrNotFound)
+	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+	// The caller verified the exact creation on chain. It need not wait for
+	// either the transaction receipt observer or Client's applied outcome.
+	appended := must(reader.Accept(ctx, appendIntent))(t)
+	if appended.DatasetRef != created.DatasetRef || *appended.AppendCreation != *appendIntent.AppendCreation {
+		t.Fatalf("append did not retain the provisional creation: %+v", appended)
+	}
+	if _, err := reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef); err != ErrNotFound {
+		t.Fatalf("an append pin exposed unapplied creation membership: %v", err)
+	}
+
+	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: appendIntent.AppendCreation.Block.BlockHash.Hex(),
+		BlockNumber: appendIntent.AppendCreation.Block.BlockNumber, Success: true, DatasetID: appendIntent.DatasetID, PieceIDs: []uint64{0}}, time.Hour), nil)
+	requireError(t, reader.applyOutcome(ctx, nextOutcome(t, ctx, reader, created.ID)), nil)
+	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
+	if current.CreationInclusionRevision == 0 || current.CreationTx != hash ||
+		current.VerifierDatasetID != *appendIntent.DatasetID {
+		t.Fatalf("applied creation did not bind the stable dataset: %+v", current)
+	}
+}
+
+func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
+	ctx, writer, reader := newAdmissionStores(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	input := withCreate(acceptance(upload, "72", testPieceA), uint256.FromUint64(54))
+	entry := &input.Entries[0]
+	entry.ObservedAt = entry.ObservedAt.Add(-time.Minute)
+	cid := must(piececid.ParseText(entry.PieceCID))(t).Bytes
+	cutoff := entry.ObservedAt.Add(time.Second)
+	_, err := writer.pool.Exec(ctx, `INSERT INTO storage_staged_sources
+		(piece_cid, provider_id, provider_scope, reference, retrieval_url, observed_at, retained_until, unavailable_at)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7)`, cid, string(entry.ProviderID), entry.ProviderScope, entry.RetrievalURL,
+		entry.ObservedAt.Add(-time.Second), entry.RetainedUntil, cutoff)
+	requireError(t, err, nil)
+	_, err = reader.Accept(ctx, input)
+	requireError(t, err, storage.ErrStagedSourceUnavailable)
+	requireAcceptanceWrites(t, ctx, writer, 0, 0, 0)
+
+	entry.ObservedAt = cutoff.Add(time.Second)
+	must(reader.Accept(ctx, input))(t)
+	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+}
+
+func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {
+	ctx, writer, reader := newAdmissionStores(t)
+	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
+	_, pin, _ := settledCreation(t, ctx, writer, upload, 21, time.Hour)
+	input := acceptance(upload, "72", testPieceA)
+	input.AppendCreation = &pin
+	basis := must(writer.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
+	input.observedBasis = &basis
+	requireError(t, pgx.BeginFunc(ctx, writer.pool, func(tx pgx.Tx) error {
+		if _, err := chainevidence.LockBasis(ctx, tx, testDeployment.ChainID); err != nil {
+			return err
+		}
+		return chainevidence.AdvanceBasis(ctx, tx, testDeployment.ChainID)
+	}), nil)
+	_, err := reader.Accept(ctx, input)
+	requireError(t, err, ErrNotFound)
+	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+	basis = must(reader.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
+	must(reader.Accept(ctx, input))(t)
+	requireAcceptanceWrites(t, ctx, writer, 2, 2, 3)
+}
+
+func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Upload, dataset uint64, delay time.Duration) (Admission, txmanager.AppendCreation, txmanager.Receipt) {
+	t.Helper()
+	create := withCreate(acceptance(upload, "71", testPieceA), uint256.FromUint64(54))
+	created := must(writer.Accept(ctx, create))(t)
+	var admissionID pgtype.UUID
+	requireError(t, admissionID.Scan(created.ID), nil)
+	pin := txmanager.AppendCreation{RequestID: must(writer.q.AdmissionRequestID(ctx, admissionID))(t),
+		Block: evm.View{BlockNumber: 2, BlockHash: common.HexToHash("0x" + strings.Repeat("3", 64))}}
+	hash := "0x" + strings.Repeat("4", 64)
+	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
+	if claim.ID != created.ID {
+		t.Fatalf("claimed %s, expected creation %s", claim.ID, created.ID)
+	}
+	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
+	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
+		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
+	requireError(t, writer.transactions.RecordReceipt(ctx, claim, receipt, delay), nil)
+	return created, pin, receipt
+}

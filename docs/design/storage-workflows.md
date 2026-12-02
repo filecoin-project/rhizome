@@ -80,7 +80,7 @@ An accepted replay bypasses new-admission gates. A fresh nonce is a new admissio
 
 In one short PostgreSQL transaction, Client service:
 
-1. Reserves the stable local dataset identity for create-and-add, or validates the existing dataset binding for an append. Records the validated request, exact authorization/call, and stable ordered entries that establish initial demand.
+1. Reserves the stable local dataset identity for create-and-add, or validates the existing [Rhizome-created dataset binding](execution-and-integrations.md#deployment-scoped-client-api) for an append. Records the validated request, exact authorization/call, and stable ordered entries that establish initial demand.
 2. Locks the affected planning keys and exact sources, publishes and rechecks current source guarantees through Storage, and marks the keys due without planning.
 3. Claims the FWSS nonces and enqueues the client-facing transaction with its caller application wake key.
 

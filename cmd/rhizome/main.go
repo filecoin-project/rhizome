@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +20,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres/pgcodec"
+	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/proving"
 
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
@@ -46,14 +46,16 @@ func main() {
 }
 
 func run(ctx context.Context, logger *slog.Logger, args []string) error {
-	serve := true
-	if len(args) != 0 {
-		if len(args) != 1 || (args[0] != "serve" && args[0] != "migrate") {
-			return errors.New("usage: rhizome [serve|migrate]")
-		}
-		serve = args[0] == "serve"
+	command := "serve"
+	if len(args) > 0 {
+		command, args = args[0], args[1:]
 	}
-	cfg, err := loadConfig(serve)
+	serve, migrate := command == "serve", command == "migrate"
+	operator := command == "register-backend-dataset" || command == "set-backend-dataset-eligible" || command == "mark-backend-dataset-lost"
+	if !serve && !migrate && !operator || (serve || migrate) && len(args) != 0 {
+		return errors.New("usage: rhizome [serve|migrate|register-backend-dataset|set-backend-dataset-eligible|mark-backend-dataset-lost]")
+	}
+	cfg, err := loadConfigMode(serve, operator)
 	if err != nil {
 		return err
 	}
@@ -76,15 +78,17 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	storageDB := storage.New(pool)
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID); err != nil {
-		return diagnostic("could not verify backend network identity", err)
-	}
-	for _, client := range cfg.clients {
-		if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID); err != nil {
-			return diagnostic("could not verify client network identity", err)
+	if !operator {
+		if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID); err != nil {
+			return diagnostic("could not verify backend network identity", err)
+		}
+		for _, client := range cfg.clients {
+			if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID); err != nil {
+				return diagnostic("could not verify client network identity", err)
+			}
 		}
 	}
-	if !serve {
+	if migrate {
 		if err := postgres.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
 			for _, client := range cfg.clients {
 				if err := chainevidence.InstallDeployment(ctx, tx, client.deployment()); err != nil {
@@ -107,6 +111,9 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	if err := chainevidence.VerifyDeployment(startup, pool, backendDeployment); err != nil {
 		return diagnostic("deployment does not match the database", err)
+	}
+	if operator {
+		return runDatasetOperator(startup, pool, storageDB, cfg, command, args)
 	}
 	for _, client := range cfg.clients {
 		if err := chainevidence.VerifyDeployment(startup, pool, client.deployment()); err != nil {
@@ -141,19 +148,13 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
-	transactions := txmanager.NewStore(pool, txmanager.Wakes{
-		Client:  clientservice.WakeAdmissionOutcome,
-		Proving: proving.WakeProofOutcome,
-	})
-	admissions := clientservice.NewStore(pool, transactions, storageDB)
+	transactions := txmanager.NewStore(pool, txmanager.Wakes{Dataset: proving.WakeDataset})
+	admissions := clientservice.NewStore(pool, transactions, storageDB).
+		WithProofWorkRegister(proving.RegisterDataset).WithProofWorkWake(proving.WakeDataset)
 	workDB := proving.NewStore(pool)
 	required, err := admissions.RequiredDeployments(startup)
 	if err != nil {
 		return diagnostic("could not load retained client deployments", err)
-	}
-	proofRequired, err := workDB.RequiredDeployments(startup)
-	if err != nil {
-		return diagnostic("could not load retained proving deployments", err)
 	}
 	txRequired, err := transactions.RequiredScopes(startup)
 	if err != nil {
@@ -175,7 +176,15 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	proofScopes := make(map[clientservice.Deployment]string, len(cfg.clients))
+	var eligibleProviders, eligibleScopes []string
+	for _, p := range protectionCfg.Providers {
+		if protectionCfg.Assessment.EligibleReplica(provider.ID(p.ID)) {
+			eligibleProviders, eligibleScopes = append(eligibleProviders, p.ID), append(eligibleScopes, p.Scope)
+		}
+	}
+	clientCfg.EligibleDestinations = func(ctx context.Context, profile string) (int, error) {
+		return storageDB.EligibleDestinations(ctx, profile, eligibleProviders, eligibleScopes)
+	}
 	for _, client := range cfg.clients {
 		clientSigner := signer.Bind(signerScope(client))
 		chain, err := evm.Dial(startup, client.rpcURL, client.chain, clientSigner)
@@ -196,14 +205,8 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		routeConfig.Chain, routeConfig.Client = client.chain, client.client
 		routes = append(routes, clientservice.RouteDeployment{Config: routeConfig, Chain: chain})
 		proofWorker := proving.NewWorker(workDB, admissions, protection.WitnessSources, transactions, prover, client.chain, obs, logger)
-		proofScopes[clientservice.Deployment{ChainID: client.chain.ChainID, FWSS: strings.ToLower(client.chain.FWSS.Hex())}] = proofWorker.ProofScope()
 		proofWorkers = append(proofWorkers, proofWorker)
 		workers = append(workers, txmanager.New(transactions, chain, client.chain, obs, logger, proofWorker))
-	}
-	for _, d := range proofRequired {
-		if proofScopes[clientservice.Deployment{ChainID: d.ChainID, FWSS: d.FWSS}] != d.Scope {
-			return errors.New("retained proving work does not match the configured deployment signer")
-		}
 	}
 	api, err := clientservice.NewDeployments(routes, admissions, obs)
 	if err != nil {

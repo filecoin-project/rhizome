@@ -192,16 +192,21 @@ func (q *Queries) Finish(ctx context.Context, arg FinishParams) error {
 }
 
 const firstHash = `-- name: FirstHash :one
-SELECT coalesce(s.signed_hash, '')::text AS hash FROM tx_requests a
+SELECT coalesce(s.signed_hash, '')::text AS hash, (a.state = 'stopped')::boolean AS stopped FROM tx_requests a
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
 WHERE a.id = $1
 `
 
-func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {
+type FirstHashRow struct {
+	Hash    string
+	Stopped bool
+}
+
+func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (FirstHashRow, error) {
 	row := q.db.QueryRow(ctx, firstHash, id)
-	var hash string
-	err := row.Scan(&hash)
-	return hash, err
+	var i FirstHashRow
+	err := row.Scan(&i.Hash, &i.Stopped)
+	return i, err
 }
 
 const insertReceipt = `-- name: InsertReceipt :execrows
@@ -351,6 +356,8 @@ func (q *Queries) OldestDue(ctx context.Context) (OldestDueRow, error) {
 const readRequest = `-- name: ReadRequest :one
 SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
+       a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
+       a.append_client_dataset_id, a.append_payer, a.append_payee,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
        mined.signed_hash AS receipt_tx_hash,
@@ -365,34 +372,41 @@ WHERE a.id = $1
 `
 
 type ReadRequestRow struct {
-	ID                pgtype.UUID
-	CallerModule      string
-	CallerScope       string
-	CallerOperationID pgtype.UUID
-	ChainID           int64
-	Fwss              string
-	Sender            string
-	Target            string
-	Value             uint256.Int
-	GasLimit          uint64
-	Calldata          []byte
-	State             string
-	OutcomeRevision   int64
-	InclusionRevision pgtype.Int8
-	ValidatedBranch   pgtype.Int8
-	Branch            int64
-	SignedHash        pgtype.Text
-	SignedBytes       []byte
-	Issued            bool
-	ReplacementHash   pgtype.Text
-	ReplacementBytes  []byte
-	ReceiptTxHash     pgtype.Text
-	BlockHash         pgtype.Text
-	BlockNumber       *uint64
-	Success           pgtype.Bool
-	DatasetID         *uint64
-	PieceIds          []uint64
-	Raw               []byte
+	ID                      pgtype.UUID
+	CallerModule            string
+	CallerScope             string
+	CallerOperationID       pgtype.UUID
+	ChainID                 int64
+	Fwss                    string
+	Sender                  string
+	Target                  string
+	Value                   uint256.Int
+	GasLimit                uint64
+	Calldata                []byte
+	State                   string
+	OutcomeRevision         int64
+	InclusionRevision       pgtype.Int8
+	ValidatedBranch         pgtype.Int8
+	ExpectedDatasetID       *uint64
+	AppendCreationRequestID pgtype.UUID
+	AppendCreationBlock     *uint64
+	AppendCreationHash      pgtype.Text
+	AppendClientDatasetID   *uint256.Int
+	AppendPayer             pgtype.Text
+	AppendPayee             pgtype.Text
+	Branch                  int64
+	SignedHash              pgtype.Text
+	SignedBytes             []byte
+	Issued                  bool
+	ReplacementHash         pgtype.Text
+	ReplacementBytes        []byte
+	ReceiptTxHash           pgtype.Text
+	BlockHash               pgtype.Text
+	BlockNumber             *uint64
+	Success                 pgtype.Bool
+	DatasetID               *uint64
+	PieceIds                []uint64
+	Raw                     []byte
 }
 
 func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestRow, error) {
@@ -414,6 +428,13 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 		&i.OutcomeRevision,
 		&i.InclusionRevision,
 		&i.ValidatedBranch,
+		&i.ExpectedDatasetID,
+		&i.AppendCreationRequestID,
+		&i.AppendCreationBlock,
+		&i.AppendCreationHash,
+		&i.AppendClientDatasetID,
+		&i.AppendPayer,
+		&i.AppendPayee,
 		&i.Branch,
 		&i.SignedHash,
 		&i.SignedBytes,

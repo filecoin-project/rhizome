@@ -16,6 +16,7 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
 type httpAdapter struct {
@@ -140,6 +141,9 @@ func (a *httpAdapter) waitHash(ctx context.Context, op acceptedOperation) (strin
 			return "", apiError(http.StatusServiceUnavailable, "operation saved; resend the original signed request to recover its transaction hash")
 		case <-timer.C:
 			hash, err := a.core.db.FirstHash(ctx, op.id)
+			if errors.Is(err, txmanager.ErrStopped) {
+				return "", apiError(http.StatusConflict, "append dataset changed; sign a new request for the current dataset")
+			}
 			if err != nil {
 				return "", apiError(http.StatusServiceUnavailable, errUnavailable.Error())
 			}

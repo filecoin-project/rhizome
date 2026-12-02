@@ -11,17 +11,18 @@ import (
 )
 
 func TestSubmitRejectsChangedOrUnfinalizedDataset(t *testing.T) {
-	saved, err := json.Marshal(commitment.Operation{Kind: commitment.Add, DataSetID: 8, ClientDataSetID: 11,
+	saved, err := json.Marshal(commitment.Operation{DataSetID: 8, ClientDataSetID: 11,
 		Nonce: 12, PieceCount: 1, Body: []byte("{}")})
 	if err != nil {
 		t.Fatal(err)
 	}
+	hash := common.HexToHash("0xcd").Hex()
 	block := common.HexToHash("0xab").Hex()
 	for name, creation := range map[string]*storage.Inclusion{
 		"missing":            nil,
-		"unfinalized":        {DataSetID: 8, ClientDataSetID: 11, Success: true, BlockHash: block},
-		"different dataset":  {DataSetID: 9, ClientDataSetID: 11, Success: true, BlockHash: block, Finalized: true},
-		"different creation": {DataSetID: 8, ClientDataSetID: 12, Success: true, BlockHash: block, Finalized: true},
+		"unfinalized":        {DataSetID: 8, ClientDataSetID: 11, Success: true, TxHash: hash, BlockHash: block},
+		"different dataset":  {DataSetID: 9, ClientDataSetID: 11, Success: true, TxHash: hash, BlockHash: block, Finalized: true},
+		"different creation": {DataSetID: 8, ClientDataSetID: 12, Success: true, TxHash: hash, BlockHash: block, Finalized: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// These must fail before attempting provider I/O.
@@ -36,7 +37,7 @@ func TestSubmitRejectsChangedOrUnfinalizedDataset(t *testing.T) {
 func TestObserveDoesNotUsePreviousEvidenceWithoutAnOriginalHash(t *testing.T) {
 	prior := &storage.Inclusion{TxHash: common.HexToHash("0xcd").Hex(), BlockHash: common.HexToHash("0xab").Hex(),
 		BlockNumber: 42, DataSetID: 8, ClientDataSetID: 11, Success: true, Finalized: true}
-	got, err := (Operations{}).Observe(t.Context(), nil, "", prior)
+	got, err := (Operations{}).Observe(t.Context(), nil, "", nil, prior)
 	if got != (storage.Observation{}) || err != nil {
 		t.Fatalf("missing status key observation = %+v, %v", got, err)
 	}

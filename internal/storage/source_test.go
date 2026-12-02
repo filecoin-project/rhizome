@@ -10,6 +10,7 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -24,9 +25,6 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	record := func(store *Store, sources []StagedSource) {
 		t.Helper()
 		if err := store.begin(ctx, func(tx pgx.Tx) error {
-			if err := store.LockPieces(ctx, tx, []string{cid}); err != nil {
-				return err
-			}
 			return store.RecordStagedSources(ctx, tx, sources)
 		}); err != nil {
 			t.Fatal(err)
@@ -35,27 +33,44 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 
 	const best = "https://best.test/piece"
 	sources := []StagedSource{
-		{cid, "A", best, now, now.Add(3 * time.Hour)},
-		{cid, "B", best, now, now.Add(2 * time.Hour)},
-		{cid, "expired", "https://expired.test/piece", now.Add(-time.Hour), now.Add(-time.Minute)},
+		testPublicSource(cid, "A", "A-live", best, now, now.Add(3*time.Hour)),
+		testPublicSource(cid, "B", "B-live", best, now, now.Add(2*time.Hour)),
+		testPublicSource(cid, "expired", "expired-live", "https://expired.test/piece", now.Add(-time.Hour), now.Add(-time.Minute)),
 	}
 	want := []string{best}
 	for i := 1; i <= 8; i++ {
 		id := fmt.Sprintf("fallback-%d", i)
 		route := "https://" + id + ".test/piece"
-		sources = append(sources, StagedSource{cid, id, route, now, now.Add(time.Duration(10-i) * time.Minute)})
+		sources = append(sources, testPublicSource(cid, id, id+"-live", route, now, now.Add(time.Duration(10-i)*time.Minute)))
 		if i < 8 {
 			want = append(want, route)
 		}
 	}
+	restricted := testPublicSource(cid, "A", "A-live", "https://restricted.test/piece", now, now.Add(4*time.Hour))
+	restricted.AccessMode, restricted.AccessScope = RestrictedSource, "tenant-a"
+	rebound := testPublicSource(cid, "A", "A-old", "https://old.test/piece", now, now.Add(4*time.Hour))
+	record(first, []StagedSource{restricted, rebound})
 	record(first, sources)
 	// A delayed observation with a longer guarantee must not replace the
 	// newer route or increase its known retention.
-	record(second, []StagedSource{{cid, "fallback-2", "https://stale.test/piece", now.Add(-time.Minute), now.Add(4 * time.Hour)}})
+	record(second, []StagedSource{testPublicSource(cid, "fallback-2", "fallback-2-live", "https://stale.test/piece",
+		now.Add(-time.Minute), now.Add(4*time.Hour))})
 	reader := &Worker{store: second}
+	for _, source := range sources {
+		reader.providerIDs = append(reader.providerIDs, source.ProviderID)
+		reader.providerScopes = append(reader.providerScopes, source.ProviderScope)
+		reader.routeBases = append(reader.routeBases, "")
+	}
 	got, err := reader.WitnessSources(ctx, cid)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("witness routes = %v, %v; want %v", got, err, want)
+	}
+}
+
+func testPublicSource(cid, provider, scope, route string, observed, retained time.Time) StagedSource {
+	return StagedSource{
+		PieceCID: cid, ProviderID: provider, ProviderScope: scope, RetrievalURL: route, AccessMode: PublicSource,
+		ObservedAt: observed, RetainedUntil: retained,
 	}
 }
 
@@ -76,10 +91,9 @@ func TestPostgresSourceGuaranteeAtObservationAndLossBoundaries(t *testing.T) {
 	record := func(route string, observed, retained time.Time) {
 		t.Helper()
 		if err := writer.begin(ctx, func(tx pgx.Tx) error {
-			if err := writer.LockPieces(ctx, tx, []string{cid}); err != nil {
-				return err
-			}
-			return writer.RecordStagedSources(ctx, tx, []StagedSource{{cid, "A", route, observed, retained}})
+			return writer.RecordStagedSources(ctx, tx, []StagedSource{
+				testPublicSource(cid, "A", "test-A", route, observed, retained),
+			})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -126,6 +140,129 @@ func TestPostgresSourceGuaranteeAtObservationAndLossBoundaries(t *testing.T) {
 	assertSource(freshRoute, freshAt, short, nil)
 }
 
+func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	if err := postgres.Migrate(ctx, pools[0]); err != nil {
+		t.Fatal(err)
+	}
+	writer, acceptor := New(pools[0]), New(pools[1])
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for i, lost := range []bool{false, true} {
+		name := "newer guarantee is too short"
+		if lost {
+			name = "newer loss supersedes witness-ready observation"
+		}
+		t.Run(name, func(t *testing.T) {
+			cid := testPiece(t, byte(i+1))
+			stale := testPublicSource(cid, "A", "scope-a", "https://a.test/piece/"+cid, now, now.Add(time.Hour))
+			current := stale
+			current.ObservedAt = now.Add(time.Microsecond)
+			current.RetainedUntil = now.Add(time.Minute)
+			if err := writer.begin(ctx, func(tx pgx.Tx) error {
+				return writer.RecordStagedSources(ctx, tx, []StagedSource{current})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if lost {
+				if _, err := writer.pool.Exec(ctx, `UPDATE storage_staged_sources SET unavailable_at = $1 WHERE retrieval_url = $2`,
+					current.ObservedAt.Add(time.Microsecond), current.RetrievalURL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			accept := func(observation StagedSource) error {
+				return acceptor.begin(ctx, func(tx pgx.Tx) error {
+					if err := acceptor.LockProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+						return err
+					}
+					return acceptor.AcceptStagedSources(ctx, tx, []StagedSource{observation}, now.Add(30*time.Minute))
+				})
+			}
+			if err := accept(stale); !errors.Is(err, ErrStagedSourceUnavailable) {
+				t.Fatalf("accept using stale observation: %v", err)
+			}
+			fresh := stale
+			fresh.ObservedAt = now.Add(3 * time.Microsecond)
+			if err := accept(fresh); err != nil {
+				t.Fatalf("accept using fresh qualifying guarantee: %v", err)
+			}
+		})
+	}
+}
+
+func TestPostgresStagedSourceWakeSurvivesWriterAndDoesNotGrantAccess(t *testing.T) {
+	f := newBackendTest(t)
+	writer := f.first.store
+	const otherProfile = "indexed" // Future profile: Storage keys are independent of current admission support.
+	if err := writer.begin(f.ctx, func(tx pgx.Tx) error {
+		return writer.LockProtection(f.ctx, tx, []string{f.piece}, otherProfile)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE piece_work SET plan_after = NULL`)
+	f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp(), wake_due = false`)
+	now := time.Now()
+	source := testPublicSource(f.piece, "A", "scope-a", "https://private.test/piece/"+f.piece, now, now.Add(time.Hour))
+	source.AccessMode, source.AccessScope = RestrictedSource, "tenant-a"
+	if err := writer.begin(f.ctx, func(tx pgx.Tx) error {
+		return writer.RecordStagedSources(f.ctx, tx, []StagedSource{source})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// No planner key was directly woken by the source writer. Another
+	// replica consumes its durable marker and can now reconcile both profiles.
+	if planned, err := f.second.planOne(f.ctx); err != nil || planned {
+		t.Fatalf("planning should remain asleep until fanout: %v, %v", planned, err)
+	}
+	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
+		t.Fatalf("takeover source fanout: %v, %v", woke, err)
+	}
+	for range 2 {
+		if planned, err := f.second.planOne(f.ctx); err != nil || !planned {
+			t.Fatalf("one profile missed the source wake: %v, %v", planned, err)
+		}
+	}
+	if got, err := f.second.Progress(f.ctx, f.piece); err != nil || len(got.PlannedProviders) != 0 {
+		t.Fatalf("restricted copy satisfied public demand: %+v, %v", got, err)
+	}
+}
+
+func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
+	f := newBackendTest(t)
+	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
+	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
+		t.Errorf("issued pull against a lost source: %+v", req)
+		return PullResult{DefinitiveFailure: true}, nil
+	}}
+	w, err := NewWorker(f.second.store, Config{
+		Binding: f.first.binding, Assessment: testAssessment("A", "B"),
+		Providers: []Provider{
+			{ID: "A", Scope: "scope-a", Operations: f.sp},
+			{ID: "B", Scope: "scope-b", Operations: destination},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
+	if planned, err := w.planOne(f.ctx); err != nil || !planned {
+		t.Fatalf("plan staged pull: %v, %v", planned, err)
+	}
+	var id string
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_transfers WHERE source_id IS NOT NULL`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp(), wake_due = true`)
+	if err := w.advancePull(f.ctx, f.claim(id)); err != nil {
+		t.Fatal(err)
+	}
+	var vetoed bool
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT p.state = 'canceled' AND t.issued_at IS NULL AND t.finished_at IS NOT NULL
+		FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id WHERE t.id = $1::text::uuid`, id).
+		Scan(&vetoed); err != nil || !vetoed {
+		t.Fatalf("unissued pull survived confirmed source loss: vetoed=%v, %v", vetoed, err)
+	}
+}
+
 type scriptedRefreshSP struct {
 	protectionSP
 	refreshResult func(context.Context, RefreshRequest) (RefreshResult, error)
@@ -143,16 +280,19 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	first, second := New(pools[0]), New(pools[1])
 	cid := testPiece(t, 2)
 	now := time.Now().UTC().Truncate(time.Second)
-	initial := StagedSource{cid, "A", "https://initial.test/piece", now, now.Add(5 * time.Minute)}
+	initial := testPublicSource(cid, "A", "test-A", "https://initial.test/piece", now, now.Add(5*time.Minute))
+	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
+		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
+	installTestDeployment(t, ctx, pools[0], binding)
 	const admission = "00000000-0000-4000-8000-000000000001"
 	if err := first.begin(ctx, func(tx pgx.Tx) error {
-		if err := first.LockPieces(ctx, tx, []string{cid}); err != nil {
+		if err := first.LockProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := first.RecordStagedSources(ctx, tx, []StagedSource{initial}); err != nil {
 			return err
 		}
-		return first.ApplyInterests(ctx, tx, []Interest{{AdmissionID: admission, PieceCID: cid, Protect: true}})
+		return setTestDemand(t, ctx, first, tx, binding, admission, []string{cid})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,9 +317,6 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 		// Simulate resubmission taking time while a different replica accepts
 		// newer attributed evidence. The old result must not remove it.
 		if err := first.begin(ctx, func(tx pgx.Tx) error {
-			if err := first.LockPieces(ctx, tx, []string{cid}); err != nil {
-				return err
-			}
 			if err := tx.QueryRow(ctx, `SELECT issued_at + interval '1 microsecond' FROM storage_refreshes WHERE id = $1::text::uuid`, req.ID).
 				Scan(&fresh.ObservedAt); err != nil {
 				return err
@@ -191,8 +328,7 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 		return RefreshResult{DefinitiveFailure: true}, nil
 	}}
 	cfg := Config{
-		Binding: Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
-			FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)},
+		Binding:    binding,
 		Assessment: testAssessment("A"),
 		Providers:  []Provider{{ID: "A", Scope: "test-A", Operations: operations}},
 	}

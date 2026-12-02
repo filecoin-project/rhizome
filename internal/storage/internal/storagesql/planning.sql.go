@@ -13,92 +13,137 @@ import (
 
 const cancelInapplicablePlacements = `-- name: CancelInapplicablePlacements :exec
 UPDATE storage_placements AS p SET state = 'canceled'
-WHERE p.piece_cid = $1 AND p.state IN ('waiting', 'ready') AND (
-    NOT $2::boolean OR p.plan_until <= $3::timestamptz
-    OR NOT (p.provider_id = ANY($4::text[])) OR
-    EXISTS (SELECT 1 FROM storage_established_placements x WHERE x.piece_cid = p.piece_cid AND x.provider_id = p.provider_id) OR
-    p.state = 'ready' AND NOT EXISTS (SELECT 1 FROM storage_staged_sources s WHERE s.id = p.source_id
-        AND s.unavailable_at IS NULL AND s.retained_until > $3::timestamptz))
+WHERE p.piece_cid = $1 AND p.required_profile = $2
+AND p.state IN ('waiting', 'ready') AND (
+    NOT $3::boolean OR p.plan_until <= $4::timestamptz
+    OR NOT EXISTS (SELECT 1 FROM storage_eligible_destinations d
+        JOIN ROWS FROM (unnest($5::text[]), unnest($6::text[])) AS b(id, scope)
+            ON (d.provider_id, d.provider_scope) = (b.id, b.scope)
+        WHERE (d.provider_id, d.provider_scope, d.registry_id, d.profile) =
+            (p.provider_id, p.provider_scope, p.registry_id, p.required_profile))
+    OR EXISTS (SELECT 1 FROM storage_established_placements x
+        WHERE x.piece_cid = p.piece_cid AND x.required_profile = p.required_profile AND x.registry_id = p.registry_id)
+    OR p.state = 'ready' AND NOT EXISTS (SELECT 1 FROM storage_staged_sources s WHERE s.id = p.source_id
+        AND s.provider_id = p.provider_id AND s.provider_scope = p.provider_scope
+        AND s.access_mode = 'public' AND s.access_scope = ''
+        AND s.unavailable_at IS NULL AND s.retained_until > $4::timestamptz))
 `
 
 type CancelInapplicablePlacementsParams struct {
 	PieceCid          []byte
+	RequiredProfile   string
 	Needed            bool
 	CheckedAt         pgtype.Timestamptz
 	EligibleProviders []string
+	EligibleScopes    []string
 }
 
 func (q *Queries) CancelInapplicablePlacements(ctx context.Context, arg CancelInapplicablePlacementsParams) error {
 	_, err := q.db.Exec(ctx, cancelInapplicablePlacements,
 		arg.PieceCid,
+		arg.RequiredProfile,
 		arg.Needed,
 		arg.CheckedAt,
 		arg.EligibleProviders,
+		arg.EligibleScopes,
 	)
 	return err
 }
 
 const cancelPiecePlacements = `-- name: CancelPiecePlacements :exec
 UPDATE storage_placements SET state = 'canceled'
-WHERE piece_cid = $1 AND state IN ('waiting', 'ready')
+WHERE piece_cid = $1 AND required_profile = $2 AND state IN ('waiting', 'ready')
 `
 
-func (q *Queries) CancelPiecePlacements(ctx context.Context, pieceCid []byte) error {
-	_, err := q.db.Exec(ctx, cancelPiecePlacements, pieceCid)
+type CancelPiecePlacementsParams struct {
+	PieceCid        []byte
+	RequiredProfile string
+}
+
+func (q *Queries) CancelPiecePlacements(ctx context.Context, arg CancelPiecePlacementsParams) error {
+	_, err := q.db.Exec(ctx, cancelPiecePlacements, arg.PieceCid, arg.RequiredProfile)
 	return err
 }
 
 const countCoverage = `-- name: CountCoverage :one
-SELECT count(*) FILTER (WHERE established) AS established, count(*) FILTER (WHERE NOT established) AS planned FROM (
-    SELECT provider_id, bool_or(established) AS established FROM (
-        SELECT s.provider_id, true AS established FROM storage_established_placements s WHERE s.piece_cid = $1
+WITH coverage AS (
+    SELECT registry_id, bool_or(established) AS established FROM (
+        SELECT s.registry_id, true AS established FROM storage_established_placements s
+        WHERE s.piece_cid = $4 AND s.required_profile = $3
         UNION ALL
-        SELECT p.provider_id, false FROM storage_planned_placements p WHERE p.piece_cid = $1
-    ) attempts WHERE provider_id = ANY($2::text[]) GROUP BY provider_id
-) protection
+        SELECT p.registry_id, false FROM storage_planned_placements p
+        WHERE p.piece_cid = $4 AND p.required_profile = $3
+    ) attempts GROUP BY registry_id
+)
+SELECT count(*) FILTER (WHERE established) AS established, count(*) FILTER (WHERE NOT established) AS planned,
+    (SELECT count(DISTINCT d.registry_id) FROM storage_eligible_destinations d
+        JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS b(id, scope)
+            ON (d.provider_id, d.provider_scope) = (b.id, b.scope)
+        WHERE d.profile = $3
+            AND NOT EXISTS (SELECT 1 FROM coverage c WHERE c.registry_id = d.registry_id))::bigint AS candidates
+FROM coverage
 `
 
 type CountCoverageParams struct {
-	PieceCid          []byte
 	EligibleProviders []string
+	EligibleScopes    []string
+	RequiredProfile   string
+	PieceCid          []byte
 }
 
 type CountCoverageRow struct {
 	Established int64
 	Planned     int64
+	Candidates  int64
 }
 
 func (q *Queries) CountCoverage(ctx context.Context, arg CountCoverageParams) (CountCoverageRow, error) {
-	row := q.db.QueryRow(ctx, countCoverage, arg.PieceCid, arg.EligibleProviders)
+	row := q.db.QueryRow(ctx, countCoverage,
+		arg.EligibleProviders,
+		arg.EligibleScopes,
+		arg.RequiredProfile,
+		arg.PieceCid,
+	)
 	var i CountCoverageRow
-	err := row.Scan(&i.Established, &i.Planned)
+	err := row.Scan(&i.Established, &i.Planned, &i.Candidates)
 	return i, err
 }
 
 const nextPlan = `-- name: NextPlan :one
-SELECT piece_cid FROM storage_pieces WHERE plan_after <= statement_timestamp()
-ORDER BY plan_after, piece_cid LIMIT 1 FOR UPDATE SKIP LOCKED
+SELECT piece_cid, required_profile FROM piece_work WHERE plan_after <= statement_timestamp()
+ORDER BY plan_after, piece_cid, required_profile LIMIT 1 FOR UPDATE SKIP LOCKED
 `
 
-func (q *Queries) NextPlan(ctx context.Context) ([]byte, error) {
+type NextPlanRow struct {
+	PieceCid        []byte
+	RequiredProfile string
+}
+
+func (q *Queries) NextPlan(ctx context.Context) (NextPlanRow, error) {
 	row := q.db.QueryRow(ctx, nextPlan)
-	var piece_cid []byte
-	err := row.Scan(&piece_cid)
-	return piece_cid, err
+	var i NextPlanRow
+	err := row.Scan(&i.PieceCid, &i.RequiredProfile)
+	return i, err
 }
 
 const pieceDemand = `-- name: PieceDemand :one
 SELECT clock_timestamp()::timestamptz AS checked_at,
-    EXISTS(SELECT 1 FROM storage_interests WHERE piece_cid = $1 AND protect) AS needed
+    EXISTS (SELECT 1 FROM client_protection_demand
+        WHERE piece_cid = $1 AND required_profile = $2)::boolean AS needed
 `
+
+type PieceDemandParams struct {
+	PieceCid        []byte
+	RequiredProfile string
+}
 
 type PieceDemandRow struct {
 	CheckedAt pgtype.Timestamptz
 	Needed    bool
 }
 
-func (q *Queries) PieceDemand(ctx context.Context, pieceCid []byte) (PieceDemandRow, error) {
-	row := q.db.QueryRow(ctx, pieceDemand, pieceCid)
+func (q *Queries) PieceDemand(ctx context.Context, arg PieceDemandParams) (PieceDemandRow, error) {
+	row := q.db.QueryRow(ctx, pieceDemand, arg.PieceCid, arg.RequiredProfile)
 	var i PieceDemandRow
 	err := row.Scan(&i.CheckedAt, &i.Needed)
 	return i, err
@@ -130,22 +175,29 @@ func (q *Queries) PlanPull(ctx context.Context, arg PlanPullParams) error {
 }
 
 const planReadyPlacement = `-- name: PlanReadyPlacement :exec
-INSERT INTO storage_placements (piece_cid, provider_id, state, source_id, commit_by, plan_until)
-VALUES ($1, $2, 'ready', $3::text::uuid, $4, $5)
+INSERT INTO storage_placements (piece_cid, required_profile, provider_id, provider_scope, registry_id, state, source_id, commit_by, plan_until)
+VALUES ($1, $2, $3, $4, $5::numeric,
+    'ready', $6::text::uuid, $7, $8)
 `
 
 type PlanReadyPlacementParams struct {
-	PieceCid   []byte
-	ProviderID string
-	SourceID   string
-	CommitBy   pgtype.Timestamptz
-	PlanUntil  pgtype.Timestamptz
+	PieceCid        []byte
+	RequiredProfile string
+	ProviderID      string
+	ProviderScope   string
+	RegistryID      uint64
+	SourceID        string
+	CommitBy        pgtype.Timestamptz
+	PlanUntil       pgtype.Timestamptz
 }
 
 func (q *Queries) PlanReadyPlacement(ctx context.Context, arg PlanReadyPlacementParams) error {
 	_, err := q.db.Exec(ctx, planReadyPlacement,
 		arg.PieceCid,
+		arg.RequiredProfile,
 		arg.ProviderID,
+		arg.ProviderScope,
+		arg.RegistryID,
 		arg.SourceID,
 		arg.CommitBy,
 		arg.PlanUntil,
@@ -156,108 +208,165 @@ func (q *Queries) PlanReadyPlacement(ctx context.Context, arg PlanReadyPlacement
 const planRefreshes = `-- name: PlanRefreshes :exec
 WITH refreshes AS (
     INSERT INTO storage_refreshes (source_id, retain_until)
-    SELECT s.id, $1::timestamptz FROM storage_staged_sources s WHERE s.piece_cid = $2 AND
-        s.unavailable_at IS NULL AND s.retained_until <= $3::timestamptz AND
-        (s.retained_until > $4::timestamptz OR (
-            $5::boolean AND s.provider_id = ANY($6::text[]))) AND
-        NOT EXISTS (SELECT 1 FROM storage_refreshes r WHERE r.source_id = s.id AND r.finished_at IS NULL)
-    ORDER BY s.retained_until, s.id LIMIT $7 RETURNING id
+    SELECT s.id, $1::timestamptz FROM storage_staged_sources s
+    JOIN ROWS FROM (unnest($2::text[]), unnest($3::text[])) AS b(id, scope)
+        ON (s.provider_id, s.provider_scope) = (b.id, b.scope)
+    WHERE s.piece_cid = $4 AND s.access_mode = 'public' AND s.access_scope = ''
+        AND s.unavailable_at IS NULL AND s.retained_until <= $5::timestamptz
+        AND (s.retained_until > $6::timestamptz OR $7::boolean)
+        AND NOT EXISTS (SELECT 1 FROM storage_refreshes r WHERE r.source_id = s.id AND r.finished_at IS NULL)
+    ORDER BY s.retained_until, s.id LIMIT $8
+    ON CONFLICT (source_id) WHERE finished_at IS NULL DO NOTHING RETURNING id
 )
 INSERT INTO storage_io (id, kind) SELECT id, 'refresh' FROM refreshes
 `
 
 type PlanRefreshesParams struct {
-	RetainUntil         pgtype.Timestamptz
-	PieceCid            []byte
-	RefreshBy           pgtype.Timestamptz
-	CheckedAt           pgtype.Timestamptz
-	RecoverExpired      bool
-	ConfiguredProviders []string
-	RefreshLimit        int32
+	RetainUntil    pgtype.Timestamptz
+	ProviderIds    []string
+	ProviderScopes []string
+	PieceCid       []byte
+	RefreshBy      pgtype.Timestamptz
+	CheckedAt      pgtype.Timestamptz
+	RecoverExpired bool
+	RefreshLimit   int32
 }
 
 func (q *Queries) PlanRefreshes(ctx context.Context, arg PlanRefreshesParams) error {
 	_, err := q.db.Exec(ctx, planRefreshes,
 		arg.RetainUntil,
+		arg.ProviderIds,
+		arg.ProviderScopes,
 		arg.PieceCid,
 		arg.RefreshBy,
 		arg.CheckedAt,
 		arg.RecoverExpired,
-		arg.ConfiguredProviders,
 		arg.RefreshLimit,
 	)
 	return err
 }
 
 const planSources = `-- name: PlanSources :many
-SELECT destination.id::text AS destination, source.id::text AS source_id, source.provider_id, source.retrieval_url, source.retained_until
-FROM unnest($1::text[]) AS destination(id)
-LEFT JOIN storage_dataset_slots slot ON slot.provider_id = destination.id
-LEFT JOIN storage_datasets d ON d.id = slot.current_id
-LEFT JOIN storage_backend_operations creation ON creation.id = d.id
-CROSS JOIN LATERAL (
-    SELECT s.id, s.provider_id, s.retrieval_url, s.retained_until FROM (
-        SELECT staged.id, staged.provider_id, staged.retrieval_url, staged.retained_until FROM storage_staged_sources staged
-        WHERE staged.piece_cid = $2 AND staged.unavailable_at IS NULL AND staged.retained_until > $3::timestamptz
-        UNION ALL
-        SELECT p.id, p.provider_id, (($4::text[])[route.ordinal::integer] || '/' || $5::text)::text, NULL::timestamptz
-        FROM storage_established_placements p
-        JOIN unnest($6::text[]) WITH ORDINALITY AS route(id, ordinal) ON route.id = p.provider_id
-        WHERE p.piece_cid = $2 AND p.provider_id <> destination.id
-    ) AS s
-    WHERE s.provider_id = destination.id OR NOT EXISTS (
-        SELECT 1 FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
-        WHERE (t.source_id = s.id OR t.source_placement_id = s.id) AND p.provider_id = destination.id
-            AND t.failed AND t.finished_at > $7::timestamptz
-            AND t.intent ->> 'SourceURL' = s.retrieval_url)
-    ORDER BY (s.provider_id = destination.id) DESC, s.retained_until DESC NULLS LAST, s.id LIMIT 1
-) AS source
-WHERE coalesce(slot.retry_after <= $8::timestamptz, true)
-AND (creation.id IS NULL OR d.ready_for_additions OR creation.plan_until > $8::timestamptz)
-AND NOT EXISTS (SELECT 1 FROM storage_established_placements p WHERE p.piece_cid = $2 AND p.provider_id = destination.id)
-AND NOT EXISTS (SELECT 1 FROM storage_planned_placements p WHERE p.piece_cid = $2 AND p.provider_id = destination.id)
-AND NOT EXISTS (SELECT 1 FROM storage_placements p WHERE p.piece_cid = $2 AND p.provider_id = destination.id
-    AND p.plan_until > $8::timestamptz AND p.state IN ('waiting', 'ready'))
-AND NOT EXISTS (SELECT 1 FROM storage_batch_entries e
-    JOIN storage_backend_operations op ON op.id = e.batch_id
-    WHERE e.piece_cid = $2 AND op.provider_id = destination.id AND op.effect_tx_hash IS NULL
-    AND (op.retry_after > $8::timestamptz OR op.abandoned_at IS NULL AND op.plan_until + $9::bigint * interval '1 millisecond' > $8::timestamptz))
-ORDER BY (source.provider_id = destination.id) DESC, source.retained_until DESC NULLS LAST, destination.id LIMIT $10
+WITH bindings AS (
+    SELECT t.id::text AS provider_id, t.scope::text AS provider_scope, t.base::text AS base
+    FROM ROWS FROM (unnest($2::text[]), unnest($3::text[]),
+        unnest($4::text[])) AS t(id, scope, base)
+), destinations AS (
+    SELECT DISTINCT ON (d.registry_id, d.provider_id, d.provider_scope)
+        d.registry_id, d.provider_id, d.provider_scope, d.last_selected_at
+    FROM storage_eligible_destinations d
+    JOIN ROWS FROM (unnest($5::text[]), unnest($6::text[])) AS b(id, scope)
+        ON (d.provider_id, d.provider_scope) = (b.id, b.scope)
+    WHERE d.profile = $7
+    ORDER BY d.registry_id, d.provider_id, d.provider_scope, d.last_selected_at NULLS FIRST
+), candidates AS (
+    SELECT DISTINCT ON (destination.registry_id)
+        destination.provider_id AS destination, destination.provider_scope AS destination_scope, destination.registry_id,
+        source.id::text AS source_id, source.provider_id, source.provider_scope, source.access_mode, source.access_scope,
+        source.retrieval_url, source.retained_until, source.source_local,
+        destination.last_selected_at,
+        hashtextextended(destination.provider_id || '/' || $8::text, 0) AS tie
+    FROM destinations destination
+    CROSS JOIN LATERAL (
+        SELECT s.id, s.provider_id, s.provider_scope, s.access_mode, s.access_scope, s.retrieval_url, s.retained_until, s.source_local FROM (
+            SELECT staged.id, staged.provider_id, staged.provider_scope, staged.access_mode, staged.access_scope,
+                staged.retrieval_url, staged.retained_until,
+                (staged.provider_id, staged.provider_scope) = (destination.provider_id, destination.provider_scope) AS source_local
+            FROM storage_staged_sources staged JOIN bindings b USING (provider_id, provider_scope)
+            WHERE staged.piece_cid = $9 AND staged.unavailable_at IS NULL
+                AND staged.retained_until > $10::timestamptz
+                AND staged.access_mode = 'public' AND staged.access_scope = ''
+            UNION ALL
+            SELECT p.id, p.provider_id, p.provider_scope, p.access_mode, p.access_scope,
+                (b.base || '/' || $8::text)::text, NULL::timestamptz, false
+            FROM storage_established_placements p JOIN bindings b USING (provider_id, provider_scope)
+            WHERE p.piece_cid = $9 AND p.registry_id <> destination.registry_id
+                AND p.access_mode = 'public' AND p.access_scope = '' AND b.base <> ''
+        ) AS s
+        WHERE s.source_local OR NOT EXISTS (
+            SELECT 1 FROM storage_transfers t JOIN storage_placements p ON p.id = t.placement_id
+            WHERE (t.source_id = s.id OR t.source_placement_id = s.id)
+                AND (p.provider_id, p.provider_scope, p.registry_id) =
+                    (destination.provider_id, destination.provider_scope, destination.registry_id)
+                AND p.required_profile = $7
+                AND t.failed AND t.finished_at > $11::timestamptz
+                AND t.intent ->> 'SourceURL' = s.retrieval_url)
+        ORDER BY s.source_local DESC, s.retained_until DESC NULLS LAST, s.id LIMIT 1
+    ) AS source
+    WHERE NOT EXISTS (SELECT 1 FROM storage_established_placements p
+        WHERE p.piece_cid = $9 AND p.required_profile = $7
+            AND p.registry_id = destination.registry_id)
+    AND NOT EXISTS (SELECT 1 FROM storage_planned_placements p
+        WHERE p.piece_cid = $9 AND p.required_profile = $7
+            AND p.registry_id = destination.registry_id)
+    AND NOT EXISTS (SELECT 1 FROM storage_placements p
+        WHERE p.piece_cid = $9 AND p.required_profile = $7
+            AND p.registry_id = destination.registry_id
+            AND p.plan_until > $12::timestamptz AND p.state IN ('waiting', 'ready'))
+    AND NOT EXISTS (SELECT 1 FROM storage_batch_entries e
+        JOIN storage_placements p ON p.id = e.placement_id
+        JOIN storage_batches batch ON batch.id = e.batch_id
+        JOIN storage_datasets d ON d.id = batch.dataset_id
+        WHERE e.piece_cid = $9 AND p.required_profile = $7
+            AND p.registry_id = destination.registry_id
+            AND batch.effect_tx_hash IS NULL
+            AND (batch.issued_at IS NOT NULL OR batch.frozen_at > d.new_work_after)
+            AND (batch.retry_after > $12::timestamptz OR batch.abandoned_at IS NULL AND
+                batch.plan_until + $13::bigint * interval '1 millisecond' > $12::timestamptz))
+    ORDER BY destination.registry_id, source_local DESC, source.retained_until DESC NULLS LAST,
+        destination.last_selected_at NULLS FIRST, tie, destination.provider_id, destination.provider_scope
+)
+SELECT destination, destination_scope, registry_id, source_id, provider_id, provider_scope, access_mode, access_scope,
+    retrieval_url, retained_until
+FROM candidates
+ORDER BY source_local DESC, retained_until DESC NULLS LAST, last_selected_at NULLS FIRST, tie, destination, registry_id
+LIMIT $1
 `
 
 type PlanSourcesParams struct {
+	Missing           int32
+	ProviderIds       []string
+	ProviderScopes    []string
+	RouteBases        []string
 	EligibleProviders []string
+	EligibleScopes    []string
+	RequiredProfile   string
+	PieceText         string
 	PieceCid          []byte
 	MinRetention      pgtype.Timestamptz
-	RouteBases        []string
-	PieceText         string
-	RouteProviders    []string
 	RecentFailure     pgtype.Timestamptz
 	CheckedAt         pgtype.Timestamptz
 	BackendCooldownMs int64
-	Missing           int32
 }
 
 type PlanSourcesRow struct {
-	Destination   string
-	SourceID      string
-	ProviderID    string
-	RetrievalUrl  string
-	RetainedUntil pgtype.Timestamptz
+	Destination      string
+	DestinationScope string
+	RegistryID       uint64
+	SourceID         string
+	ProviderID       string
+	ProviderScope    string
+	AccessMode       string
+	AccessScope      string
+	RetrievalUrl     string
+	RetainedUntil    pgtype.Timestamptz
 }
 
 func (q *Queries) PlanSources(ctx context.Context, arg PlanSourcesParams) ([]PlanSourcesRow, error) {
 	rows, err := q.db.Query(ctx, planSources,
+		arg.Missing,
+		arg.ProviderIds,
+		arg.ProviderScopes,
+		arg.RouteBases,
 		arg.EligibleProviders,
+		arg.EligibleScopes,
+		arg.RequiredProfile,
+		arg.PieceText,
 		arg.PieceCid,
 		arg.MinRetention,
-		arg.RouteBases,
-		arg.PieceText,
-		arg.RouteProviders,
 		arg.RecentFailure,
 		arg.CheckedAt,
 		arg.BackendCooldownMs,
-		arg.Missing,
 	)
 	if err != nil {
 		return nil, err
@@ -268,8 +377,13 @@ func (q *Queries) PlanSources(ctx context.Context, arg PlanSourcesParams) ([]Pla
 		var i PlanSourcesRow
 		if err := rows.Scan(
 			&i.Destination,
+			&i.DestinationScope,
+			&i.RegistryID,
 			&i.SourceID,
 			&i.ProviderID,
+			&i.ProviderScope,
+			&i.AccessMode,
+			&i.AccessScope,
 			&i.RetrievalUrl,
 			&i.RetainedUntil,
 		); err != nil {
@@ -284,41 +398,56 @@ func (q *Queries) PlanSources(ctx context.Context, arg PlanSourcesParams) ([]Pla
 }
 
 const planWaitingPlacement = `-- name: PlanWaitingPlacement :one
-INSERT INTO storage_placements (piece_cid, provider_id, state, plan_until) VALUES ($1, $2, 'waiting', $3)
+INSERT INTO storage_placements (piece_cid, required_profile, provider_id, provider_scope, registry_id, state, plan_until)
+VALUES ($1, $2, $3, $4, $5::numeric,
+    'waiting', $6)
 RETURNING id::text
 `
 
 type PlanWaitingPlacementParams struct {
-	PieceCid   []byte
-	ProviderID string
-	PlanUntil  pgtype.Timestamptz
+	PieceCid        []byte
+	RequiredProfile string
+	ProviderID      string
+	ProviderScope   string
+	RegistryID      uint64
+	PlanUntil       pgtype.Timestamptz
 }
 
 func (q *Queries) PlanWaitingPlacement(ctx context.Context, arg PlanWaitingPlacementParams) (string, error) {
-	row := q.db.QueryRow(ctx, planWaitingPlacement, arg.PieceCid, arg.ProviderID, arg.PlanUntil)
+	row := q.db.QueryRow(ctx, planWaitingPlacement,
+		arg.PieceCid,
+		arg.RequiredProfile,
+		arg.ProviderID,
+		arg.ProviderScope,
+		arg.RegistryID,
+		arg.PlanUntil,
+	)
 	var id string
 	err := row.Scan(&id)
 	return id, err
 }
 
 const setPlanAfter = `-- name: SetPlanAfter :exec
-UPDATE storage_pieces SET plan_after = $1 WHERE piece_cid = $2
+UPDATE piece_work SET plan_after = $1
+WHERE piece_cid = $2 AND required_profile = $3
 `
 
 type SetPlanAfterParams struct {
-	PlanAfter pgtype.Timestamptz
-	PieceCid  []byte
+	PlanAfter       pgtype.Timestamptz
+	PieceCid        []byte
+	RequiredProfile string
 }
 
 func (q *Queries) SetPlanAfter(ctx context.Context, arg SetPlanAfterParams) error {
-	_, err := q.db.Exec(ctx, setPlanAfter, arg.PlanAfter, arg.PieceCid)
+	_, err := q.db.Exec(ctx, setPlanAfter, arg.PlanAfter, arg.PieceCid, arg.RequiredProfile)
 	return err
 }
 
 const tightenCommitDeadline = `-- name: TightenCommitDeadline :exec
 UPDATE storage_placements p
 SET commit_by = LEAST(p.commit_by, $1::timestamptz, s.retained_until - $2::bigint * interval '1 millisecond')
-FROM storage_staged_sources s WHERE p.piece_cid = $3 AND p.state = 'ready' AND p.source_id = s.id
+FROM storage_staged_sources s WHERE p.piece_cid = $3 AND p.required_profile = $4
+AND p.state = 'ready' AND p.source_id = s.id
 AND p.commit_by > LEAST($1::timestamptz, s.retained_until - $2::bigint * interval '1 millisecond')
 `
 
@@ -326,9 +455,15 @@ type TightenCommitDeadlineParams struct {
 	Deadline          pgtype.Timestamptz
 	RetentionMarginMs int64
 	PieceCid          []byte
+	RequiredProfile   string
 }
 
 func (q *Queries) TightenCommitDeadline(ctx context.Context, arg TightenCommitDeadlineParams) error {
-	_, err := q.db.Exec(ctx, tightenCommitDeadline, arg.Deadline, arg.RetentionMarginMs, arg.PieceCid)
+	_, err := q.db.Exec(ctx, tightenCommitDeadline,
+		arg.Deadline,
+		arg.RetentionMarginMs,
+		arg.PieceCid,
+		arg.RequiredProfile,
+	)
 	return err
 }

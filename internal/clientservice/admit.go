@@ -7,8 +7,10 @@ import (
 	"log/slog"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 var (
@@ -40,8 +42,17 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		return prior, err
 	}
 
+	var basis *txmanager.Basis
+	if req.DataSetID != nil {
+		current, err := a.db.CurrentAdmissionBasis(ctx, key.ChainID)
+		if err != nil {
+			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+		}
+		basis = &current
+	}
+
 	stepCtx, stepDone := a.obs.StartStep(ctx, "verify_commit_authorization")
-	intent, err := a.chain.VerifyAuthorizationAgainstChain(stepCtx, req)
+	intent, creationRequestID, err := a.verifyAuthorizationAgainstChain(stepCtx, req)
 	stepDone(err)
 	if err != nil {
 		return a.recoverAcceptedOrFail(ctx, req, key, classifyChainError(err))
@@ -62,23 +73,27 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	}
 
 	evidence, err := a.checkBackendEvidence()
-	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", key.FWSS,
+	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", a.deployment.FWSS,
 		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
 		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
 	if err != nil {
 		return a.recoverAcceptedOrFail(ctx, req, key, err)
 	}
-	// Evidence can age while checking the rest of the batch and preflighting
-	// the call. Require enough remaining time for every source at acceptance.
-	deadline := a.minimumSourceDeadline()
-	for _, entry := range entries {
-		if entry.RetainedUntil.Before(deadline) {
-			return a.recoverAcceptedOrFail(ctx, req, key, errSourceUnconfirmed)
+	if count := a.cfg.EligibleDestinations; count != nil {
+		eligible, err := count(ctx, intent.RequiredProfile)
+		if err != nil {
+			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+		}
+		if eligible < 3 {
+			return a.recoverAcceptedOrFail(ctx, req, key, errBackendSPs)
 		}
 	}
 
 	accept := Acceptance{
-		Client: a.client, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID, AddNonce: key, Binding: intent.Binding, Entries: entries,
+		Client: a.client, FWSS: a.deployment.FWSS, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID,
+		AddNonce: key, Binding: intent.Binding, Entries: entries,
+		RequiredProfile: intent.RequiredProfile,
+		observedBasis: basis,
 		Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
 	}
 	if intent.CreateNonce != nil {
@@ -86,6 +101,14 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		accept.CreateNonce = &createKey
 	}
 	accept.DatasetID = req.DataSetID
+	if pin := intent.Append; pin != nil {
+		accept.AppendCreation = &txmanager.AppendCreation{RequestID: creationRequestID, Block: pin.Creation}
+		canonical, err := a.chain.Canonical(ctx, intent.View.BlockNumber, intent.View.BlockHash)
+		if err != nil || !canonical {
+			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+		}
+	}
+	accept.MinimumSourceUntil = a.minimumSourceDeadline()
 	// Accept atomically saves the intent and claims its nonces. After a
 	// uniqueness rollback it returns the equivalent winner, or ErrConflict.
 	stepCtx, stepDone = a.obs.StartStep(ctx, "persist_commit")
@@ -95,8 +118,11 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	if errors.Is(err, ErrConflict) {
 		return acceptedOperation{}, errNonceConflict
 	}
+	if errors.Is(err, storage.ErrStagedSourceUnavailable) {
+		return a.recoverAcceptedOrFail(ctx, req, key, errSourceUnconfirmed)
+	}
 	if err != nil {
-		return acceptedOperation{}, errUnavailable
+		return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
 	}
 	return acceptedIdentity(op), nil
 }
@@ -111,7 +137,7 @@ func acceptedIdentity(op Admission) acceptedOperation {
 }
 
 func (a *service) nonceKey(nonce uint256.Int) NonceKey {
-	return NonceKey{ChainID: a.deployment.ChainID, FWSS: a.deployment.FWSS, Payer: a.payer.Hex(), Nonce: nonce}
+	return NonceKey{ChainID: a.deployment.ChainID, Payer: a.payer.Hex(), Nonce: nonce}
 }
 
 func (a *service) checkBackendEvidence() (BackendEvidence, error) {
@@ -137,6 +163,21 @@ func (a *service) checkBackendEvidence() (BackendEvidence, error) {
 	return evidence, nil
 }
 
+func (a *service) verifyAuthorizationAgainstChain(ctx context.Context, req evm.Request) (evm.Authorization, pgtype.UUID, error) {
+	var requestID pgtype.UUID
+	var lookup evm.CreationLookup
+	if req.DataSetID != nil {
+		payer := req.Payer.Hex()
+		lookup = func(ctx context.Context, view evm.View, clientID uint256.Int) (*evm.Inclusion, string, error) {
+			id, inclusion, profile, err := a.db.TrackedCreation(ctx, a.deployment, a.client, payer, clientID, view, a.chain)
+			requestID = id
+			return inclusion, profile, err
+		}
+	}
+	intent, err := a.chain.VerifyAuthorizationAgainstChain(ctx, req, lookup)
+	return intent, requestID, err
+}
+
 func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key NonceKey) (acceptedOperation, error) {
 	prior, err := a.db.FindByNonce(ctx, key)
 	if errors.Is(err, ErrNotFound) {
@@ -153,12 +194,12 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 	if errors.Is(err, evm.ErrInvalidRequest) && req.DataSetID != nil && !sameDataset(prior.DatasetID, req.DataSetID) {
 		// A different route can have a different client-chosen identifier.
 		// Only expose the collision to a caller who also authorized that request.
-		intent, err = a.chain.VerifyAuthorizationAgainstChain(ctx, req)
+		intent, _, err = a.verifyAuthorizationAgainstChain(ctx, req)
 	}
 	if err != nil {
 		return acceptedOperation{}, classifyChainError(err)
 	}
-	if prior.Client != a.client || prior.AddNonce.Nonce != key.Nonce || !bytes.Equal(prior.Binding, intent.Binding) {
+	if prior.Client != a.client || prior.FWSS != a.deployment.FWSS || prior.AddNonce.Nonce != key.Nonce || !bytes.Equal(prior.Binding, intent.Binding) {
 		return acceptedOperation{}, errNonceConflict
 	}
 	return acceptedIdentity(prior), nil

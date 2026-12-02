@@ -11,54 +11,184 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const addInterest = `-- name: AddInterest :exec
-INSERT INTO storage_interests (admission_id, entry_index, piece_cid, protect)
-VALUES ($1::text::uuid, $2::bigint::integer, $3, true)
+const consumeCommittedSourceWake = `-- name: ConsumeCommittedSourceWake :execrows
+UPDATE storage_batch_entries SET source_wake_due = false
+WHERE placement_id = $1::text::uuid AND source_wake_due
 `
 
-type AddInterestParams struct {
-	AdmissionID string
-	EntryIndex  int64
-	PieceCid    []byte
+func (q *Queries) ConsumeCommittedSourceWake(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeCommittedSourceWake, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-func (q *Queries) AddInterest(ctx context.Context, arg AddInterestParams) error {
-	_, err := q.db.Exec(ctx, addInterest, arg.AdmissionID, arg.EntryIndex, arg.PieceCid)
-	return err
+const consumeStagedSourceWake = `-- name: ConsumeStagedSourceWake :execrows
+UPDATE storage_staged_sources SET wake_due = false WHERE id = $1::text::uuid AND wake_due
+`
+
+func (q *Queries) ConsumeStagedSourceWake(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeStagedSourceWake, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const ensurePieces = `-- name: EnsurePieces :exec
-INSERT INTO storage_pieces (piece_cid)
-SELECT DISTINCT cid FROM unnest($1::bytea[]) AS t(cid)
+const ensureProtectionWork = `-- name: EnsureProtectionWork :exec
+INSERT INTO piece_work (piece_cid, required_profile, plan_after)
+SELECT DISTINCT cid, $1::text, statement_timestamp()
+FROM unnest($2::bytea[]) AS t(cid)
 ORDER BY cid ON CONFLICT DO NOTHING
 `
 
-func (q *Queries) EnsurePieces(ctx context.Context, pieceCids [][]byte) error {
-	_, err := q.db.Exec(ctx, ensurePieces, pieceCids)
+type EnsureProtectionWorkParams struct {
+	RequiredProfile string
+	PieceCids       [][]byte
+}
+
+func (q *Queries) EnsureProtectionWork(ctx context.Context, arg EnsureProtectionWorkParams) error {
+	_, err := q.db.Exec(ctx, ensureProtectionWork, arg.RequiredProfile, arg.PieceCids)
 	return err
 }
 
-const lockPieces = `-- name: LockPieces :exec
-SELECT piece_cid FROM storage_pieces WHERE piece_cid = ANY($1::bytea[])
+const lockCommittedSourceWake = `-- name: LockCommittedSourceWake :exec
+SELECT e.placement_id FROM storage_batch_entries e
+WHERE e.placement_id = $1::text::uuid FOR UPDATE
+`
+
+func (q *Queries) LockCommittedSourceWake(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, lockCommittedSourceWake, id)
+	return err
+}
+
+const lockExactSource = `-- name: LockExactSource :one
+SELECT (unavailable_at IS NULL AND retrieval_url = $1
+    AND retained_until >= $2 AND retained_until > clock_timestamp())::boolean AS usable
+FROM storage_staged_sources WHERE piece_cid = $3 AND provider_id = $4
+    AND provider_scope = $5 AND reference = $6
+    AND access_mode = $7 AND access_scope = $8
+FOR SHARE
+`
+
+type LockExactSourceParams struct {
+	RetrievalUrl  string
+	MinRetention  pgtype.Timestamptz
+	PieceCid      []byte
+	ProviderID    string
+	ProviderScope string
+	Reference     string
+	AccessMode    string
+	AccessScope   string
+}
+
+func (q *Queries) LockExactSource(ctx context.Context, arg LockExactSourceParams) (bool, error) {
+	row := q.db.QueryRow(ctx, lockExactSource,
+		arg.RetrievalUrl,
+		arg.MinRetention,
+		arg.PieceCid,
+		arg.ProviderID,
+		arg.ProviderScope,
+		arg.Reference,
+		arg.AccessMode,
+		arg.AccessScope,
+	)
+	var usable bool
+	err := row.Scan(&usable)
+	return usable, err
+}
+
+const lockProtectionWork = `-- name: LockProtectionWork :exec
+SELECT piece_cid FROM piece_work
+WHERE piece_cid = ANY($1::bytea[]) AND required_profile = $2
 ORDER BY piece_cid FOR UPDATE
 `
 
-func (q *Queries) LockPieces(ctx context.Context, pieceCids [][]byte) error {
-	_, err := q.db.Exec(ctx, lockPieces, pieceCids)
+type LockProtectionWorkParams struct {
+	PieceCids       [][]byte
+	RequiredProfile string
+}
+
+func (q *Queries) LockProtectionWork(ctx context.Context, arg LockProtectionWorkParams) error {
+	_, err := q.db.Exec(ctx, lockProtectionWork, arg.PieceCids, arg.RequiredProfile)
 	return err
 }
 
-const providerCoverage = `-- name: ProviderCoverage :many
-SELECT provider_id, bool_or(established)::boolean AS established FROM (
-    SELECT s.provider_id, true AS established FROM storage_established_placements s WHERE s.piece_cid = $1
+const lockSourceProtection = `-- name: LockSourceProtection :many
+SELECT required_profile FROM piece_work WHERE piece_cid = $1
+ORDER BY required_profile FOR UPDATE
+`
+
+func (q *Queries) LockSourceProtection(ctx context.Context, pieceCid []byte) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockSourceProtection, pieceCid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var required_profile string
+		if err := rows.Scan(&required_profile); err != nil {
+			return nil, err
+		}
+		items = append(items, required_profile)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockStagedSourceWake = `-- name: LockStagedSourceWake :exec
+SELECT s.id FROM storage_staged_sources s WHERE s.id = $1::text::uuid FOR UPDATE
+`
+
+func (q *Queries) LockStagedSourceWake(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, lockStagedSourceWake, id)
+	return err
+}
+
+const nextSourceWake = `-- name: NextSourceWake :one
+SELECT due.id, due.piece_cid, due.staged FROM (
+    (SELECT s.id::text AS id, s.piece_cid, true AS staged FROM storage_staged_sources s
+    WHERE s.wake_due ORDER BY s.id LIMIT 1)
     UNION ALL
-    SELECT p.provider_id, false FROM storage_planned_placements p WHERE p.piece_cid = $1
-) AS coverage WHERE provider_id = ANY($2::text[]) GROUP BY provider_id
+    (SELECT e.placement_id::text AS id, e.piece_cid, false AS staged FROM storage_batch_entries e
+    WHERE e.source_wake_due ORDER BY e.placement_id LIMIT 1)
+) AS due ORDER BY due.id LIMIT 1
+`
+
+type NextSourceWakeRow struct {
+	ID       string
+	PieceCid []byte
+	Staged   bool
+}
+
+func (q *Queries) NextSourceWake(ctx context.Context) (NextSourceWakeRow, error) {
+	row := q.db.QueryRow(ctx, nextSourceWake)
+	var i NextSourceWakeRow
+	err := row.Scan(&i.ID, &i.PieceCid, &i.Staged)
+	return i, err
+}
+
+const providerCoverage = `-- name: ProviderCoverage :many
+WITH coverage AS (
+    SELECT s.registry_id, s.provider_id, true AS established FROM storage_established_placements s
+    WHERE s.piece_cid = $1 AND s.required_profile = $2
+    UNION ALL
+    SELECT p.registry_id, p.provider_id, false FROM storage_planned_placements p
+    WHERE p.piece_cid = $1 AND p.required_profile = $2
+), providers AS (
+    SELECT DISTINCT ON (registry_id) provider_id, established FROM coverage
+    ORDER BY registry_id, established DESC, provider_id
+)
+SELECT provider_id, established FROM providers ORDER BY provider_id
 `
 
 type ProviderCoverageParams struct {
-	PieceCid          []byte
-	EligibleProviders []string
+	PieceCid        []byte
+	RequiredProfile string
 }
 
 type ProviderCoverageRow struct {
@@ -67,7 +197,7 @@ type ProviderCoverageRow struct {
 }
 
 func (q *Queries) ProviderCoverage(ctx context.Context, arg ProviderCoverageParams) ([]ProviderCoverageRow, error) {
-	rows, err := q.db.Query(ctx, providerCoverage, arg.PieceCid, arg.EligibleProviders)
+	rows, err := q.db.Query(ctx, providerCoverage, arg.PieceCid, arg.RequiredProfile)
 	if err != nil {
 		return nil, err
 	}
@@ -86,35 +216,16 @@ func (q *Queries) ProviderCoverage(ctx context.Context, arg ProviderCoveragePara
 	return items, nil
 }
 
-const readInterest = `-- name: ReadInterest :one
-SELECT piece_cid, protect FROM storage_interests
-WHERE admission_id = $1::text::uuid AND entry_index = $2::bigint::integer
-`
-
-type ReadInterestParams struct {
-	AdmissionID string
-	EntryIndex  int64
-}
-
-type ReadInterestRow struct {
-	PieceCid []byte
-	Protect  bool
-}
-
-func (q *Queries) ReadInterest(ctx context.Context, arg ReadInterestParams) (ReadInterestRow, error) {
-	row := q.db.QueryRow(ctx, readInterest, arg.AdmissionID, arg.EntryIndex)
-	var i ReadInterestRow
-	err := row.Scan(&i.PieceCid, &i.Protect)
-	return i, err
-}
-
-const saveSource = `-- name: SaveSource :execrows
-INSERT INTO storage_staged_sources AS s (piece_cid, provider_id, reference, retrieval_url, observed_at, retained_until)
-VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (piece_cid, provider_id, reference) DO UPDATE
+const saveSource = `-- name: SaveSource :exec
+INSERT INTO storage_staged_sources AS s
+    (piece_cid, provider_id, provider_scope, reference, access_mode, access_scope, retrieval_url, observed_at, retained_until)
+VALUES ($1, $2, $3, $4, $5,
+    $6, $7, $8, $9)
+ON CONFLICT (piece_cid, provider_id, provider_scope, reference, access_mode, access_scope) DO UPDATE
 SET retrieval_url = CASE WHEN s.observed_at = EXCLUDED.observed_at THEN s.retrieval_url ELSE EXCLUDED.retrieval_url END,
     observed_at = EXCLUDED.observed_at,
     retained_until = CASE WHEN s.unavailable_at IS NULL THEN GREATEST(s.retained_until, EXCLUDED.retained_until) ELSE EXCLUDED.retained_until END,
-    unavailable_at = NULL
+    unavailable_at = NULL, wake_due = true
 WHERE (s.observed_at < EXCLUDED.observed_at AND (s.unavailable_at IS NULL OR s.unavailable_at < EXCLUDED.observed_at))
    OR (s.observed_at = EXCLUDED.observed_at AND s.unavailable_at IS NULL AND s.retained_until < EXCLUDED.retained_until)
 `
@@ -122,41 +233,45 @@ WHERE (s.observed_at < EXCLUDED.observed_at AND (s.unavailable_at IS NULL OR s.u
 type SaveSourceParams struct {
 	PieceCid      []byte
 	ProviderID    string
+	ProviderScope string
 	Reference     string
+	AccessMode    string
+	AccessScope   string
 	RetrievalUrl  string
 	ObservedAt    pgtype.Timestamptz
 	RetainedUntil pgtype.Timestamptz
 }
 
-func (q *Queries) SaveSource(ctx context.Context, arg SaveSourceParams) (int64, error) {
-	result, err := q.db.Exec(ctx, saveSource,
+func (q *Queries) SaveSource(ctx context.Context, arg SaveSourceParams) error {
+	_, err := q.db.Exec(ctx, saveSource,
 		arg.PieceCid,
 		arg.ProviderID,
+		arg.ProviderScope,
 		arg.Reference,
+		arg.AccessMode,
+		arg.AccessScope,
 		arg.RetrievalUrl,
 		arg.ObservedAt,
 		arg.RetainedUntil,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	return err
 }
 
-const updateInterest = `-- name: UpdateInterest :exec
-UPDATE storage_interests SET protect = $1
-WHERE admission_id = $2::text::uuid AND entry_index = $3::bigint::integer
+const sourceWakeKeysLocked = `-- name: SourceWakeKeysLocked :one
+SELECT NOT EXISTS (SELECT 1 FROM piece_work WHERE piece_cid = $1
+    AND required_profile <> ALL(coalesce($2::text[], '{}'::text[])))::boolean AS all_locked
 `
 
-type UpdateInterestParams struct {
-	Protect     bool
-	AdmissionID string
-	EntryIndex  int64
+type SourceWakeKeysLockedParams struct {
+	PieceCid         []byte
+	RequiredProfiles []string
 }
 
-func (q *Queries) UpdateInterest(ctx context.Context, arg UpdateInterestParams) error {
-	_, err := q.db.Exec(ctx, updateInterest, arg.Protect, arg.AdmissionID, arg.EntryIndex)
-	return err
+func (q *Queries) SourceWakeKeysLocked(ctx context.Context, arg SourceWakeKeysLockedParams) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, sourceWakeKeysLocked, arg.PieceCid, arg.RequiredProfiles)
+	var all_locked pgtype.Bool
+	err := row.Scan(&all_locked)
+	return all_locked, err
 }
 
 const verifyBinding = `-- name: VerifyBinding :one
@@ -185,24 +300,50 @@ func (q *Queries) VerifyBinding(ctx context.Context) (VerifyBindingRow, error) {
 	return i, err
 }
 
-const wakePiece = `-- name: WakePiece :exec
-UPDATE storage_pieces SET plan_after = LEAST(plan_after, statement_timestamp()) WHERE piece_cid = $1
+const wakeProtectionWork = `-- name: WakeProtectionWork :exec
+UPDATE piece_work SET plan_after = LEAST(plan_after, statement_timestamp())
+WHERE piece_cid = ANY($1::bytea[]) AND required_profile = $2
 `
 
-func (q *Queries) WakePiece(ctx context.Context, pieceCid []byte) error {
-	_, err := q.db.Exec(ctx, wakePiece, pieceCid)
+type WakeProtectionWorkParams struct {
+	PieceCids       [][]byte
+	RequiredProfile string
+}
+
+func (q *Queries) WakeProtectionWork(ctx context.Context, arg WakeProtectionWorkParams) error {
+	_, err := q.db.Exec(ctx, wakeProtectionWork, arg.PieceCids, arg.RequiredProfile)
+	return err
+}
+
+const wakeSourceProtection = `-- name: WakeSourceProtection :exec
+UPDATE piece_work SET plan_after = LEAST(plan_after, statement_timestamp())
+WHERE piece_cid = $1 AND required_profile = ANY($2::text[])
+`
+
+type WakeSourceProtectionParams struct {
+	PieceCid         []byte
+	RequiredProfiles []string
+}
+
+func (q *Queries) WakeSourceProtection(ctx context.Context, arg WakeSourceProtectionParams) error {
+	_, err := q.db.Exec(ctx, wakeSourceProtection, arg.PieceCid, arg.RequiredProfiles)
 	return err
 }
 
 const witnessRoutes = `-- name: WitnessRoutes :many
-WITH candidates AS (
-    SELECT s.retrieval_url, 0 AS priority, s.retained_until, s.observed_at FROM storage_staged_sources s
-    WHERE s.piece_cid = $2 AND s.unavailable_at IS NULL AND s.retained_until > statement_timestamp()
+WITH bindings AS (
+    SELECT t.id::text AS provider_id, t.scope::text AS provider_scope, t.base::text AS base
+    FROM ROWS FROM (unnest($2::text[]), unnest($3::text[]),
+        unnest($4::text[])) AS t(id, scope, base)
+), candidates AS (
+    SELECT s.retrieval_url, 0 AS priority, s.retained_until, s.observed_at
+    FROM storage_staged_sources s JOIN bindings b USING (provider_id, provider_scope)
+    WHERE s.piece_cid = $5 AND s.unavailable_at IS NULL AND s.retained_until > statement_timestamp()
+        AND s.access_mode = 'public' AND s.access_scope = ''
     UNION ALL
-    SELECT (($3::text[])[route.ordinal::integer] || '/' || $4::text)::text, 1, NULL::timestamptz, NULL::timestamptz
-    FROM storage_established_placements p
-    JOIN unnest($5::text[]) WITH ORDINALITY AS route(id, ordinal) ON route.id = p.provider_id
-    WHERE p.piece_cid = $2
+    SELECT (b.base || '/' || $6::text)::text, 1, NULL::timestamptz, NULL::timestamptz
+    FROM storage_established_placements p JOIN bindings b USING (provider_id, provider_scope)
+    WHERE p.piece_cid = $5 AND p.access_mode = 'public' AND p.access_scope = '' AND b.base <> ''
 ), distinct_routes AS (
     SELECT DISTINCT ON (retrieval_url) retrieval_url, priority, retained_until, observed_at FROM candidates
     ORDER BY retrieval_url, priority, retained_until DESC NULLS LAST, observed_at DESC NULLS LAST
@@ -213,19 +354,21 @@ ORDER BY priority, retained_until DESC NULLS LAST, observed_at DESC NULLS LAST, 
 
 type WitnessRoutesParams struct {
 	RouteLimit     int32
-	PieceCid       []byte
+	ProviderIds    []string
+	ProviderScopes []string
 	RouteBases     []string
+	PieceCid       []byte
 	PieceText      string
-	RouteProviders []string
 }
 
 func (q *Queries) WitnessRoutes(ctx context.Context, arg WitnessRoutesParams) ([]string, error) {
 	rows, err := q.db.Query(ctx, witnessRoutes,
 		arg.RouteLimit,
-		arg.PieceCid,
+		arg.ProviderIds,
+		arg.ProviderScopes,
 		arg.RouteBases,
+		arg.PieceCid,
 		arg.PieceText,
-		arg.RouteProviders,
 	)
 	if err != nil {
 		return nil, err

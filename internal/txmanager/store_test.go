@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
@@ -21,7 +22,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -45,9 +45,12 @@ func requireError(t *testing.T, got, want error) {
 
 func newTxStore(pool *pgxpool.Pool) *txmanager.Store {
 	return txmanager.NewStore(pool, txmanager.Wakes{
-		Client:  clientservice.WakeAdmissionOutcome,
-		Proving: proving.WakeProofOutcome,
+		Dataset: proving.WakeDataset,
 	})
+}
+
+func admissionsForTest(pool *pgxpool.Pool, work *txmanager.Store) *clientservice.Store {
+	return clientservice.NewStore(pool, work, storage.New(pool)).WithProofWorkRegister(proving.RegisterDataset)
 }
 
 var deployment = clientservice.Deployment{ChainID: 314159, FWSS: "0x" + strings.Repeat("a", 40)}
@@ -87,19 +90,23 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 			UploadID: upload.ID, PieceCID: upload.Constraints.PieceCID,
 			ProviderID: upload.ProviderID, ProviderScope: upload.ProviderScope,
 			RetrievalURL: "http://curio/public/" + upload.Constraints.PieceCID,
-			ObservedAt: observed, RetainedUntil: observed.Add(time.Hour),
+			ObservedAt:   observed, RetainedUntil: observed.Add(time.Hour),
 		}
 	}
 	first := source(uploads[0])
 	addNonce := uint256.FromUint64(nonce)
+	clientID := uint256.FromUint64(nonce + 1000)
+	createNonce := clientservice.NonceKey{ChainID: deployment.ChainID, Payer: "0x" + strings.Repeat("b", 40), Nonce: clientID}
 	return clientservice.Acceptance{
-		Client:          uploads[0].Client,
-		Payee:           "0x" + strings.Repeat("e", 40),
-		ClientDatasetID: uint256.FromUint64(54),
-		DatasetID:       new(uint64(21)),
+		Client:             uploads[0].Client,
+		FWSS:               deployment.FWSS,
+		Payee:              "0x" + strings.Repeat("e", 40),
+		ClientDatasetID:    clientID,
+		CreateNonce:        &createNonce,
+		RequiredProfile:    "standard",
+		MinimumSourceUntil: observed.Add(30 * time.Minute),
 		AddNonce: clientservice.NonceKey{
 			ChainID: deployment.ChainID,
-			FWSS:    deployment.FWSS,
 			Payer:   "0x" + strings.Repeat("b", 40),
 			Nonce:   addNonce,
 		},
@@ -115,21 +122,57 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 	}
 }
 
+type appendTarget struct {
+	clientID uint256.Int
+	pin      txmanager.AppendCreation
+	receipt  txmanager.Receipt
+}
+
+func seedAppendTarget(t *testing.T, ctx context.Context, pool *pgxpool.Pool, admissions *clientservice.Store, work *txmanager.Store,
+	uploads [2]clientservice.Upload, dataset uint64) appendTarget {
+	t.Helper()
+	input := acceptance(uploads, 800)
+	input.Entries = input.Entries[:1]
+	created := must(admissions.Accept(ctx, input))(t)
+	claim := must(work.ClaimDue(ctx, time.Minute))(t)
+	if claim.ID != created.ID {
+		t.Fatalf("claimed %s, expected creation %s", claim.ID, created.ID)
+	}
+	must(work.ReserveNonce(ctx, claim, 0))(t)
+	var requestID pgtype.UUID
+	requireError(t, pool.QueryRow(ctx, `SELECT transaction_request_id FROM client_admissions WHERE id = $1::text::uuid`,
+		created.ID).Scan(&requestID), nil)
+	pin := txmanager.AppendCreation{RequestID: requestID,
+		Block: evm.View{BlockNumber: 1, BlockHash: common.HexToHash("0x" + strings.Repeat("7", 64))}}
+	hash := "0x" + strings.Repeat("8", 64)
+	requireError(t, work.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
+		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
+	requireError(t, work.RecordReceipt(ctx, claim, receipt, time.Hour), nil)
+	return appendTarget{clientID: created.ClientDatasetID, pin: pin, receipt: receipt}
+}
+
+func (target appendTarget) acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acceptance {
+	input := acceptance(uploads, nonce)
+	input.CreateNonce, input.ClientDatasetID = nil, target.clientID
+	input.DatasetID, input.AppendCreation = target.receipt.DatasetID, &target.pin
+	return input
+}
+
 func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	pool := pools[0]
 	requireError(t, postgres.Migrate(ctx, pool), nil)
 	otherFWSS := "0x" + strings.Repeat("b", 40)
 	installDeployment(t, ctx, pool, deployment.FWSS)
-	installDeployment(t, ctx, pool, otherFWSS)
 	work := newTxStore(pool)
-	admissions := clientservice.NewStore(pool, work, storage.New(pool))
+	admissions := admissionsForTest(pool, work)
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	var orphan pgtype.UUID
 	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&orphan), nil)
 	enqueue := func(tx pgx.Tx, requestID, operation, wake pgtype.UUID, call txmanager.Call, fwss string) error {
 		retained, err := work.Enqueue(ctx, tx, requestID, txmanager.CallerClient, operation, wake, call, fwss,
-			int32(len(input.Entries)), input.DatasetID)
+			int32(len(input.Entries)), input.DatasetID, nil)
 		if err == nil && retained != requestID {
 			t.Errorf("enqueue returned request %s; want %s", retained, requestID)
 		}
@@ -142,10 +185,7 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return work.EnqueueProof(ctx, tx, orphan, orphan, input.Call, "0x"+strings.Repeat("c", 40), "proof")
 	})
-	var foreignKey *pgconn.PgError
-	if !errors.As(err, &foreignKey) || foreignKey.Code != "23503" {
-		t.Fatalf("enqueue to unregistered deployment = %v; want foreign-key violation", err)
-	}
+	requireError(t, err, txmanager.ErrInvalid)
 
 	accepted := must(admissions.Accept(ctx, input))(t)
 	var admissionID, requestID pgtype.UUID
@@ -158,10 +198,10 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 		chainID         int64
 		fwss            string
 	}{
-		{"request", orphan, admissionID, deployment.ChainID, deployment.FWSS},
+		{"request", orphan, accepted.DatasetRef, deployment.ChainID, deployment.FWSS},
 		{"wake", requestID, orphan, deployment.ChainID, deployment.FWSS},
-		{"chain", requestID, admissionID, deployment.ChainID + 1, deployment.FWSS},
-		{"deployment", requestID, admissionID, deployment.ChainID, otherFWSS},
+		{"chain", requestID, accepted.DatasetRef, deployment.ChainID + 1, deployment.FWSS},
+		{"deployment", requestID, accepted.DatasetRef, deployment.ChainID, otherFWSS},
 	} {
 		t.Run(invalid.name, func(t *testing.T) {
 			call := input.Call
@@ -171,20 +211,14 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 			}), txmanager.ErrInvalid)
 		})
 	}
-	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM client_admission_work WHERE admission_id = $1`, admissionID); err != nil {
-			return err
-		}
-		return enqueue(tx, requestID, admissionID, admissionID, input.Call, deployment.FWSS)
-	}), txmanager.ErrInvalid)
 
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return enqueue(tx, requestID, admissionID, admissionID, input.Call, deployment.FWSS)
+		return enqueue(tx, requestID, admissionID, accepted.DatasetRef, input.Call, deployment.FWSS)
 	}), nil)
 	changed := input.Call
 	changed.Data = []byte{5}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return enqueue(tx, requestID, admissionID, admissionID, changed, deployment.FWSS)
+		return enqueue(tx, requestID, admissionID, accepted.DatasetRef, changed, deployment.FWSS)
 	}), txmanager.ErrConflict)
 
 	scopes := must(work.RequiredScopes(ctx))(t)
@@ -195,15 +229,63 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	}
 }
 
+func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
+	otherChain := deployment.ChainID + 1
+	testdb.Deployments(t, ctx, pools[0], chainevidence.Deployment{
+		ChainID: otherChain, FWSS: common.HexToAddress(deployment.FWSS),
+		Verifier: common.HexToAddress("0x" + strings.Repeat("d", 40)),
+	})
+	batch := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	admission := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+	binding := txmanager.FWSSClaim{
+		ChainID: deployment.ChainID, Payer: "0x" + strings.Repeat("b", 40), Nonce: uint256.FromUint64(81),
+		Role: "add", AuthorizationDigest: bytes.Repeat([]byte{1}, 32),
+	}
+	claim := func(pool *pgxpool.Pool, owner string, id pgtype.UUID, binding txmanager.FWSSClaim) error {
+		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			return txmanager.ClaimFWSS(ctx, tx, owner, id, []txmanager.FWSSClaim{binding})
+		})
+	}
+	requireError(t, claim(pools[0], "storage", batch, binding), nil)
+	requireError(t, claim(pools[1], "storage", batch, binding), nil)
+	changed := binding
+	changed.AuthorizationDigest = bytes.Repeat([]byte{2}, 32)
+	requireError(t, claim(pools[1], "storage", batch, changed), txmanager.ErrConflict)
+
+	changed.Role = "create"
+	requireError(t, claim(pools[1], txmanager.CallerClient, admission, changed), txmanager.ErrConflict)
+	changed.ChainID = otherChain
+	requireError(t, claim(pools[1], txmanager.CallerClient, admission, changed), nil)
+
+	reader := newTxStore(pools[0])
+	for _, want := range []struct {
+		chainID int64
+		owner   string
+		id      pgtype.UUID
+	}{
+		{deployment.ChainID, "storage", batch},
+		{otherChain, txmanager.CallerClient, admission},
+	} {
+		owner, id, err := reader.FWSSOwner(ctx, want.chainID, binding.Payer, binding.Nonce)
+		requireError(t, err, nil)
+		if owner != want.owner || id != want.id {
+			t.Fatalf("chain %d nonce owner = %q/%s, want %q/%s", want.chainID, owner, id, want.owner, want.id)
+		}
+	}
+}
+
 func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
-	one, two := clientservice.NewStore(pools[0], workOne, storage.New(pools[0])), clientservice.NewStore(pools[1], workTwo, storage.New(pools[1]))
+	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	uploads := scopedUploads(t, ctx, one)
-	input := acceptance(uploads, 81)
-	input.DatasetID = new(uint64(math.MaxUint64))
+	target := seedAppendTarget(t, ctx, pools[0], one, workOne, uploads, math.MaxUint64)
+	input := target.acceptance(uploads, 81)
 	input.Call.GasLimit = math.MaxUint64
 	a := must(one.Accept(ctx, input))(t)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
@@ -245,7 +327,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workOne.SaveSigned(ctx, first, signed), txmanager.ErrLostClaim)
 	requireError(t, workTwo.SaveSigned(ctx, takeover, txmanager.SignedTx{Hash: signed.Hash, Raw: []byte{0xff}}), txmanager.ErrConflict)
 
-	b := must(one.Accept(ctx, acceptance(uploads, 82)))(t)
+	inputB := target.acceptance(uploads, 82)
+	b := must(one.Accept(ctx, inputB))(t)
 	second := must(workOne.ClaimDue(ctx, time.Minute))(t)
 	if second.ID != b.ID {
 		t.Fatalf("claim = %q, want independent work %q", second.ID, b.ID)
@@ -291,6 +374,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if status.Success != nil || !reflect.DeepEqual(status.DatasetID, a.DatasetID) || len(status.PieceIDs) != 0 {
 		t.Fatalf("status lost the append target or still includes the orphaned outcome: %+v", status)
 	}
+	creation := must(workTwo.ClaimDue(ctx, time.Minute))(t)
+	requireError(t, workTwo.RecordReceipt(ctx, creation, target.receipt, time.Hour), nil)
 	old = must(workTwo.ClaimDue(ctx, time.Minute))(t)
 	if old.ID != a.ID || old.Receipt != nil || old.State != string(clientservice.StateSubmitted) || !reflect.DeepEqual(old.Signed, &signed) {
 		t.Fatalf("orphaned outcome lost original replay identity: %+v", old)
@@ -302,7 +387,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	reincluded.BlockHash = "0x" + strings.Repeat("2", 64)
 	reincluded.BlockNumber++
 	requireError(t, workTwo.RecordReceipt(ctx, old, reincluded, time.Hour), nil)
-	c := must(two.Accept(ctx, acceptance(uploads, 83)))(t)
+	inputC := target.acceptance(uploads, 83)
+	c := must(two.Accept(ctx, inputC))(t)
 	third := must(workTwo.ClaimDue(ctx, time.Minute))(t)
 	if third.ID != c.ID {
 		t.Fatalf("claim = %q, want third admission %q", third.ID, c.ID)
@@ -337,12 +423,8 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	work := newTxStore(pools[0])
-	admissions := clientservice.NewStore(pools[0], work, storage.New(pools[0]))
+	admissions := admissionsForTest(pools[0], work)
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
-	input.DatasetID = nil
-	createNonce := input.AddNonce
-	createNonce.Nonce = input.ClientDatasetID
-	input.CreateNonce = &createNonce
 	op := must(admissions.Accept(ctx, input))(t)
 
 	claim := must(work.ClaimDue(ctx, time.Minute))(t)
@@ -362,9 +444,11 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 
 	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
 		DatasetID: new(uint64(0)), PieceIDs: []uint64{1, 2, 3}}
-	// A publisher missing the callback must leave both the live outcome and
-	// historical receipt unchanged, so the same claim can still publish.
-	withoutWake := txmanager.NewStore(pools[0], txmanager.Wakes{})
+	// A publisher that cannot wake its caller leaves both the live outcome
+	// and historical receipt unchanged, so the same claim can still publish.
+	withoutWake := txmanager.NewStore(pools[0], txmanager.Wakes{Dataset: func(context.Context, pgx.Tx, pgtype.UUID) error {
+		return txmanager.ErrInvalid
+	}})
 	unpublished := receipt
 	unpublished.BlockHash = "0x" + strings.Repeat("3", 64)
 	requireError(t, withoutWake.RecordReceipt(ctx, claim, unpublished, 0), txmanager.ErrInvalid)

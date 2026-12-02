@@ -33,7 +33,6 @@ type Config struct {
 }
 
 type Signer interface {
-	SignCreateDataSet(context.Context, signerwire.CreateDataSet) ([]byte, error)
 	SignAddPieces(context.Context, signerwire.AddPieces) ([]byte, error)
 }
 
@@ -82,24 +81,16 @@ func (c *Client) Close() {
 	c.chain.Close()
 }
 
-type Kind string
-
-const (
-	Create Kind = "create"
-	Add    Kind = "add"
-)
-
-// Operation freezes the exact provider request and its expected status
+// Operation freezes the exact AddPieces request and its expected status
 // identity. Persist it before allowing the request to escape.
 type Operation struct {
-	Kind                              Kind
 	DataSetID, ClientDataSetID, Nonce uint64
 	PieceCount                        int
 	Body                              []byte
 }
 
 // Inclusion is a successful Curio outcome with a canonical block reference.
-// Only dataset creation requires additional confirmation depth.
+// A registered dataset's creation also has the required confirmation depth.
 type Inclusion struct {
 	TxHash, BlockHash          common.Hash
 	BlockNumber                uint64
@@ -114,40 +105,19 @@ type Observation struct {
 	Orphaned  bool // The previously accepted outcome is no longer valid.
 }
 
-func (i *Inclusion) isCreation() bool {
-	return i != nil && i.Success && i.DataSetID != 0 && i.ClientDataSetID != 0 &&
-		len(i.PieceIDs) == 0 && i.BlockHash != (common.Hash{})
+func (i *Inclusion) isRegisteredCreation() bool {
+	return i != nil && i.Success && i.Finalized && i.DataSetID != 0 && i.ClientDataSetID != 0 &&
+		len(i.PieceIDs) == 0 && i.TxHash != (common.Hash{}) && i.BlockHash != (common.Hash{})
 }
 
 var ErrDatasetNotReady = errors.New("backend dataset creation is not confirmed, canonical, and finalized")
 
-func (c *Client) PrepareCreate(ctx context.Context, nonce uint64) (Operation, error) {
-	if nonce == 0 {
-		return Operation{}, errors.New("backend create nonce must not be zero")
-	}
-	id := uintBig(nonce)
-	sig, err := c.signer.SignCreateDataSet(ctx, signerwire.CreateDataSet{
-		Payer: c.cfg.Payer, Payee: c.cfg.Payee, ClientDataSetID: (*hexutil.Big)(id),
-	})
-	if err != nil {
-		return Operation{}, fmt.Errorf("sign backend create authorization: %w", err)
-	}
-	extra, err := contractevents.FWSSCreate.Pack(c.cfg.Payer, id, []string(nil), []string(nil), sig)
-	if err != nil {
-		return Operation{}, err
-	}
-	body, err := json.Marshal(struct {
-		RecordKeeper string `json:"recordKeeper"`
-		ExtraData    string `json:"extraData"`
-	}{c.cfg.FWSS.Hex(), hexutil.Encode(extra)})
-	if err != nil {
-		return Operation{}, err
-	}
-	return Operation{Kind: Create, ClientDataSetID: nonce, Nonce: nonce, Body: body}, nil
-}
+// ErrDatasetCreationLost identifies positive evidence that the registered
+// creation was orphaned or the dataset no longer exists on chain.
+var ErrDatasetCreationLost = errors.New("registered backend dataset creation is no longer applicable")
 
 func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint64, pieceCIDs []string) (Operation, error) {
-	if !dataset.isCreation() {
+	if !dataset.isRegisteredCreation() {
 		return Operation{}, ErrDatasetNotReady
 	}
 	if nonce == 0 || nonce == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {
@@ -196,7 +166,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	if err != nil {
 		return Operation{}, err
 	}
-	return Operation{Kind: Add, DataSetID: dataset.DataSetID, ClientDataSetID: dataset.ClientDataSetID, Nonce: nonce,
+	return Operation{DataSetID: dataset.DataSetID, ClientDataSetID: dataset.ClientDataSetID, Nonce: nonce,
 		PieceCount: len(pieceCIDs), Body: body}, nil
 }
 

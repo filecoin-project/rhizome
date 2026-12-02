@@ -1,17 +1,12 @@
 -- name: InsertChainNetwork :exec
-INSERT INTO chain_networks (chain_id, verifier, filecoin_pay)
-VALUES ($1, $2, $3)
-ON CONFLICT DO NOTHING;
+INSERT INTO chain_networks (chain_id, fwss, verifier, filecoin_pay)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (chain_id) DO NOTHING;
 
--- name: InsertChainDeployment :exec
-INSERT INTO chain_deployments (chain_id, fwss)
-VALUES ($1, $2)
-ON CONFLICT DO NOTHING;
-
--- name: DeploymentMatches :one
-SELECT n.verifier = sqlc.arg(verifier) AND n.filecoin_pay = sqlc.arg(filecoin_pay) AS matches
-FROM chain_networks n JOIN chain_deployments d USING (chain_id)
-WHERE n.chain_id = sqlc.arg(chain_id) AND d.fwss = sqlc.arg(fwss);
+-- name: MatchDeployment :one
+SELECT chain_id FROM chain_networks
+WHERE chain_id = sqlc.arg(chain_id) AND fwss = sqlc.arg(fwss)
+    AND verifier = sqlc.arg(verifier) AND filecoin_pay = sqlc.arg(filecoin_pay);
 
 -- name: EnsureBasis :exec
 INSERT INTO chain_reconciliation_basis (chain_id)

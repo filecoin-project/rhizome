@@ -15,9 +15,10 @@ import (
 )
 
 type Block struct {
-	Hash         common.Hash    `json:"hash"`
+	Hash         common.Hash     `json:"hash"`
+	ParentHash   common.Hash     `json:"parentHash"`
 	Number       *hexutil.Uint64 `json:"number"`
-	Transactions []common.Hash  `json:"transactions"`
+	Transactions []common.Hash   `json:"transactions"`
 }
 
 func ReadBlock(ctx context.Context, client *rpc.Client, selector any) (*Block, error) {

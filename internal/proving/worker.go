@@ -31,8 +31,6 @@ type Worker struct {
 	scope          string
 	obs            *telemetry.Instruments
 	logger         *slog.Logger
-
-	datasetCursor uint64
 }
 
 func NewWorker(saved *Store, admission *clientservice.Store, witnessSources func(context.Context, string) ([]string, error),
@@ -58,12 +56,7 @@ func (w *Worker) Run(claims, drained context.Context) {
 		case <-tick.C:
 		}
 		ctx, cancel := context.WithTimeout(claims, time.Second)
-		if err := w.discoverDataset(ctx); err != nil && claims.Err() == nil {
-			w.logger.Debug("proving dataset discovery pending", "error_type", errorType(err))
-		}
-		cancel()
-		ctx, cancel = context.WithTimeout(claims, time.Second)
-		lease, err := w.saved.Claim(ctx, w.scope, 12*time.Second)
+		lease, err := w.saved.Claim(ctx, w.chainCfg.ChainID, 12*time.Second)
 		cancel()
 		if errors.Is(err, ErrNotFound) {
 			continue

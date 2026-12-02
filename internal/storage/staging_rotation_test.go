@@ -19,6 +19,7 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBackendTest(t)
+			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -26,7 +27,7 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 			f.progress([]string{"A"}, nil)
 			f.exec(`UPDATE storage_staged_sources SET observed_at = statement_timestamp() - interval '2 hours',
 				retained_until = statement_timestamp() - interval '1 hour'`)
-			f.exec(`UPDATE storage_pieces SET plan_after = statement_timestamp()`)
+			f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
 
 			destination := &protectionSP{id: "B", pulls: make(map[string]PullRequest)}
 			worker := func(store *Store, base, scope string) *Worker {
@@ -107,6 +108,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := newBackendTest(t)
+			registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "B", "scope-b", 22)
 			batch := f.newBatch()
 			for range 3 {
 				f.advance(f.first, batch)
@@ -116,11 +118,9 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			f.exec(`UPDATE storage_staged_sources SET unavailable_at = statement_timestamp()`)
 			now := time.Now()
 			if err := f.first.store.begin(f.ctx, func(tx pgx.Tx) error {
-				if err := f.first.store.LockPieces(f.ctx, tx, []string{f.piece}); err != nil {
-					return err
-				}
 				return f.first.store.RecordStagedSources(f.ctx, tx, []StagedSource{{
-					PieceCID: f.piece, ProviderID: "B", RetrievalURL: "https://b.test/piece/" + f.piece,
+					PieceCID: f.piece, ProviderID: "B", ProviderScope: "scope-b", AccessMode: PublicSource,
+					RetrievalURL: "https://b.test/piece/" + f.piece,
 					ObservedAt: now.Add(-2 * time.Hour), RetainedUntil: now.Add(-time.Hour),
 				}})
 			}); err != nil {
@@ -179,6 +179,15 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			}
 			if err := first.advanceRefresh(f.ctx, f.claim(refresh)); err != nil {
 				t.Fatal(err)
+			}
+			for {
+				woke, err := first.wakeOneSource(f.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !woke {
+					break
+				}
 			}
 			plan(first)
 			var local bool

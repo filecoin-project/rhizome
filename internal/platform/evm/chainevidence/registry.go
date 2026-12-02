@@ -10,36 +10,34 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Deployment names the immutable network and contract scope of an operation.
+// Deployment is the immutable contract binding for a chain.
 type Deployment struct {
 	ChainID                     int64
 	Verifier, FilecoinPay, FWSS common.Address
 }
 
-// InstallDeployment is called only by explicit database provisioning. The
-// chain ID cannot be rebound to a different network contract.
+// InstallDeployment is called only by explicit database provisioning. An
+// existing chain must use exactly the same contract binding.
 func InstallDeployment(ctx context.Context, tx pgx.Tx, d Deployment) error {
-	q := chainsql.New(tx)
-	if err := q.InsertChainNetwork(ctx, chainsql.InsertChainNetworkParams{
-		ChainID: d.ChainID, Verifier: addressKey(d.Verifier), FilecoinPay: addressKey(d.FilecoinPay),
-	}); err != nil {
-		return err
-	}
-	if err := q.InsertChainDeployment(ctx, chainsql.InsertChainDeploymentParams{
+	if err := chainsql.New(tx).InsertChainNetwork(ctx, chainsql.InsertChainNetworkParams{
 		ChainID: d.ChainID, Fwss: addressKey(d.FWSS),
+		Verifier: addressKey(d.Verifier), FilecoinPay: addressKey(d.FilecoinPay),
 	}); err != nil {
 		return err
 	}
-	return VerifyDeployment(ctx, tx, d)
+	if err := VerifyDeployment(ctx, tx, d); err != nil {
+		return err
+	}
+	return EnsureBasis(ctx, tx, d.ChainID)
 }
 
 func VerifyDeployment(ctx context.Context, db chainsql.DBTX, d Deployment) error {
-	match, err := chainsql.New(db).DeploymentMatches(ctx, chainsql.DeploymentMatchesParams{
+	_, err := chainsql.New(db).MatchDeployment(ctx, chainsql.MatchDeploymentParams{
 		ChainID: d.ChainID, Fwss: addressKey(d.FWSS),
 		Verifier: addressKey(d.Verifier), FilecoinPay: addressKey(d.FilecoinPay),
 	})
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !match.Bool {
-		return errors.New("configured deployment does not match the database network identity")
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("configured deployment does not match the database chain binding")
 	}
 	return err
 }

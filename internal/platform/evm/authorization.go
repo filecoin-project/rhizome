@@ -11,6 +11,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
@@ -34,6 +35,8 @@ type Authorization struct {
 	Value           uint256.Int
 	Binding         []byte
 	View            View
+	RequiredProfile string
+	Append          *AppendBinding
 }
 
 type addPayload struct {
@@ -72,9 +75,10 @@ func (req Request) ExtractAddNonce() (uint256.Int, error) {
 
 // VerifyAuthorizationAgainstChain checks an EOA-backed request against a pinned
 // chain view and resolves the inputs needed for preflight. It neither simulates
-// nor submits the call.
-func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request) (Authorization, error) {
-	if req.DataSetID != nil && *req.DataSetID == 0 {
+// nor submits the call. For append, lookup supplies the managed creation
+// applicable to the pinned view and client-chosen ID resolved on chain.
+func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request, lookup CreationLookup) (Authorization, error) {
+	if req.DataSetID != nil && (*req.DataSetID == 0 || lookup == nil) {
 		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
 	}
 	view, err := a.latestView(ctx)
@@ -83,31 +87,11 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 	}
 	var clientID *uint256.Int
 	if req.DataSetID != nil {
-		setID := new(big.Int).SetUint64(*req.DataSetID)
-		listener, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
-			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(setID)}, contractevents.PDP.UnpackGetDataSetListener)
-		if err != nil {
-			if dataSetNotLive(err) {
-				return Authorization{}, fmt.Errorf("%w: append dataset is not live", ErrInvalidRequest)
-			}
-			return Authorization{}, err
-		}
-		if listener != a.cfg.FWSS {
-			return Authorization{}, fmt.Errorf("%w: dataset listener is not the configured FWSS", ErrInvalidRequest)
-		}
-		info, err := chainevidence.ReadContract(ctx, a.client.Client(), view.BlockHash,
-			chainevidence.ReadCall{From: a.cfg.Sender, To: a.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(setID)}, contractevents.FWSS.UnpackGetDataSet)
+		id, err := a.readAppendDataset(ctx, view, *req.DataSetID, req.Payer)
 		if err != nil {
 			return Authorization{}, err
 		}
-		if !matchesUint64(info.DataSetId, *req.DataSetID) || info.PdpRailId.Sign() == 0 || info.Payer != req.Payer || info.Payee != a.cfg.Payee {
-			return Authorization{}, fmt.Errorf("%w: dataset does not belong to this payer and provider route", ErrInvalidRequest)
-		}
-		resolved, ok := uint256.FromBig(info.ClientDataSetId)
-		if !ok {
-			return Authorization{}, fmt.Errorf("invalid FWSS client dataset ID")
-		}
-		clientID = &resolved
+		clientID = &id
 	}
 
 	auth, err := a.VerifySignedRequest(req, clientID)
@@ -125,6 +109,12 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 			return Authorization{}, fmt.Errorf("invalid verifier cleanup deposit")
 		}
 		auth.Value = value
+	} else {
+		creation, profile, err := a.resolveAppendCreation(ctx, view, *req.DataSetID, req.Payer, *clientID, lookup)
+		if err != nil {
+			return Authorization{}, err
+		}
+		auth.RequiredProfile, auth.Append = profile, &creation
 	}
 	auth.View = view
 	return auth, nil
@@ -166,6 +156,10 @@ func (a *Adapter) VerifySignedRequest(req Request, clientDataSetID *uint256.Int)
 		}
 		if !a.verify(req.Payer, createHash, created.signature) {
 			return Authorization{}, fmt.Errorf("%w: create signature does not authorize this payer, payee and creation payload", ErrInvalidRequest)
+		}
+		auth.RequiredProfile, err = placementprofile.FromDatasetMetadata(created.keys)
+		if err != nil {
+			return Authorization{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
 		auth.ClientDataSetID = created.clientID
 		auth.CreateNonce = new(created.clientID)

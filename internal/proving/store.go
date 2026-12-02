@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/proving/internal/proofsql"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
@@ -28,46 +29,20 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 type Lease struct {
-	Dataset    uint64
-	id         pgtype.UUID
+	datasetID  pgtype.UUID
+	chainID    int64
 	generation int64
 }
 
-// RegisterDataset creates a durable wake key once; discovery does not reschedule
-// an existing claim. Receipt publishers only wake a registered dataset.
-func (s *Store) RegisterDataset(ctx context.Context, scope string, chainID int64, fwss string, dataset uint64) error {
-	return s.queries.RegisterDataset(ctx, proofsql.RegisterDatasetParams{Scope: scope, ChainID: chainID, Fwss: fwss, Dataset: dataset})
-}
-
-// Deployment identifies a retained client-facing proof namespace.
-type Deployment struct {
-	ChainID     int64
-	FWSS, Scope string
-}
-
-// RequiredDeployments includes scopes that may still have retained actions or
-// leased work, even when their datasets no longer have live memberships.
-func (s *Store) RequiredDeployments(ctx context.Context) ([]Deployment, error) {
-	rows, err := s.queries.RequiredDeployments(ctx)
-	if err != nil {
-		return nil, err
-	}
-	deployments := make([]Deployment, len(rows))
-	for i, row := range rows {
-		deployments[i] = Deployment{ChainID: row.ChainID, FWSS: row.Fwss, Scope: row.Scope}
-	}
-	return deployments, nil
-}
-
-func (s *Store) Claim(ctx context.Context, scope string, ttl time.Duration) (Lease, error) {
-	row, err := s.queries.ClaimDataset(ctx, proofsql.ClaimDatasetParams{Scope: scope, LeaseUs: ttl.Microseconds()})
+func (s *Store) Claim(ctx context.Context, chainID int64, ttl time.Duration) (Lease, error) {
+	row, err := s.queries.ClaimDataset(ctx, proofsql.ClaimDatasetParams{ChainID: chainID, LeaseUs: ttl.Microseconds()})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, ErrNotFound
 	}
 	if err != nil {
 		return Lease{}, err
 	}
-	return Lease{Dataset: row.Dataset, id: row.ID, generation: row.Generation}, nil
+	return Lease{datasetID: row.DatasetID, chainID: chainID, generation: row.Generation}, nil
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -75,7 +50,7 @@ func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 }
 
 func fence(ctx context.Context, q *proofsql.Queries, c Lease) error {
-	live, err := q.FenceDataset(ctx, proofsql.FenceDatasetParams{ID: c.id, Generation: c.generation})
+	live, err := q.FenceDataset(ctx, proofsql.FenceDatasetParams{DatasetID: c.datasetID, Generation: c.generation})
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
 		return ErrLostLease
 	}
@@ -85,7 +60,7 @@ func fence(ctx context.Context, q *proofsql.Queries, c Lease) error {
 const waitForWake = -time.Microsecond
 
 func finish(ctx context.Context, q *proofsql.Queries, c Lease, next time.Duration) error {
-	return q.FinishDataset(ctx, proofsql.FinishDatasetParams{ID: c.id, DelayUs: next.Microseconds()})
+	return q.FinishDataset(ctx, proofsql.FinishDatasetParams{DatasetID: c.datasetID, DelayUs: next.Microseconds()})
 }
 
 func (s *Store) Finish(ctx context.Context, c Lease, next time.Duration) error {
@@ -101,20 +76,25 @@ func (s *Store) Finish(ctx context.Context, c Lease, next time.Duration) error {
 // ReconcileOutcome returns permission to plan only when there is no applied
 // change to consume and no outstanding action. It otherwise finishes the claim
 // together with the application or waits for the executor's next durable wake.
-func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanager.Store, chainID int64) (bool, error) {
+func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanager.Store) (bool, error) {
 	var plan bool
 	err := s.begin(ctx, func(tx pgx.Tx) error {
-		basis, err := requests.LockBasis(ctx, tx, chainID)
+		basis, err := requests.LockBasis(ctx, tx, c.chainID)
 		if err != nil {
 			return err
 		}
 		q := s.queries.WithTx(tx)
-		if _, err := q.LockDataset(ctx, c.id); err != nil {
+		if _, err := q.LockDataset(ctx, c.datasetID); err != nil {
 			return err
 		}
-		actionID, err := q.NextOutcomeHint(ctx, c.id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			pending, err := q.HasOutstandingAction(ctx, c.id)
+		// Discover application work without a request lock. Publication takes
+		// the request then the work row, never the Client dataset or action.
+		due, err := requests.DueApplications(ctx, tx, txmanager.CallerProving, c.datasetID)
+		if err != nil {
+			return err
+		}
+		if len(due) == 0 {
+			pending, err := q.HasOutstandingAction(ctx, c.datasetID)
 			if err != nil {
 				return err
 			}
@@ -127,30 +107,30 @@ func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanag
 			}
 			return finish(ctx, q, c, waitForWake)
 		}
+		actionID := due[0]
+		if _, err := q.LockAction(ctx, proofsql.LockActionParams{ID: actionID, DatasetID: c.datasetID}); err != nil {
+			return err
+		}
+		consumed, err := requests.ConsumeApplication(ctx, tx, actionID)
 		if err != nil {
 			return err
 		}
-		outcome, err := requests.ReadOutcome(ctx, tx, actionID, basis)
-		if err != nil {
-			return err
-		}
-		if outcome.RevalidationRequired {
-			if err := fence(ctx, q, c); err != nil {
+		if consumed {
+			outcome, err := requests.ReadOutcome(ctx, tx, actionID, basis)
+			if err != nil {
 				return err
 			}
-			return finish(ctx, q, c, waitForWake)
+			// Restored applicability is published independently, including
+			// when the revision has not changed. Leave the action untouched
+			// until the executor can identify a current outcome.
+			if !outcome.RevalidationRequired {
+				if err := q.ApplyOutcome(ctx, proofsql.ApplyOutcomeParams{ID: actionID, Revision: outcome.Revision,
+					Resolved: outcome.Stopped || outcome.Receipt != nil}); err != nil {
+					return err
+				}
+			}
 		}
-		if err := q.ApplyOutcome(ctx, proofsql.ApplyOutcomeParams{ID: actionID, Revision: outcome.Revision,
-			Resolved: outcome.Stopped || outcome.Receipt != nil,
-			Success:  !outcome.Canceled && outcome.Receipt != nil && outcome.Receipt.Success}); err != nil {
-			return err
-		}
-		// Publication holds the request and locks work before it adds its
-		// hint. Holding these in the same order makes consuming it exact.
 		if err := fence(ctx, q, c); err != nil {
-			return err
-		}
-		if err := q.RemoveOutcomeHint(ctx, proofsql.RemoveOutcomeHintParams{DatasetID: c.id, ActionID: actionID}); err != nil {
 			return err
 		}
 		return finish(ctx, q, c, 0)
@@ -159,9 +139,9 @@ func (s *Store) ReconcileOutcome(ctx context.Context, c Lease, requests *txmanag
 }
 
 type savedAction struct {
-	Key      string
-	Expected []byte
-	Dataset  uint64
+	Key         string
+	Expected    []byte
+	Incarnation clientservice.DatasetIncarnation
 }
 
 func (s *Store) GetAction(ctx context.Context, scope string, id pgtype.UUID) (savedAction, error) {
@@ -169,15 +149,18 @@ func (s *Store) GetAction(ctx context.Context, scope string, id pgtype.UUID) (sa
 	if err != nil {
 		return savedAction{}, err
 	}
-	return savedAction{Key: row.SemanticKey, Expected: row.Expected, Dataset: row.Dataset}, nil
+	return savedAction{Key: row.SemanticKey, Expected: row.Expected, Incarnation: clientservice.DatasetIncarnation{
+		DatasetID: row.DatasetID, VerifierDatasetID: row.VerifierDatasetID, CreationInclusionRevision: row.CreationInclusionRevision,
+		CreationBlock: row.CreationBlockNumber, CreationHash: row.CreationBlockHash, CreationTx: row.CreationTxHash,
+	}}, nil
 }
 
 // EnqueueAction installs an exact action, its executor request and its wake
 // key in one fenced commit, after revalidating the pre-I/O branch and local slot.
-func (s *Store) EnqueueAction(ctx context.Context, c Lease, requests *txmanager.Store, observed txmanager.Basis,
-	key string, expected []byte, isProof bool, call txmanager.Call) error {
+func (s *Store) EnqueueAction(ctx context.Context, c Lease, admission *clientservice.Store, requests *txmanager.Store,
+	observed txmanager.Basis, incarnation clientservice.DatasetIncarnation, fwss, scope, key string, expected []byte, isProof bool, call txmanager.Call) error {
 	return s.begin(ctx, func(tx pgx.Tx) error {
-		basis, err := requests.LockBasis(ctx, tx, call.ChainID)
+		basis, err := requests.LockBasis(ctx, tx, c.chainID)
 		if err != nil {
 			return err
 		}
@@ -185,54 +168,47 @@ func (s *Store) EnqueueAction(ctx context.Context, c Lease, requests *txmanager.
 			return ErrDatasetChanged
 		}
 		q := s.queries.WithTx(tx)
-		dataset, err := q.LockDataset(ctx, c.id)
+		current, err := admission.LockCurrentDataset(ctx, tx, c.chainID, c.datasetID)
+		if errors.Is(err, clientservice.ErrNotFound) || (err == nil && current != incarnation) {
+			return ErrDatasetChanged
+		}
 		if err != nil {
 			return err
 		}
-		pending, err := q.HasOutstandingAction(ctx, c.id)
+		pending, err := q.HasOutstandingAction(ctx, c.datasetID)
 		if err != nil {
 			return err
 		}
 		if pending {
 			return ErrDatasetChanged
 		}
-		id, err := q.InsertAction(ctx, proofsql.InsertActionParams{DatasetID: c.id, SemanticKey: key, Expected: expected, IsProof: isProof})
+		id, err := q.InsertAction(ctx, proofsql.InsertActionParams{
+			DatasetID: c.datasetID, ChainID: c.chainID, SemanticKey: key, Expected: expected, IsProof: isProof,
+			VerifierDatasetID: incarnation.VerifierDatasetID, CreationInclusionRevision: incarnation.CreationInclusionRevision,
+			CreationBlockNumber: incarnation.CreationBlock, CreationBlockHash: incarnation.CreationHash, CreationTxHash: incarnation.CreationTx,
+		})
 		if err != nil {
 			return err
 		}
-		if err := requests.EnqueueProof(ctx, tx, id, c.id, call, dataset.Fwss, dataset.Scope); err != nil {
+		if err := requests.EnqueueProof(ctx, tx, id, c.datasetID, call, fwss, scope); err != nil {
 			return err
 		}
 		if err := fence(ctx, q, c); err != nil {
 			return err
 		}
-		// A request may have published a reorg revision since planning began.
-		// No producer can add a hint while the work row is held.
-		hinted, err := q.HasOutcomeHint(ctx, c.id)
+		// Reject a plan if an older request published an outcome before we
+		// took the work lock. This lookup must not lock those requests.
+		due, err := requests.DueApplications(ctx, tx, txmanager.CallerProving, c.datasetID)
 		if err != nil {
 			return err
 		}
-		if hinted {
+		if len(due) != 0 {
 			return ErrDatasetChanged
 		}
 		return finish(ctx, q, c, waitForWake)
 	})
 }
 
-type AppliedProof struct {
-	RequestID pgtype.UUID
-	Dataset   uint64
-	Revision  int64
-}
-
-func (s *Store) LatestAppliedProofs(ctx context.Context, scope string) ([]AppliedProof, error) {
-	rows, err := s.queries.LatestAppliedProofs(ctx, scope)
-	if err != nil {
-		return nil, err
-	}
-	proofs := make([]AppliedProof, len(rows))
-	for i, row := range rows {
-		proofs[i] = AppliedProof{RequestID: row.ID, Dataset: row.Dataset, Revision: row.AppliedRevision}
-	}
-	return proofs, nil
+func (s *Store) latestApplicableProofs(ctx context.Context, chainID int64, scope string) ([]proofsql.LatestApplicableProofsRow, error) {
+	return s.queries.LatestApplicableProofs(ctx, proofsql.LatestApplicableProofsParams{ChainID: chainID, Scope: scope})
 }

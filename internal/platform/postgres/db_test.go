@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -23,7 +24,7 @@ func TestBaselineInstall(t *testing.T) {
 	}
 
 	// Force a DDL failure after the admission tables have been created.
-	if _, err := first.Exec(ctx, `CREATE TABLE fulfillment_actions ()`); err != nil {
+	if _, err := first.Exec(ctx, `CREATE TABLE proof_actions ()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := Migrate(ctx, first); err == nil {
@@ -32,7 +33,7 @@ func TestBaselineInstall(t *testing.T) {
 	if err := Ready(ctx, second); !errors.Is(err, errNotInstalled) {
 		t.Fatalf("readiness after failed installation: %v", err)
 	}
-	if _, err := first.Exec(ctx, `DROP TABLE fulfillment_actions`); err != nil {
+	if _, err := first.Exec(ctx, `DROP TABLE proof_actions`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -123,9 +124,6 @@ func TestReceiptOutcomeIDs(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO senders (chain_id, sender) VALUES (1, 'sender')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO chain_reconciliation_basis (chain_id) VALUES (1)`); err != nil {
-		t.Fatal(err)
-	}
 	var requestID pgtype.UUID
 	err := pool.QueryRow(ctx, `INSERT INTO tx_requests (
 		id, caller_module, caller_operation_id, wake_key,
@@ -183,21 +181,91 @@ func TestDeploymentRegistryIsImmutable(t *testing.T) {
 	}
 	d := chainevidence.Deployment{ChainID: 314, Verifier: common.HexToAddress("0x1"),
 		FilecoinPay: common.HexToAddress("0x2"), FWSS: common.HexToAddress("0x3")}
-	replacement := d
-	replacement.FWSS = common.HexToAddress("0x4")
-	testdb.Deployments(t, ctx, pool, d, replacement)
-	conflict := replacement
-	conflict.Verifier = common.HexToAddress("0x5")
-	err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		return chainevidence.InstallDeployment(ctx, tx, conflict)
-	})
-	if err == nil {
-		t.Fatal("allowed a different verifier for an existing chain")
+	testdb.Deployments(t, ctx, pool, d, d)
+
+	for _, tc := range []struct {
+		name   string
+		change func(*chainevidence.Deployment)
+	}{
+		{"fwss", func(d *chainevidence.Deployment) { d.FWSS = common.HexToAddress("0x4") }},
+		{"verifier", func(d *chainevidence.Deployment) { d.Verifier = common.HexToAddress("0x4") }},
+		{"filecoin_pay", func(d *chainevidence.Deployment) { d.FilecoinPay = common.HexToAddress("0x4") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conflict := d
+			tc.change(&conflict)
+			if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				return chainevidence.InstallDeployment(ctx, tx, conflict)
+			}); err == nil {
+				t.Fatal("installed a conflicting binding for a registered chain")
+			}
+			if err := chainevidence.VerifyDeployment(ctx, pool, conflict); err == nil {
+				t.Fatal("verified a conflicting binding for a registered chain")
+			}
+		})
 	}
-	if _, err := pool.Exec(ctx, `UPDATE chain_networks SET verifier = 'changed' WHERE chain_id = 314`); err == nil {
-		t.Fatal("allowed a network binding to be changed")
+	for _, query := range []string{
+		`UPDATE chain_networks SET fwss = 'changed' WHERE chain_id = 314`,
+		`DELETE FROM chain_networks WHERE chain_id = 314`,
+	} {
+		_, err := pool.Exec(ctx, query)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "P0001" {
+			t.Fatalf("%s: want immutable binding error, got %v", query, err)
+		}
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM chain_deployments WHERE chain_id = 314`); err == nil {
-		t.Fatal("allowed a deployment binding to be deleted")
+	if err := chainevidence.VerifyDeployment(ctx, pool, d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackendBindingIsPinned(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	pool := pools[0]
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	d := chainevidence.Deployment{ChainID: 314, FWSS: common.HexToAddress("0x1"),
+		Verifier: common.HexToAddress("0x2"), FilecoinPay: common.HexToAddress("0x3")}
+	otherChain := d
+	otherChain.ChainID++
+	testdb.Deployments(t, ctx, pool, d, otherChain)
+	binding := storage.Binding{ChainID: d.ChainID, FWSS: d.FWSS.Hex(), Verifier: d.Verifier.Hex(),
+		FilecoinPay: d.FilecoinPay.Hex(), Payer: common.HexToAddress("0x4").Hex()}
+	writer, reader := storage.New(pool), storage.New(pools[1])
+	install := func(b storage.Binding) error {
+		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return writer.InstallBinding(ctx, tx, b) })
+	}
+
+	wrongContracts := binding
+	wrongContracts.FWSS = wrongContracts.Verifier
+	var fkErr *pgconn.PgError
+	if err := install(wrongContracts); !errors.As(err, &fkErr) || fkErr.Code != "23503" {
+		t.Fatalf("want foreign key violation for backend contracts outside the chain pin, got %v", err)
+	}
+	if err := install(binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := install(binding); err != nil {
+		t.Fatalf("reinstalling the same backend binding: %v", err)
+	}
+	wrongPayer, wrongChain := binding, binding
+	wrongPayer.Payer = common.HexToAddress("0x5").Hex()
+	wrongChain.ChainID = otherChain.ChainID
+	for _, conflict := range []storage.Binding{wrongPayer, wrongChain} {
+		if err := install(conflict); err == nil {
+			t.Fatalf("reinstalled a conflicting backend binding: %+v", conflict)
+		}
+		if err := reader.VerifyBinding(ctx, conflict); err == nil {
+			t.Fatalf("verified a conflicting backend binding: %+v", conflict)
+		}
+	}
+	_, err := pool.Exec(ctx, `UPDATE storage_backend_binding SET payer = $1 WHERE singleton`, wrongPayer.Payer)
+	var immutableErr *pgconn.PgError
+	if !errors.As(err, &immutableErr) || immutableErr.Code != "P0001" {
+		t.Fatalf("want immutable backend binding error, got %v", err)
+	}
+	if err := reader.VerifyBinding(ctx, binding); err != nil {
+		t.Fatal(err)
 	}
 }

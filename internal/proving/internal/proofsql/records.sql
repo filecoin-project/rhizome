@@ -1,83 +1,76 @@
 -- name: RegisterDataset :exec
-WITH dataset AS (
-    INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
-    VALUES (sqlc.arg(scope), sqlc.arg(chain_id)::bigint, sqlc.arg(fwss)::text, sqlc.arg(dataset)::numeric)
-    ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
-)
-INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset;
+INSERT INTO proof_dataset_work (dataset_id, chain_id) VALUES ($1, $2)
+ON CONFLICT (dataset_id) DO NOTHING;
 
 -- name: ClaimDataset :one
 WITH due AS (
-    SELECT w.id FROM fulfillment_dataset_work w
-    WHERE w.scope = sqlc.arg(scope) AND w.claim_at <= statement_timestamp()
-    ORDER BY w.claim_at, w.id LIMIT 1 FOR UPDATE SKIP LOCKED
-), claimed AS (
-    UPDATE fulfillment_dataset_work AS w SET generation = w.generation + 1,
-        lease_until = clock_timestamp() + (sqlc.arg(lease_us)::bigint * interval '1 microsecond'),
-        due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
-    FROM due WHERE w.id = due.id RETURNING w.id, w.generation
+    SELECT w.dataset_id FROM proof_dataset_work w
+    WHERE w.chain_id = sqlc.arg(chain_id) AND w.claim_at <= statement_timestamp()
+    ORDER BY w.claim_at, w.dataset_id LIMIT 1 FOR UPDATE SKIP LOCKED
 )
-SELECT c.id, c.generation, d.dataset FROM claimed c JOIN fulfillment_datasets d ON d.id = c.id;
+UPDATE proof_dataset_work AS w SET generation = w.generation + 1,
+    lease_until = clock_timestamp() + (sqlc.arg(lease_us)::bigint * interval '1 microsecond'),
+    due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
+FROM due WHERE w.dataset_id = due.dataset_id RETURNING w.dataset_id, w.generation;
 
 -- name: LockDataset :one
-SELECT fwss, scope FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE;
+SELECT id FROM client_datasets WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: FenceDataset :one
 WITH locked AS MATERIALIZED (
-    SELECT generation, lease_until FROM fulfillment_dataset_work WHERE id = sqlc.arg(id) FOR NO KEY UPDATE
+    SELECT generation, lease_until FROM proof_dataset_work WHERE dataset_id = sqlc.arg(dataset_id) FOR NO KEY UPDATE
 )
 SELECT (generation = sqlc.arg(generation)::bigint AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked;
 
 -- name: FinishDataset :exec
-UPDATE fulfillment_dataset_work SET lease_until = NULL,
+UPDATE proof_dataset_work SET lease_until = NULL,
     due_at = least(due_at, CASE WHEN sqlc.arg(delay_us)::bigint >= 0
         THEN clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond') END)
-WHERE id = sqlc.arg(id);
+WHERE dataset_id = sqlc.arg(dataset_id);
 
 -- name: WakeDataset :execrows
-UPDATE fulfillment_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE id = $1;
+UPDATE proof_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE dataset_id = $1;
 
--- name: AddOutcomeHint :exec
-INSERT INTO fulfillment_outcome_hints (dataset_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING;
-
--- name: NextOutcomeHint :one
-SELECT h.action_id FROM fulfillment_outcome_hints h
-JOIN fulfillment_actions a ON a.id = h.action_id AND a.dataset_id = h.dataset_id
-WHERE h.dataset_id = $1 ORDER BY a.created_at, h.action_id LIMIT 1 FOR NO KEY UPDATE OF a;
-
--- name: HasOutcomeHint :one
-SELECT EXISTS (SELECT 1 FROM fulfillment_outcome_hints WHERE dataset_id = $1)::boolean;
-
--- name: RemoveOutcomeHint :exec
-DELETE FROM fulfillment_outcome_hints WHERE dataset_id = $1 AND action_id = $2;
+-- name: LockAction :one
+SELECT id FROM proof_actions WHERE id = $1 AND dataset_id = $2 FOR NO KEY UPDATE;
 
 -- name: HasOutstandingAction :one
-SELECT EXISTS (SELECT 1 FROM fulfillment_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean;
+SELECT EXISTS (SELECT 1 FROM proof_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean;
 
 -- name: GetAction :one
-SELECT a.semantic_key, a.expected, d.dataset
-FROM fulfillment_actions a JOIN fulfillment_datasets d ON d.id = a.dataset_id
-WHERE a.id = sqlc.arg(id) AND d.scope = sqlc.arg(scope);
+SELECT a.semantic_key, a.expected, a.dataset_id, a.verifier_dataset_id, a.creation_inclusion_revision,
+       a.creation_block_number, a.creation_block_hash, a.creation_tx_hash
+FROM proof_actions a JOIN tx_requests t ON t.id = a.id
+WHERE a.id = sqlc.arg(id) AND t.caller_scope = sqlc.arg(scope);
 
 -- name: InsertAction :one
-INSERT INTO fulfillment_actions AS action (id, dataset_id, chain_id, semantic_key, expected, is_proof)
-SELECT gen_random_uuid(), dataset.id, dataset.chain_id, sqlc.arg(semantic_key), sqlc.arg(expected), sqlc.arg(is_proof)
-FROM fulfillment_datasets AS dataset WHERE dataset.id = sqlc.arg(dataset_id) RETURNING action.id;
+INSERT INTO proof_actions (id, dataset_id, chain_id, semantic_key, expected, is_proof, verifier_dataset_id,
+                           creation_inclusion_revision, creation_block_number, creation_block_hash, creation_tx_hash)
+VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id;
 
 -- name: ApplyOutcome :exec
-UPDATE fulfillment_actions SET
+UPDATE proof_actions SET
     resolved_at = CASE WHEN sqlc.arg(resolved)::boolean THEN coalesce(resolved_at, clock_timestamp()) ELSE resolved_at END,
     awaiting_outcome = NOT sqlc.arg(resolved)::boolean,
-    applied_revision = sqlc.arg(revision)::bigint, applied_success = sqlc.arg(success)::boolean
+    applied_revision = sqlc.arg(revision)::bigint
 WHERE id = sqlc.arg(id);
 
--- name: LatestAppliedProofs :many
-SELECT d.dataset, proof.id, proof.applied_revision FROM fulfillment_datasets d
+-- name: LatestApplicableProofs :many
+SELECT proof.verifier_dataset_id, proof.tx_hash
+FROM proof_dataset_work w
+JOIN client_dataset_creations c ON c.id = w.dataset_id AND c.chain_id = w.chain_id
 JOIN LATERAL (
-    SELECT a.id, a.applied_revision FROM fulfillment_actions a WHERE a.dataset_id = d.id AND a.is_proof AND a.applied_success
+    SELECT a.verifier_dataset_id, mined.signed_hash AS tx_hash
+    FROM proof_actions a
+    JOIN tx_requests t ON t.id = a.id AND t.outcome_revision = a.applied_revision
+    JOIN chain_reconciliation_basis b ON b.chain_id = t.chain_id AND b.branch = t.validated_branch
+    JOIN tx_receipts r ON r.request_id = t.id AND r.block_hash = t.receipt_block_hash
+    JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
+    WHERE a.dataset_id = w.dataset_id AND a.is_proof AND t.caller_scope = sqlc.arg(scope)
+      AND r.success AND t.state <> 'canceled'
+      -- Match the original creation, even when Client has applied a new inclusion revision for it.
+      AND a.verifier_dataset_id = c.dataset_id AND a.creation_block_number = c.creation_block
+      AND a.creation_block_hash = c.creation_hash AND a.creation_tx_hash = c.creation_tx
     ORDER BY a.created_at DESC, a.id LIMIT 1
 ) AS proof ON true
-WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128;
-
--- name: RequiredDeployments :many
-SELECT DISTINCT chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope;
+WHERE w.chain_id = sqlc.arg(chain_id) ORDER BY w.dataset_id LIMIT 128;

@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
@@ -29,6 +30,8 @@ type testChain struct {
 	reject      error
 	listenerErr error
 	datasetID   *big.Int
+	historic    *chainevidence.Block
+	other       *chainevidence.Block
 	tx          map[string]any
 	receipt     map[string]any
 	broadcasted []byte
@@ -60,10 +63,158 @@ func fixtureBlock() *chainevidence.Block {
 }
 
 func (s *testChain) GetBlockByNumber(_ context.Context, at string, full bool) (*chainevidence.Block, error) {
-	if full || at != "latest" && at != "0x25" {
-		return nil, errors.New("unexpected block query")
+	if full {
+		return nil, errors.New("unexpected full block query")
 	}
-	return s.block, nil
+	if s.block != nil && (at == "latest" || at == hexutil.EncodeUint64(uint64(*s.block.Number))) {
+		return s.block, nil
+	}
+	if s.historic != nil && at == hexutil.EncodeUint64(uint64(*s.historic.Number)) {
+		return s.historic, nil
+	}
+	return nil, nil
+}
+
+func (s *testChain) GetBlockByHash(_ context.Context, hash common.Hash, full bool) (*chainevidence.Block, error) {
+	if full {
+		return nil, errors.New("unexpected full block query")
+	}
+	for _, block := range []*chainevidence.Block{s.block, s.historic, s.other} {
+		if block != nil && block.Hash == hash {
+			return block, nil
+		}
+	}
+	return nil, nil
+}
+
+type fixtureCreation struct {
+	Hash     common.Hash
+	Calldata []byte
+	Value    uint256.Int
+}
+
+func (s *testChain) retainCreation(t *testing.T, a *Adapter, block *chainevidence.Block) fixtureCreation {
+	t.Helper()
+	auth := mustVerifyCreation(t, a, s.cfg)
+	value := uint256.FromUint64(1000)
+	signed, err := a.Sign(t.Context(), 12, auth.Calldata, value, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loadMined(t, signed, block)
+	s.loadReceipt(t, creationReceipt(t, s.cfg, block, signed.Hash, auth, 42, 1))
+	return fixtureCreation{Hash: signed.Hash, Calldata: auth.Calldata, Value: value}
+}
+
+func retainedCreation(a *Adapter, attempt *fixtureCreation) CreationLookup {
+	return func(ctx context.Context, view View, id uint256.Int) (*Inclusion, string, error) {
+		if id != uint256.FromUint64(12345) {
+			return nil, "", errors.New("unexpected client dataset ID")
+		}
+		if attempt == nil {
+			return nil, "", nil
+		}
+		inclusion, err := a.Receipt(ctx, attempt.Hash, attempt.Calldata, attempt.Value)
+		if err != nil || inclusion == nil {
+			return nil, "", err
+		}
+		applies, err := a.IsAncestor(ctx, view, View{BlockNumber: inclusion.BlockNumber, BlockHash: inclusion.BlockHash})
+		if err != nil || !applies {
+			return nil, "", err
+		}
+		return inclusion, placementprofile.Standard, nil
+	}
+}
+
+func TestAppendRejectsExternalCreation(t *testing.T) {
+	cfg := fixtureConfig()
+	stub := &testChain{cfg: cfg, block: fixtureBlock()}
+	a := newTestAdapter(t, stub)
+	stub.retainCreation(t, a, stub.block)
+	if _, err := a.VerifyAuthorizationAgainstChain(t.Context(), sdkAppend(t, cfg), retainedCreation(a, nil)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("external dataset with the same payer and provider route was not rejected: %v", err)
+	}
+}
+
+func TestAppendCreationCannotBeRetargetedOnFork(t *testing.T) {
+	cfg := fixtureConfig()
+	stub := &testChain{cfg: cfg, block: fixtureBlock()}
+	a, ctx := newTestAdapter(t, stub), t.Context()
+	req := sdkAppend(t, cfg)
+	attempt := stub.retainCreation(t, a, stub.block)
+	lookup := retainedCreation(a, &attempt)
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := *auth.Append
+	if valid, err := a.CheckAppend(ctx, pin); !valid || err != nil {
+		t.Fatalf("correct original route not usable: valid=%t error=%v", valid, err)
+	}
+	stub.block.Hash = common.HexToHash("0x2222")
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, lookup); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("an orphaned local receipt authorized a new append: %v", err)
+	}
+	if valid, err := a.CheckAppend(ctx, pin); valid || err != nil {
+		t.Fatalf("allowed issue onto another creation with identical IDs and route: valid=%t error=%v", valid, err)
+	}
+	inclusion := &Inclusion{BlockNumber: 37, BlockHash: stub.block.Hash, DataSetID: req.DataSetID, Success: true}
+	if valid, err := a.CheckAppendInclusion(ctx, pin, inclusion); valid || err != nil {
+		t.Fatalf("correlated an escaped receipt to the replacement creation: valid=%t error=%v", valid, err)
+	}
+}
+
+func TestAppendUsesExactRetainedCreationReceipt(t *testing.T) {
+	cfg := fixtureConfig()
+	head, creation := hexutil.Uint64(8772), hexutil.Uint64(8771)
+	historic := common.HexToHash("0x0456")
+	stub := &testChain{cfg: cfg,
+		block:    &chainevidence.Block{Hash: common.HexToHash("0x0123"), ParentHash: historic, Number: &head},
+		historic: &chainevidence.Block{Hash: historic, Number: &creation}}
+	a, ctx := newTestAdapter(t, stub), t.Context()
+	attempt := stub.retainCreation(t, a, stub.historic)
+	req := sdkAppend(t, cfg)
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &attempt))
+	if err != nil || auth.Append == nil ||
+		auth.Append.Creation != (View{BlockNumber: uint64(creation), BlockHash: stub.historic.Hash}) ||
+		auth.RequiredProfile != placementprofile.Standard {
+		t.Fatalf("exact retained receipt did not authorize append: pin=%+v err=%v", auth.Append, err)
+	}
+	if valid, err := a.CheckAppend(ctx, *auth.Append); err != nil || !valid {
+		t.Fatalf("older anchored creation should allow issue: valid=%t err=%v", valid, err)
+	}
+	savedHead := stub.block
+	stub.other = &chainevidence.Block{Hash: common.HexToHash("0x0789"), Number: &creation}
+	stub.block = &chainevidence.Block{Hash: common.HexToHash("0x078a"), ParentHash: stub.other.Hash, Number: &head}
+	// The separate EVM height read still returns the original creation.
+	// Following the head's parent identifies the replacement.
+	if valid, err := a.CheckAppend(ctx, *auth.Append); err != nil || valid {
+		t.Fatalf("issue accepted unrelated canonical height evidence: valid=%t err=%v", valid, err)
+	}
+	inclusion := &Inclusion{BlockNumber: uint64(head), BlockHash: stub.block.Hash, Success: true, DataSetID: req.DataSetID}
+	if valid, err := a.CheckAppendInclusion(ctx, *auth.Append, inclusion); err != nil || valid {
+		t.Fatalf("receipt accepted unrelated canonical height evidence: valid=%t err=%v", valid, err)
+	}
+	stub.block = savedHead
+	wrong := attempt
+	wrong.Value = uint256.FromUint64(999)
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &wrong)); err == nil {
+		t.Fatal("receipt authorized append despite a different retained creation call")
+	}
+	stub.loadReceipt(t, creationReceipt(t, cfg, stub.historic, attempt.Hash,
+		mustVerifyCreation(t, a, cfg), 43, 1))
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &attempt)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("receipt for a different verifier dataset authorized append: %v", err)
+	}
+}
+
+func mustVerifyCreation(t *testing.T, a *Adapter, cfg Config) Authorization {
+	t.Helper()
+	auth, err := a.VerifySignedRequest(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return auth
 }
 
 func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
@@ -82,6 +233,10 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 		}
 		return listener.Outputs.Pack(s.cfg.FWSS)
 	}
+	provider := pdp.Methods["getDataSetStorageProvider"]
+	if call.To == s.cfg.Verifier && bytes.HasPrefix(call.Data, provider.ID) && call.Value == nil {
+		return provider.Outputs.Pack(s.cfg.Sender, common.Address{})
+	}
 	fwss := contractevents.FWSSABI
 	dataset := fwss.Methods["getDataSet"]
 	if call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, dataset.ID) && call.Value == nil {
@@ -93,7 +248,7 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
 			PdpRailId: big.NewInt(1), CacheMissRailId: zero, CdnRailId: zero,
 			Payer: s.cfg.Sender, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Sender,
-			CommissionBps: zero, ClientDataSetId: big.NewInt(12345), PdpEndEpoch: zero, ProviderId: zero,
+			CommissionBps: zero, ClientDataSetId: big.NewInt(12345), PdpEndEpoch: zero, ProviderId: big.NewInt(1),
 			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: setID,
 		})
 	}
@@ -129,7 +284,7 @@ func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	a := newTestAdapter(t, stub)
 	ctx := t.Context()
 	combined := sdkCombined(t, cfg, common.FromHex(fixtureAdd))
-	auth, err := a.VerifyAuthorizationAgainstChain(ctx, combined)
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, combined, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,21 +305,24 @@ func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 		t.Fatalf("uncertainty misclassified as revert: %v", err)
 	}
 
-	auth, err = a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg))
-	if err != nil || !auth.Value.IsZero() || auth.ClientDataSetID != uint256.FromUint64(12345) || auth.DataSetID == nil || *auth.DataSetID != 42 {
+	attempt := stub.retainCreation(t, a, stub.block)
+	lookup := retainedCreation(a, &attempt)
+	auth, err = a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup)
+	if err != nil || !auth.Value.IsZero() || auth.ClientDataSetID != uint256.FromUint64(12345) || auth.DataSetID == nil || *auth.DataSetID != 42 ||
+		auth.RequiredProfile != placementprofile.Standard || auth.Append == nil || auth.Append.Creation != auth.View {
 		t.Fatalf("append did not use the configured FWSS dataset relation or zero value: %+v, %v", auth, err)
 	}
 	stub.datasetID = new(big.Int).SetBit(big.NewInt(42), 64, 1)
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("accepted out-of-range FWSS dataset ID matching the requested low bits: %v", err)
 	}
 	stub.datasetID = nil
 	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("deleted dataset must be invalid: %v", err)
 	}
 	stub.listenerErr = errors.New("upstream unavailable")
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg)); err == nil || errors.Is(err, ErrInvalidRequest) {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); err == nil || errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("unavailable dataset relation misclassified as invalid: %v", err)
 	}
 }
@@ -207,15 +365,65 @@ func jsonFields(t *testing.T, item any) map[string]any {
 	return fields
 }
 
+func (s *testChain) loadMined(t *testing.T, signed Signed, block *chainevidence.Block) {
+	t.Helper()
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(signed.Raw); err != nil {
+		t.Fatal(err)
+	}
+	block.Transactions = []common.Hash{signed.Hash}
+	s.tx = jsonFields(t, &tx)
+	s.tx["blockNumber"], s.tx["blockHash"], s.tx["from"] = block.Number, block.Hash, s.cfg.Sender
+}
+
+func (s *testChain) loadReceipt(t *testing.T, receipt *types.Receipt) {
+	t.Helper()
+	s.receipt = jsonFields(t, receipt)
+	s.receipt["from"], s.receipt["to"] = s.cfg.Sender, s.cfg.Verifier
+}
+
+func creationReceipt(t *testing.T, cfg Config, block *chainevidence.Block, hash common.Hash, auth Authorization, datasetID, railID int64) *types.Receipt {
+	t.Helper()
+	set := common.BigToHash(big.NewInt(datasetID))
+	number := uint64(*block.Number)
+	var logs []*types.Log
+	log := func(address common.Address, data []byte, topics ...common.Hash) {
+		if data == nil {
+			data = []byte{}
+		}
+		logs = append(logs, &types.Log{Address: address, Data: data, Topics: topics, BlockHash: block.Hash,
+			BlockNumber: number, TxHash: hash, Index: 5 + uint(len(logs))})
+	}
+	created := contractevents.FWSSDataSetCreated
+	log(cfg.FWSS, mustPack(t, created.Inputs.NonIndexed(), big.NewInt(railID), new(big.Int), new(big.Int), cfg.Sender,
+		cfg.Sender, cfg.Payee, []string{"title"}, []string{"dataset β"}), created.ID, set, common.BigToHash(big.NewInt(1)))
+	log(cfg.Verifier, nil, contractevents.PDPDataSetCreated.ID, set, common.BytesToHash(cfg.Sender[:]))
+	packed := make([]contractevents.CidsPackedCid, len(auth.Pieces))
+	for i, p := range auth.Pieces {
+		packed[i] = contractevents.CidsPackedCid{Header: common.BytesToHash(p.Bytes[:len(p.Bytes)-32]), Root: [32]byte(p.Bytes[len(p.Bytes)-32:])}
+	}
+	batch := contractevents.PDPPiecesAddedV2
+	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), new(big.Int), packed[:2]), batch.ID, set)
+	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), big.NewInt(2), packed[2:]), batch.ID, set)
+	added := contractevents.FWSSPieceAdded
+	for i, p := range auth.Pieces {
+		var keys, values []string
+		if i == 1 {
+			keys, values = []string{"title"}, []string{"piece β"}
+		}
+		log(cfg.FWSS, mustPack(t, added.Inputs.NonIndexed(), contractevents.CidsCid{Data: p.Bytes}, keys, values), added.ID,
+			set, common.BigToHash(big.NewInt(int64(i))))
+	}
+	return &types.Receipt{TxHash: hash, Status: types.ReceiptStatusSuccessful, Logs: logs,
+		BlockHash: block.Hash, BlockNumber: new(big.Int).SetUint64(number)}
+}
+
 func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	cfg := fixtureConfig()
 	stub := &testChain{cfg: cfg, block: fixtureBlock()}
 	a := newTestAdapter(t, stub)
 	ctx := t.Context()
-	auth, err := a.VerifySignedRequest(sdkCombined(t, cfg, common.FromHex(fixtureAdd)), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	auth := mustVerifyCreation(t, a, cfg)
 	fullValue := new(big.Int).SetBit(big.NewInt(1_000_000), 255, 1)
 	value, ok := uint256.FromBig(fullValue)
 	if !ok {
@@ -238,42 +446,12 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if tx.Value().Cmp(fullValue) != 0 {
 		t.Fatalf("signed value = %s; want %s", tx.Value(), fullValue)
 	}
-	stub.block.Transactions = []common.Hash{signed.Hash}
-	stub.tx = jsonFields(t, &tx)
-	stub.tx["blockNumber"], stub.tx["blockHash"], stub.tx["from"] = stub.block.Number, stub.block.Hash, cfg.Sender
-
+	stub.loadMined(t, signed, stub.block)
 	set := common.BigToHash(big.NewInt(44))
-	var logs []*types.Log
-	log := func(address common.Address, data []byte, topics ...common.Hash) {
-		if data == nil {
-			data = []byte{}
-		}
-		logs = append(logs, &types.Log{Address: address, Data: data, Topics: topics, BlockHash: stub.block.Hash, BlockNumber: 37, TxHash: signed.Hash, Index: 5 + uint(len(logs))})
-	}
-
-	created := contractevents.FWSSDataSetCreated
-	log(cfg.FWSS, mustPack(t, created.Inputs.NonIndexed(), big.NewInt(9), new(big.Int), new(big.Int), cfg.Sender, cfg.Sender, cfg.Payee, []string{"title"}, []string{"dataset β"}), created.ID, set, common.BigToHash(big.NewInt(1)))
-	log(cfg.Verifier, nil, contractevents.PDPDataSetCreated.ID, set, common.BytesToHash(cfg.Sender[:]))
-	packed := make([]contractevents.CidsPackedCid, len(auth.Pieces))
-	for i, p := range auth.Pieces {
-		packed[i] = contractevents.CidsPackedCid{Header: common.BytesToHash(p.Bytes[:len(p.Bytes)-32]), Root: [32]byte(p.Bytes[len(p.Bytes)-32:])}
-	}
+	receipt := creationReceipt(t, cfg, stub.block, signed.Hash, auth, 44, 9)
+	logs := receipt.Logs
 	batch := contractevents.PDPPiecesAddedV2
-	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), new(big.Int), packed[:2]), batch.ID, set)
-	log(cfg.Verifier, mustPack(t, batch.Inputs.NonIndexed(), big.NewInt(2), packed[2:]), batch.ID, set)
-	added := contractevents.FWSSPieceAdded
-	for i, p := range auth.Pieces {
-		var keys, values []string
-		if i == 1 {
-			keys, values = []string{"title"}, []string{"piece β"}
-		}
-		log(cfg.FWSS, mustPack(t, added.Inputs.NonIndexed(), contractevents.CidsCid{Data: p.Bytes}, keys, values), added.ID, set, common.BigToHash(big.NewInt(int64(i))))
-	}
-	receipt := &types.Receipt{TxHash: signed.Hash, Status: 1, Logs: logs, BlockHash: stub.block.Hash, BlockNumber: big.NewInt(37)}
-	loadReceipt := func() {
-		stub.receipt = jsonFields(t, receipt)
-		stub.receipt["from"], stub.receipt["to"] = cfg.Sender, cfg.Verifier
-	}
+	loadReceipt := func() { stub.loadReceipt(t, receipt) }
 	loadReceipt()
 	out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value)
 	if err != nil || out == nil || !out.Success || out.DataSetID == nil || *out.DataSetID != 44 || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
@@ -293,7 +471,11 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 		event.Topics[1] = set
 	}
 	batchData := logs[2].Data
-	logs[2].Data = mustPack(t, batch.Inputs.NonIndexed(), new(big.Int).SetUint64(math.MaxUint64), packed[:2])
+	originalBatch, err := batch.Decode(logs[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs[2].Data = mustPack(t, batch.Inputs.NonIndexed(), new(big.Int).SetUint64(math.MaxUint64), originalBatch.PieceCids)
 	loadReceipt()
 	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil || !strings.Contains(err.Error(), "verifier packed piece IDs exceed uint64") {
 		t.Fatalf("accepted or misclassified a packed batch crossing uint64: %+v, %v", out, err)

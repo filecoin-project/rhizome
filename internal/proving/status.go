@@ -33,21 +33,13 @@ func (w *Worker) Status(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (w *Worker) readStatus(ctx context.Context) (status, error) {
-	out := status{Proofs: []proofStatus{}}
-	rows, err := w.saved.LatestAppliedProofs(ctx, w.scope)
+	rows, err := w.saved.latestApplicableProofs(ctx, w.chainCfg.ChainID, w.scope)
 	if err != nil {
-		return out, err
+		return status{}, err
 	}
-	for _, row := range rows {
-		req, err := w.transactions.GetRequest(ctx, row.RequestID)
-		if err != nil {
-			return out, err
-		}
-		evidence := req.Outcome
-		if evidence.Revision != row.Revision || evidence.Receipt == nil || !evidence.Receipt.Success || evidence.Canceled {
-			continue
-		}
-		out.Proofs = append(out.Proofs, proofStatus{DatasetID: strconv.FormatUint(row.Dataset, 10), TxHash: evidence.Receipt.TxHash})
+	out := status{Proofs: make([]proofStatus, len(rows))}
+	for i, row := range rows {
+		out.Proofs[i] = proofStatus{DatasetID: strconv.FormatUint(row.VerifierDatasetID, 10), TxHash: row.TxHash}
 	}
 	return out, nil
 }

@@ -98,7 +98,11 @@ func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte
 	}
 
 	out := &Inclusion{BlockHash: receipt.BlockHash, BlockNumber: blockNumber, Success: receipt.Status == types.ReceiptStatusSuccessful, Raw: raw}
-	if out.Success {
+	if bytes.HasPrefix(calldata, contractevents.PDPABI.Methods["getDataSetLeafCount"].ID) {
+		if len(receipt.Logs) != 0 {
+			return nil, errors.New("inert verifier cancellation emitted logs")
+		}
+	} else if out.Success {
 		if err := a.correlateSuccess(out, &receipt, calldata); err != nil {
 			return nil, fmt.Errorf("uncorrelated successful receipt: %w", err)
 		}

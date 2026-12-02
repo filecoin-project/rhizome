@@ -10,6 +10,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -22,6 +23,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
+	registerTestDataset(t, ctx, writer, binding, "A", "scope-a", 21)
 	w, err := NewWorker(freezer, Config{
 		Binding: binding, Assessment: testAssessment("A"),
 		Providers: []Provider{{ID: "A", Scope: "scope-a", RetrievalURL: "https://a.test/piece",
@@ -43,23 +45,25 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	pieces := []string{withdrawn, want.String(), later.String()}
-	const admission = "00000000-0000-4000-8000-000000000001"
+	const withdrawnAdmission = "00000000-0000-4000-8000-000000000001"
+	const remainingAdmission = "00000000-0000-4000-8000-000000000002"
 	now := time.Now()
 	sources := make([]StagedSource, len(pieces))
-	interests := make([]Interest, len(pieces))
 	for i, piece := range pieces {
-		interests[i] = Interest{AdmissionID: admission, EntryIndex: i, PieceCID: piece, Protect: true}
-		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A",
+		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A", ProviderScope: "scope-a", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour)}
 	}
 	if err := writer.begin(ctx, func(tx pgx.Tx) error {
-		if err := writer.LockPieces(ctx, tx, pieces); err != nil {
+		if err := writer.LockProtection(ctx, tx, pieces, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := writer.RecordStagedSources(ctx, tx, sources); err != nil {
 			return err
 		}
-		return writer.ApplyInterests(ctx, tx, interests)
+		if err := setTestDemand(t, ctx, writer, tx, binding, withdrawnAdmission, pieces[:1]); err != nil {
+			return err
+		}
+		return setTestDemand(t, ctx, writer, tx, binding, remainingAdmission, pieces[1:])
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -67,25 +71,6 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		if planned, err := w.planOne(ctx); err != nil || !planned {
 			t.Fatalf("plan staged piece: work=%v, err=%v", planned, err)
 		}
-	}
-	if created, err := w.freezeOne(ctx); err != nil || !created {
-		t.Fatalf("freeze creation: work=%v, err=%v", created, err)
-	}
-	advanceCreation := func() {
-		t.Helper()
-		if _, err := writer.pool.Exec(ctx, `UPDATE storage_io SET due_at = statement_timestamp()`); err != nil {
-			t.Fatal(err)
-		}
-		claim, err := freezer.claimIO(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.advanceBackend(ctx, claim); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for range 4 { // Prepare, submit, observe inclusion, then observe finality.
-		advanceCreation()
 	}
 	if _, err := writer.pool.Exec(ctx, `UPDATE storage_placements SET commit_by = statement_timestamp() -
 		CASE WHEN piece_cid = $1 THEN interval '2 seconds' ELSE interval '1 second' END`, want.Bytes); err != nil {
@@ -97,7 +82,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := writer.LockPieces(ctx, tx, []string{withdrawn}); err != nil {
+	if err := writer.LockProtection(ctx, tx, []string{withdrawn}, placementprofile.Standard); err != nil {
 		t.Fatal(err)
 	}
 	type freezeResult struct {
@@ -135,7 +120,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 			t.Fatal(wait.Err())
 		}
 	}
-	if err := writer.ApplyInterests(ctx, tx, []Interest{{AdmissionID: admission, PieceCID: withdrawn}}); err != nil {
+	if err := setTestDemand(t, ctx, writer, tx, binding, withdrawnAdmission, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -151,5 +136,75 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	frozen, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
 	if err != nil || len(frozen) != 1 || !bytes.Equal(frozen[0], want.Bytes) {
 		t.Fatalf("frozen pieces = %x, err=%v; want only %x", frozen, err, want.Bytes)
+	}
+}
+
+func TestPostgresBackendRechecksStagedSourceAfterLock(t *testing.T) {
+	for _, phase := range []string{"freeze", "first issue"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newBackendTest(t)
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			run := func() error {
+				if frozen, err := f.first.freezeOne(ctx); err != nil || frozen {
+					return fmt.Errorf("freeze after source loss: frozen=%v, err=%v", frozen, err)
+				}
+				return nil
+			}
+			var batch string
+			if phase == "first issue" {
+				batch = f.newBatch()
+				f.advance(f.first, batch) // Persist the signed request without issue.
+				claim := f.claim(batch)
+				run = func() error { return f.first.advanceBackend(ctx, claim) }
+			}
+			tx, err := f.second.store.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(f.ctx) }()
+			if _, err := tx.Exec(ctx, `UPDATE storage_staged_sources SET unavailable_at = clock_timestamp()
+				WHERE retrieval_url = $1`, "https://a.test/piece/"+f.piece); err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() { result <- run() }()
+			wait, stopWaiting := context.WithTimeout(ctx, 2*time.Second)
+			defer stopWaiting()
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			pid := int32(tx.Conn().PgConn().PID())
+			for {
+				var blocked bool
+				err := f.second.store.pool.QueryRow(wait, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE wait_event_type = 'Lock' AND $1::integer = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-result:
+					t.Fatalf("%s did not wait for the exact staged source: %v", phase, err)
+				case <-ticker.C:
+				case <-wait.Done():
+					t.Fatal(wait.Err())
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			if batch != "" {
+				var retiredUnissued bool
+				if err := f.second.store.pool.QueryRow(ctx, `SELECT issued_at IS NULL AND abandoned_at IS NOT NULL
+					FROM storage_batches WHERE id = $1::text::uuid`, batch).Scan(&retiredUnissued); err != nil || !retiredUnissued || len(f.sp.adds) != 0 {
+					t.Fatalf("backend issued despite known staging loss: retired unissued=%t, POSTs=%d, err=%v", retiredUnissued, len(f.sp.adds), err)
+				}
+			}
+		})
 	}
 }

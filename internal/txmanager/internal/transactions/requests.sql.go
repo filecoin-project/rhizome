@@ -13,15 +13,14 @@ import (
 )
 
 const claimFWSS = `-- name: ClaimFWSS :execrows
-INSERT INTO tx_fwss_nonce_claims (chain_id, fwss, payer, nonce, owner_module, operation_id, role, authorization_digest)
-VALUES ($1::bigint, $2, $3, $4::"numeric",
-    $5, $6, $7, $8)
+INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role, authorization_digest)
+VALUES ($1::bigint, $2, $3::"numeric",
+    $4, $5, $6, $7)
 ON CONFLICT DO NOTHING
 `
 
 type ClaimFWSSParams struct {
 	ChainID             int64
-	Fwss                string
 	Payer               string
 	Nonce               uint256.Int
 	OwnerModule         string
@@ -33,7 +32,6 @@ type ClaimFWSSParams struct {
 func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, error) {
 	result, err := q.db.Exec(ctx, claimFWSS,
 		arg.ChainID,
-		arg.Fwss,
 		arg.Payer,
 		arg.Nonce,
 		arg.OwnerModule,
@@ -50,10 +48,10 @@ func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, er
 const clientAdmissionBound = `-- name: ClientAdmissionBound :one
 SELECT EXISTS (
     SELECT 1
-    FROM client_admissions a JOIN client_admission_work w ON w.admission_id = a.id
+    FROM client_admissions a
     WHERE a.id = $1 AND a.transaction_request_id = $2
         AND a.chain_id = $3::bigint AND a.fwss = $4
-        AND w.admission_id = $5
+        AND a.client_dataset_ref = $5
 )::boolean
 `
 
@@ -80,28 +78,37 @@ func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionB
 
 const enqueue = `-- name: Enqueue :one
 INSERT INTO tx_requests (id, caller_module, caller_scope, caller_operation_id, wake_key, chain_id, fwss, sender, target,
-    value, gas_limit, calldata, expected_entry_count, expected_dataset_id)
+    value, gas_limit, calldata, expected_entry_count, expected_dataset_id,
+    append_creation_request_id, append_creation_block, append_creation_hash, append_client_dataset_id, append_payer, append_payee)
 VALUES ($1, $2, $3, $4, $5,
     $6::bigint, $7, $8, $9, $10::"numeric",
-    $11::numeric, $12, $13, $14::numeric)
+    $11::numeric, $12, $13, $14::numeric,
+    $15::uuid, $16::numeric, $17::text,
+    $18::"numeric", $19::text, $20::text)
 ON CONFLICT (caller_module, caller_operation_id) DO NOTHING RETURNING id
 `
 
 type EnqueueParams struct {
-	ID                 pgtype.UUID
-	CallerModule       string
-	CallerScope        string
-	CallerOperationID  pgtype.UUID
-	WakeKey            pgtype.UUID
-	ChainID            int64
-	Fwss               string
-	Sender             string
-	Target             string
-	Value              uint256.Int
-	GasLimit           uint64
-	Calldata           []byte
-	ExpectedEntryCount int32
-	ExpectedDatasetID  *uint64
+	ID                      pgtype.UUID
+	CallerModule            string
+	CallerScope             string
+	CallerOperationID       pgtype.UUID
+	WakeKey                 pgtype.UUID
+	ChainID                 int64
+	Fwss                    string
+	Sender                  string
+	Target                  string
+	Value                   uint256.Int
+	GasLimit                uint64
+	Calldata                []byte
+	ExpectedEntryCount      int32
+	ExpectedDatasetID       *uint64
+	AppendCreationRequestID pgtype.UUID
+	AppendCreationBlock     *uint64
+	AppendCreationHash      pgtype.Text
+	AppendClientDatasetID   *uint256.Int
+	AppendPayer             pgtype.Text
+	AppendPayee             pgtype.Text
 }
 
 func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, error) {
@@ -120,6 +127,12 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 		arg.Calldata,
 		arg.ExpectedEntryCount,
 		arg.ExpectedDatasetID,
+		arg.AppendCreationRequestID,
+		arg.AppendCreationBlock,
+		arg.AppendCreationHash,
+		arg.AppendClientDatasetID,
+		arg.AppendPayer,
+		arg.AppendPayee,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
@@ -128,13 +141,11 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (pgtype.UUID, 
 
 const fWSSOwner = `-- name: FWSSOwner :one
 SELECT owner_module, operation_id, role, authorization_digest FROM tx_fwss_nonce_claims
-WHERE chain_id = $1::bigint AND fwss = $2
-    AND payer = $3 AND nonce = $4::"numeric"
+WHERE chain_id = $1::bigint AND payer = $2 AND nonce = $3::"numeric"
 `
 
 type FWSSOwnerParams struct {
 	ChainID int64
-	Fwss    string
 	Payer   string
 	Nonce   uint256.Int
 }
@@ -147,12 +158,7 @@ type FWSSOwnerRow struct {
 }
 
 func (q *Queries) FWSSOwner(ctx context.Context, arg FWSSOwnerParams) (FWSSOwnerRow, error) {
-	row := q.db.QueryRow(ctx, fWSSOwner,
-		arg.ChainID,
-		arg.Fwss,
-		arg.Payer,
-		arg.Nonce,
-	)
+	row := q.db.QueryRow(ctx, fWSSOwner, arg.ChainID, arg.Payer, arg.Nonce)
 	var i FWSSOwnerRow
 	err := row.Scan(
 		&i.OwnerModule,
@@ -173,23 +179,35 @@ WHERE id = $1 AND caller_module = $2
     AND gas_limit = $11::numeric AND calldata = $12
     AND expected_entry_count = $13
     AND expected_dataset_id IS NOT DISTINCT FROM $14::numeric
+    AND append_creation_request_id IS NOT DISTINCT FROM $15::uuid
+    AND append_creation_block IS NOT DISTINCT FROM $16::numeric
+    AND append_creation_hash IS NOT DISTINCT FROM $17::text
+    AND append_client_dataset_id IS NOT DISTINCT FROM $18::"numeric"
+    AND append_payer IS NOT DISTINCT FROM $19::text
+    AND append_payee IS NOT DISTINCT FROM $20::text
 `
 
 type MatchEnqueueParams struct {
-	ID                 pgtype.UUID
-	CallerModule       string
-	CallerScope        string
-	CallerOperationID  pgtype.UUID
-	WakeKey            pgtype.UUID
-	ChainID            int64
-	Fwss               string
-	Sender             string
-	Target             string
-	Value              uint256.Int
-	GasLimit           uint64
-	Calldata           []byte
-	ExpectedEntryCount int32
-	ExpectedDatasetID  *uint64
+	ID                      pgtype.UUID
+	CallerModule            string
+	CallerScope             string
+	CallerOperationID       pgtype.UUID
+	WakeKey                 pgtype.UUID
+	ChainID                 int64
+	Fwss                    string
+	Sender                  string
+	Target                  string
+	Value                   uint256.Int
+	GasLimit                uint64
+	Calldata                []byte
+	ExpectedEntryCount      int32
+	ExpectedDatasetID       *uint64
+	AppendCreationRequestID pgtype.UUID
+	AppendCreationBlock     *uint64
+	AppendCreationHash      pgtype.Text
+	AppendClientDatasetID   *uint256.Int
+	AppendPayer             pgtype.Text
+	AppendPayee             pgtype.Text
 }
 
 func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgtype.UUID, error) {
@@ -208,10 +226,45 @@ func (q *Queries) MatchEnqueue(ctx context.Context, arg MatchEnqueueParams) (pgt
 		arg.Calldata,
 		arg.ExpectedEntryCount,
 		arg.ExpectedDatasetID,
+		arg.AppendCreationRequestID,
+		arg.AppendCreationBlock,
+		arg.AppendCreationHash,
+		arg.AppendClientDatasetID,
+		arg.AppendPayer,
+		arg.AppendPayee,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const proofActionBound = `-- name: ProofActionBound :one
+SELECT EXISTS (
+    SELECT 1 FROM proof_actions a
+    JOIN proof_dataset_work w ON w.dataset_id = a.dataset_id
+    JOIN client_datasets d ON d.id = a.dataset_id
+    WHERE a.id = $1 AND a.dataset_id = $2
+        AND a.chain_id = $3::bigint AND d.fwss = $4::text
+)::boolean
+`
+
+type ProofActionBoundParams struct {
+	ID      pgtype.UUID
+	WakeKey pgtype.UUID
+	ChainID int64
+	Fwss    string
+}
+
+func (q *Queries) ProofActionBound(ctx context.Context, arg ProofActionBoundParams) (bool, error) {
+	row := q.db.QueryRow(ctx, proofActionBound,
+		arg.ID,
+		arg.WakeKey,
+		arg.ChainID,
+		arg.Fwss,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const requiredScopes = `-- name: RequiredScopes :many

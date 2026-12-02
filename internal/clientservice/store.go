@@ -23,11 +23,12 @@ var (
 	ErrInvalid  = errors.New("store: invalid input or transition")
 )
 
-// Storage applies protection demand inside a Client-owned local transaction.
+// Storage coordinates shared protection and verifies the exact staged sources
+// in the Client acceptance transaction.
 type Storage interface {
-	LockPieces(context.Context, pgx.Tx, []string) error
-	ApplyInterests(context.Context, pgx.Tx, []storage.Interest) error
-	RecordStagedSources(context.Context, pgx.Tx, []storage.StagedSource) error
+	LockProtection(context.Context, pgx.Tx, []string, string) error
+	WakeProtection(context.Context, pgx.Tx, []string, string) error
+	AcceptStagedSources(context.Context, pgx.Tx, []storage.StagedSource, time.Time) error
 }
 
 type Store struct {
@@ -35,6 +36,8 @@ type Store struct {
 	q            *admission.Queries
 	transactions *txmanager.Store
 	storage      Storage
+	registerProofWork func(context.Context, pgx.Tx, pgtype.UUID, int64) error
+	wakeProofWork     func(context.Context, pgx.Tx, pgtype.UUID) error
 }
 
 func NewStore(pool *pgxpool.Pool, transactions *txmanager.Store, backend Storage) *Store {
@@ -42,6 +45,18 @@ func NewStore(pool *pgxpool.Pool, transactions *txmanager.Store, backend Storage
 		panic("store: admission requires Storage")
 	}
 	return &Store{pool: pool, q: admission.New(pool), transactions: transactions, storage: backend}
+}
+
+// WithProofWorkRegister installs the thin work-row registration callback before serving.
+func (s *Store) WithProofWorkRegister(register func(context.Context, pgx.Tx, pgtype.UUID, int64) error) *Store {
+	s.registerProofWork = register
+	return s
+}
+
+// WithProofWorkWake installs the dataset wake callback before serving.
+func (s *Store) WithProofWorkWake(wake func(context.Context, pgx.Tx, pgtype.UUID) error) *Store {
+	s.wakeProofWork = wake
+	return s
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {

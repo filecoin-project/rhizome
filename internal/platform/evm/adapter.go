@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -89,10 +90,7 @@ func (a *Adapter) Close() {
 }
 
 // View identifies one immutable state snapshot used by all preflight reads.
-type View struct {
-	BlockHash   common.Hash
-	BlockNumber uint64
-}
+type View = chainevidence.View
 
 type callArgs struct {
 	From  common.Address `json:"from"`

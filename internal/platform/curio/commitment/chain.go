@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 )
@@ -40,34 +42,52 @@ func (c *Client) checkCreation(ctx context.Context, inclusion *Inclusion) error 
 	if !c.isFinal(uint64(*view.Number), inclusion.BlockNumber) {
 		return ErrDatasetNotReady
 	}
-	block, err := c.canonicalBlock(ctx, inclusion.BlockNumber, inclusion.BlockHash)
+	if err := c.checkCreationAnchor(ctx, inclusion); err != nil {
+		return err
+	}
+	return c.checkDataset(ctx, view, inclusion.DataSetID, inclusion.ClientDataSetID)
+}
+
+// The registered block already binds the verified creation transaction and
+// dataset. Comparing its canonical hash needs no creation receipt or log scan.
+func (c *Client) checkCreationAnchor(ctx context.Context, inclusion *Inclusion) error {
+	block, err := c.priorInclusionBlock(ctx, inclusion.BlockNumber)
 	if err != nil {
 		return err
 	}
 	if block == nil {
 		return ErrDatasetNotReady
 	}
-	return c.checkDataset(ctx, view, inclusion.DataSetID, inclusion.ClientDataSetID)
+	if block.Hash != inclusion.BlockHash {
+		return ErrDatasetCreationLost
+	}
+	return nil
 }
 
 func (c *Client) isFinal(head, blockNumber uint64) bool {
 	return head >= blockNumber && head-blockNumber >= c.cfg.Depth
 }
 
+type confirmationReceipt struct {
+	TxHash      common.Hash     `json:"transactionHash"`
+	BlockHash   common.Hash     `json:"blockHash"`
+	BlockNumber *hexutil.Uint64 `json:"blockNumber"`
+	Index       *hexutil.Uint64 `json:"transactionIndex"`
+	Status      *hexutil.Uint64 `json:"status"`
+}
+
 // confirmedBlock locates only the block named by the receipt of a transaction
 // Curio has already confirmed. Its receipt can veto a claimed success but
 // does not supply the dataset or the piece assignments.
 func (c *Client) confirmedBlock(ctx context.Context, hash common.Hash) (*chainevidence.Block, error) {
-	var receipt *struct {
-		TxHash      common.Hash     `json:"transactionHash"`
-		BlockHash   common.Hash     `json:"blockHash"`
-		BlockNumber *hexutil.Uint64 `json:"blockNumber"`
-		Index       *hexutil.Uint64 `json:"transactionIndex"`
-		Status      *hexutil.Uint64 `json:"status"`
-	}
+	var receipt *confirmationReceipt
 	if err := c.chain.CallContext(ctx, &receipt, "eth_getTransactionReceipt", hash); err != nil {
 		return nil, fmt.Errorf("read backend confirmation block reference: %w", err)
 	}
+	return c.canonicalReceiptBlock(ctx, hash, receipt)
+}
+
+func (c *Client) canonicalReceiptBlock(ctx context.Context, hash common.Hash, receipt *confirmationReceipt) (*chainevidence.Block, error) {
 	if receipt == nil {
 		return nil, nil
 	}
@@ -88,58 +108,53 @@ func (c *Client) confirmedBlock(ctx context.Context, hash common.Hash) (*chainev
 	return block, nil
 }
 
-func (c *Client) creationOutcome(ctx context.Context, inclusion *Inclusion) (*Inclusion, error) {
-	head, err := c.head(ctx)
-	if err != nil {
-		return nil, err
-	}
-	block, err := c.confirmedBlock(ctx, inclusion.TxHash)
-	if err != nil || block == nil || *block.Number > *head.Number {
-		return nil, err
-	}
-	if err := c.checkDataset(ctx, block, inclusion.DataSetID, inclusion.ClientDataSetID); err != nil {
-		return nil, err
-	}
-	current, err := c.canonicalBlock(ctx, uint64(*head.Number), head.Hash)
-	if err != nil || current == nil {
-		return nil, err
-	}
-	inclusion.BlockHash, inclusion.BlockNumber = block.Hash, uint64(*block.Number)
-	inclusion.Finalized = c.isFinal(uint64(*head.Number), inclusion.BlockNumber)
-	return inclusion, nil
-}
-
-// priorInclusionBlock checks the height of a previously accepted commitment.
+// priorInclusionBlock checks the height of a previously verified anchor.
 // An RPC which hasn't reached that height cannot prove an orphan.
 func (c *Client) priorInclusionBlock(ctx context.Context, number uint64) (*chainevidence.Block, error) {
 	block, err := chainevidence.ReadBlock(ctx, c.chain, hexutil.Uint64(number))
 	if err != nil {
-		return nil, fmt.Errorf("recheck backend confirmation block: %w", err)
+		return nil, fmt.Errorf("recheck backend inclusion block: %w", err)
 	}
 	if block != nil && uint64(*block.Number) != number {
-		return nil, errors.New("backend confirmation block has the wrong height")
+		return nil, errors.New("backend inclusion block has the wrong height")
 	}
 	return block, nil
 }
 
 func (c *Client) checkDataset(ctx context.Context, view *chainevidence.Block, datasetID, clientID uint64) error {
-	id := uintBig(datasetID)
-	listener, err := chainevidence.ReadContract(ctx, c.chain, view.Hash,
-		chainevidence.ReadCall{To: c.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(id)}, contractevents.PDP.UnpackGetDataSetListener)
+	info, err := c.readDatasetBinding(ctx, view.Hash, datasetID)
 	if err != nil {
 		return err
 	}
-	if listener != c.cfg.FWSS {
-		return errors.New("backend dataset has an unexpected verifier listener")
+	if info.PdpRailId.Sign() == 0 {
+		return ErrDatasetCreationLost
 	}
-	info, err := chainevidence.ReadContract(ctx, c.chain, view.Hash,
-		chainevidence.ReadCall{To: c.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(id)}, contractevents.FWSS.UnpackGetDataSet)
-	if err != nil {
-		return err
-	}
-	if info.PdpRailId.Sign() == 0 || info.Payer != c.cfg.Payer || info.Payee != c.cfg.Payee || info.ServiceProvider != c.cfg.Payee ||
-		info.ClientDataSetId.Cmp(uintBig(clientID)) != 0 || info.DataSetId.Cmp(id) != 0 {
+	if info.Payer != c.cfg.Payer || info.Payee != c.cfg.Payee || info.ServiceProvider != c.cfg.Payee ||
+		info.ClientDataSetId.Cmp(uintBig(clientID)) != 0 || info.DataSetId.Cmp(uintBig(datasetID)) != 0 {
 		return errors.New("backend dataset has an unexpected FWSS binding")
 	}
 	return nil
+}
+
+func (c *Client) readDatasetBinding(ctx context.Context, block common.Hash, datasetID uint64) (contractevents.DataSetInfoView, error) {
+	id := uintBig(datasetID)
+	listener, err := chainevidence.ReadContract(ctx, c.chain, block,
+		chainevidence.ReadCall{To: c.cfg.Verifier, Data: contractevents.PDP.PackGetDataSetListener(id)}, contractevents.PDP.UnpackGetDataSetListener)
+	if err != nil {
+		var rpcErr rpc.Error
+		var dataErr rpc.DataError
+		if errors.As(err, &rpcErr) && rpcErr.ErrorCode() == 3 && errors.As(err, &dataErr) {
+			data, ok := dataErr.ErrorData().(string)
+			id := contractevents.PDPVerifierDataSetNotLiveErrorID()
+			if ok && strings.EqualFold(data, hexutil.Encode(id[:4])) {
+				return contractevents.DataSetInfoView{}, ErrDatasetCreationLost
+			}
+		}
+		return contractevents.DataSetInfoView{}, err
+	}
+	if listener != c.cfg.FWSS {
+		return contractevents.DataSetInfoView{}, errors.New("backend dataset has an unexpected verifier listener")
+	}
+	return chainevidence.ReadContract(ctx, c.chain, block,
+		chainevidence.ReadCall{To: c.cfg.FWSS, Data: contractevents.FWSS.PackGetDataSet(id)}, contractevents.FWSS.UnpackGetDataSet)
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -28,13 +29,27 @@ const testProofScope = "test-proof"
 func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *txmanager.Store) (pgtype.UUID, txmanager.Call) {
 	t.Helper()
 	const dataset = uint64(21)
-	requireError(t, proving.NewStore(pool).RegisterDataset(ctx, testProofScope, deployment.ChainID, deployment.FWSS, dataset), nil)
 	var wake, id pgtype.UUID
-	requireError(t, pool.QueryRow(ctx, `SELECT id FROM fulfillment_datasets WHERE scope = $1 AND dataset = 21`, testProofScope).Scan(&wake), nil)
-	requireError(t, pool.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&id), nil)
 	call := txmanager.Call{ChainID: deployment.ChainID, Sender: "0x0000000000000000000000000000000000000001",
 		Target: "0x" + strings.Repeat("d", 40), Value: uint256.FromUint64(9), GasLimit: 110_000, Data: []byte{1, 2, 3, 4}}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO client_datasets
+			(chain_id, fwss, payer, payee, client_dataset_id, required_profile)
+			VALUES ($1,$2,'test-payer','test-payee',21,'standard')
+			ON CONFLICT (chain_id,payer,client_dataset_id) DO UPDATE SET payee=excluded.payee RETURNING id`,
+			deployment.ChainID, deployment.FWSS).Scan(&wake); err != nil {
+			return err
+		}
+		if err := proving.RegisterDataset(ctx, tx, wake, deployment.ChainID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO proof_actions
+			(id,dataset_id,chain_id,semantic_key,expected,is_proof,verifier_dataset_id,creation_inclusion_revision,
+			 creation_block_number,creation_block_hash,creation_tx_hash)
+			VALUES (gen_random_uuid(),$1,$2,'test-action',$3,true,$4::numeric,1,1,'block','tx') RETURNING id`,
+			wake, deployment.ChainID, call.Data, dataset).Scan(&id); err != nil {
+			return err
+		}
 		return store.EnqueueProof(ctx, tx, id, wake, call, deployment.FWSS, testProofScope)
 	}), nil)
 	return id, call
@@ -45,7 +60,6 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	otherFWSS := "0x" + strings.Repeat("b", 40)
-	installDeployment(t, ctx, pools[0], otherFWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	required := must(store.RequiredScopes(ctx))(t)
@@ -206,9 +220,8 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	}
 	var due bool
 	requireError(t, pools[0].QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM fulfillment_outcome_hints h
-		JOIN fulfillment_dataset_work w ON w.id = h.dataset_id
-		WHERE h.action_id = $1 AND w.due_at <= clock_timestamp())`, id).Scan(&due), nil)
+		SELECT 1 FROM tx_requests r JOIN proof_dataset_work w ON w.dataset_id = r.wake_key
+		WHERE r.id = $1 AND r.apply_due_at IS NOT NULL AND w.due_at <= clock_timestamp())`, id).Scan(&due), nil)
 	if !due {
 		t.Fatal("terminal proof outcome did not make its caller due")
 	}
@@ -238,6 +251,11 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	chain.requireDone()
 	if old := must(store.GetRequest(ctx, id))(t); !old.Outcome.Stopped || old.Outcome.Receipt != nil {
 		t.Fatalf("signed but unissued proof did not stop: %+v", old)
+	}
+	proofWork := proving.NewStore(pools[0])
+	lease := must(proofWork.Claim(ctx, call.ChainID, time.Minute))(t)
+	if plan := must(proofWork.ReconcileOutcome(ctx, lease, store))(t); plan {
+		t.Fatal("proof worker skipped applying the stopped action")
 	}
 
 	// A later valid action can produce identical signed bytes at the released

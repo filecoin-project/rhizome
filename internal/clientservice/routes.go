@@ -37,9 +37,9 @@ func NewDeployments(enabled []RouteDeployment, db *Store, obs *telemetry.Instrum
 	return deploymentHandler(cores...)
 }
 
-type selector struct {
-	chain int64
-	fwss  common.Address
+type pinnedRoute struct {
+	fwss    common.Address
+	handler http.Handler
 }
 
 func deploymentHandler(cores ...*service) (http.Handler, error) {
@@ -47,7 +47,8 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 		return nil, errors.New("at least one client deployment is required")
 	}
 	mux := http.NewServeMux()
-	byBase := make(map[string]map[selector]http.Handler)
+	byBase := make(map[string]map[int64]pinnedRoute)
+	chains := make(map[int64]struct{}, len(cores))
 	for _, core := range cores {
 		cfg := core.cfg
 		if cfg.Chain.ChainID <= 0 || cfg.Chain.FWSS == (common.Address{}) {
@@ -61,9 +62,12 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 		fwss := strings.ToLower(cfg.Chain.FWSS.Hex())
 		root := base + "/deployments/"
 		canonical := root + strconv.FormatInt(chainID, 10) + "/" + fwss
-		key := selector{chainID, cfg.Chain.FWSS}
+		if _, exists := chains[chainID]; exists {
+			return nil, fmt.Errorf("duplicate client chain %d", chainID)
+		}
+		chains[chainID] = struct{}{}
 		if _, ok := byBase[base]; !ok {
-			routes := make(map[selector]http.Handler)
+			routes := make(map[int64]pinnedRoute)
 			byBase[base] = routes
 			mux.HandleFunc(root+"{chainID}/{fwss}/{rest...}", func(w http.ResponseWriter, r *http.Request) {
 				chain, address := r.PathValue("chainID"), r.PathValue("fwss")
@@ -72,20 +76,17 @@ func deploymentHandler(cores ...*service) (http.Handler, error) {
 					http.Error(w, "malformed deployment selector", http.StatusBadRequest)
 					return
 				}
-				handler := routes[selector{chainID, common.HexToAddress(address)}]
-				if handler == nil {
+				route, exists := routes[chainID]
+				if !exists || common.HexToAddress(address) != route.fwss {
 					http.NotFound(w, r)
 					return
 				}
-				http.StripPrefix(root+chain+"/"+address, handler).ServeHTTP(w, r)
+				http.StripPrefix(root+chain+"/"+address, route.handler).ServeHTTP(w, r)
 			})
-		}
-		if _, exists := byBase[base][key]; exists {
-			return nil, fmt.Errorf("duplicate client deployment %s", canonical)
 		}
 		core.deployment = Deployment{ChainID: chainID, FWSS: fwss}
 		core.client, core.payer = cfg.Client.Hex(), cfg.Client
-		byBase[base][key] = pdphttp.NewHandler(canonical, &httpAdapter{core: core})
+		byBase[base][chainID] = pinnedRoute{cfg.Chain.FWSS, pdphttp.NewHandler(canonical, &httpAdapter{core: core})}
 	}
 	return mux, nil
 }

@@ -13,9 +13,9 @@ import (
 // Bound each copy without letting the number of untried routes shorten a read.
 const witnessAttemptTimeout = 2500 * time.Millisecond
 
-func (w *Worker) source(dataset uint64) Source {
+func (w *Worker) source(incarnation clientservice.DatasetIncarnation) Source {
 	return func(ctx context.Context, pieceID uint64, piece piececid.Piece, leaves []uint64) ([]devnetwitness.Proof, error) {
-		member, err := w.admission.Membership(ctx, w.chainCfg.ChainID, dataset, pieceID)
+		member, err := w.admission.MembershipForDataset(ctx, w.chainCfg.ChainID, incarnation, pieceID)
 		if err != nil {
 			return nil, err
 		}

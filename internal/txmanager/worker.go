@@ -30,6 +30,9 @@ type transactionChain interface {
 	SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (evm.Signed, error)
 	Broadcast(ctx context.Context, raw []byte) error
 	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value uint256.Int) (*evm.Inclusion, error)
+	CheckAppend(context.Context, evm.AppendBinding) (bool, error)
+	CheckAppendInclusion(context.Context, evm.AppendBinding, *evm.Inclusion) (bool, error)
+	AppendCancellation(context.Context, uint64) (uint64, error)
 }
 
 // ProofPolicy interprets retained Proving actions. All calls run outside
@@ -182,6 +185,14 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 			}
 			return a.db.stopBeforeIssue(ctx, claim)
 		}
+	} else if claim.appendBinding != nil {
+		valid, err := a.chain.CheckAppend(ctx, *claim.appendBinding)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return a.resolveObsoleteAppend(ctx, claim)
+		}
 	}
 	if claim.Signed == nil {
 		signed, err := a.sign(ctx, claim)
@@ -197,9 +208,17 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 			if !valid {
 				return a.db.stopBeforeIssue(ctx, claim)
 			}
+		} else if claim.appendBinding != nil {
+			valid, err := a.chain.CheckAppend(ctx, *claim.appendBinding)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return a.db.stopBeforeIssue(ctx, claim)
+			}
 		}
-		// First proof bytes become durable only at the final fence. An
-		// unissued obsolete action may release its nonce and hash identity.
+		// Record the original hash and exact bytes with the possibly-issued
+		// fence, then cross the external boundary.
 		if err := a.db.issueFirst(ctx, claim, signed); err != nil {
 			return err
 		}
@@ -227,6 +246,25 @@ func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
 		return err
 	}
 	signed, err := a.chain.SignReplacement(ctx, claim.Signed.Raw, data, gas)
+	if err != nil {
+		return err
+	}
+	if err := a.db.issueCancellation(ctx, claim, SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}); err != nil {
+		return err
+	}
+	return a.broadcast(ctx, claim, signed.Raw)
+}
+
+func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
+	if !claim.issued {
+		return a.db.stopBeforeIssue(ctx, claim)
+	}
+	dataset := claim.appendBinding.DatasetID
+	gas, err := a.chain.AppendCancellation(ctx, dataset)
+	if err != nil {
+		return err
+	}
+	signed, err := a.chain.SignReplacement(ctx, claim.Signed.Raw, evm.AppendCancellationData(dataset), gas)
 	if err != nil {
 		return err
 	}
@@ -280,15 +318,28 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 		// A canonical cancellation also rules out original inclusion at
 		// this nonce, even if interpreting the original receipt failed.
 		signed = claim.replacement
-		included, err = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, common.HexToHash(signed.Hash), true)
+		if isProof {
+			included, err = a.proof.ProofReceipt(receiptCtx, claim.operationID, claim.Call, common.HexToHash(signed.Hash), true)
+		} else {
+			included, err = a.chain.Receipt(receiptCtx, common.HexToHash(signed.Hash),
+				evm.AppendCancellationData(claim.appendBinding.DatasetID), uint256.Int{})
+		}
 		if err != nil || included == nil {
 			return false, errors.Join(originalErr, err)
 		}
 	}
 	result := Receipt{TxHash: signed.Hash, BlockHash: included.BlockHash.Hex(), BlockNumber: included.BlockNumber,
 		Success: included.Success, Raw: included.Raw}
-	if result.Success && !isProof {
-		result.DatasetID, result.PieceIDs = included.DataSetID, included.PieceIDs
+	if result.Success && !isProof && signed != claim.replacement {
+		if claim.appendBinding != nil {
+			result.Success, err = a.chain.CheckAppendInclusion(receiptCtx, *claim.appendBinding, included)
+			if err != nil {
+				return false, err
+			}
+		}
+		if result.Success {
+			result.DatasetID, result.PieceIDs = included.DataSetID, included.PieceIDs
+		}
 	}
 	err = a.db.RecordReceipt(receiptCtx, claim, result, recheckAfter)
 	if err == nil {

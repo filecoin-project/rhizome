@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the loopback Rhizome devnet with three writable Skiff providers."""
+"""Start the loopback Rhizome devnet with pre-provisioned Skiff destinations."""
 import argparse
 import base64
 from contextlib import ExitStack
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -17,7 +18,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,8 @@ RHIZOME_DB = 'postgresql://curio:curio-local-only@127.0.0.1:15432/rhizome?sslmod
 STATE_ARCHIVE = 'initialized.car.zst'
 GENESIS_CONFIG = 'genesis.json'
 DEPLOYMENT = 'deployment.json'
+BACKEND_CREATION_DEPTH = 2
+DATASETS_PER_PROVIDER = 2
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ WORKERS = (
     Worker('curio-1', 'curio', 'cql', 19042, 18080, 14701),
     Worker('curio-2', 'curio_2', 'cql-2', 19043, 18081, 14702),
     Worker('curio-3', 'curio_3', 'cql-3', 19044, 18082, 14703),
+    Worker('curio-4', 'curio_4', 'cql-4', 19045, 18083, 14704),
 )
 
 
@@ -69,8 +73,9 @@ def run_logged(log_path, *argv, **kwargs):
 def wait_for(label, timeout, check):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if check():
-            return
+        evidence = check()
+        if evidence:
+            return evidence
         time.sleep(1)
     raise RuntimeError(f'Timed out waiting for {label}')
 
@@ -216,16 +221,29 @@ def prepare_chain(work, node_argv, recipe, fwss_source, assembler, Authorization
         run(node_argv[0], 'export-state', '--rpc-url', RPC_ORIGIN, '--output', work / STATE_ARCHIVE)
 
 
+def restore_chain(stack, work, rpc, node_argv, archive, genesis):
+    config = work / 'node.json'
+    accounts, wallet = genesis['available_accounts'], genesis['wallet']
+    proc = start_node(stack, work, rpc, node_argv, 'fvm-anvil', config,
+                      '--state', archive, '--block-time', '1', '--accounts', len(accounts),
+                      '--mnemonic', wallet['mnemonic'], '--derivation-path', wallet['derivation_path'])
+    restored = json.loads(config.read_text())
+    keys = restored['private_keys']
+    if len(keys) != len(accounts) or [a.lower() for a in restored['available_accounts']] != [a.lower() for a in accounts]:
+        raise RuntimeError('Chain checkpoint and saved account metadata do not match')
+    return proc, keys
+
+
 def start_databases(stack, work, recipe):
     project = 'rhizome-dev-' + secrets.token_hex(5)
     compose = ('docker', 'compose', '-p', project)
     template = json.loads(run(*compose, '-f', recipe / 'compose.yaml', 'config', '--format', 'json',
                               capture_output=True, text=True).stdout)
-    # Three writable Skiff pools plus Rhizome share this server. PostgreSQL's
+    # Writable Skiff pools plus Rhizome share this server. PostgreSQL's
     # default 100 slots are not enough.
     template['services']['postgres']['command'] = ['postgres', '-c', 'max_connections=256']
     # Writable Skiff hardcodes the CQL keyspace. Use independent Cassandra
-    # nodes: three Scylla processes can exhaust the host's default AIO quota.
+    # nodes: multiple Scylla processes can exhaust the host's default AIO quota.
     cql = template['services'][WORKERS[0].cql_service]
     for worker in WORKERS:
         template['services'][worker.cql_service] = {
@@ -310,6 +328,55 @@ COMMIT;
     return proc
 
 
+def provision_dataset(payer, cast, rpc, worker, payee, client_id):
+    fields = [
+        {'name': 'clientDataSetId', 'type': 'uint256'},
+        {'name': 'payee', 'type': 'address'},
+        {'name': 'metadata', 'type': 'MetadataEntry[]'},
+    ]
+    signature = payer.sign('CreateDataSet', fields, {
+        'clientDataSetId': str(client_id), 'payee': payee, 'metadata': [],
+    })
+    extra = cast('abi-encode', 'f(address,uint256,string[],string[],bytes)',
+                 payer.signer, str(client_id), '[]', '[]', signature)
+    # Let Skiff relay the transaction and establish its local tracking so it
+    # can append and prove later. A direct verifier call would bypass tracking.
+    body = json.dumps({'recordKeeper': payer.contracts['fwss'], 'extraData': extra})
+    request = Request(worker.origin + '/pdp/data-sets', body.encode(), {'Content-Type': 'application/json'})
+    with urlopen(request, timeout=60) as response:
+        location = response.headers.get('Location', '')
+        match = re.fullmatch(r'/pdp/data-sets/created/(0x[0-9a-f]{64})', location)
+        if response.status != 201 or match is None:
+            raise RuntimeError(f'{worker.id}: unexpected dataset creation response: {response.status} {location!r}')
+    original_hash = match[1]
+
+    def confirmed():
+        with urlopen(worker.origin + location, timeout=5) as response:
+            status = json.load(response)
+        if status['createMessageHash'] != original_hash:
+            raise RuntimeError(f'{worker.id}: creation status did not match {original_hash}')
+        if status['txStatus'] == 'failed' or (status['txStatus'] == 'confirmed' and status['ok'] is False):
+            raise RuntimeError(f'{worker.id}: creation failed: {status}')
+        if status['txStatus'] != 'confirmed' or status['ok'] is not True or status['dataSetCreated'] is not True:
+            return None
+        tx_hash = status.get('confirmedTxHash', '')
+        dataset_id = status.get('dataSetId')
+        if not re.fullmatch(r'0x[0-9a-f]{64}', tx_hash) or not isinstance(dataset_id, int) or dataset_id <= 0:
+            raise RuntimeError(f'{worker.id}: invalid confirmed creation: {status}')
+        receipt = rpc(RPC, 'eth_getTransactionReceipt', [tx_hash])
+        if receipt is None or int(receipt['status'], 16) != 1:
+            return None
+        head = int(rpc(RPC, 'eth_blockNumber', []), 16)
+        if head - int(receipt['blockNumber'], 16) < BACKEND_CREATION_DEPTH:
+            return None
+        block = rpc(RPC, 'eth_getBlockByNumber', [receipt['blockNumber'], False])
+        if block is not None and block['hash'] == receipt['blockHash']:
+            return {'dataSetId': str(dataset_id), 'creationTxHash': tx_hash}
+        return None
+
+    return wait_for(f'{worker.id} dataset creation {original_hash} to reach confirmation depth', 120, confirmed)
+
+
 def start(a):
     os.umask(0o077)
     state_dir = a.state_dir.resolve(strict=True) if a.state_dir else None
@@ -330,7 +397,7 @@ def start(a):
     ).stdout.splitlines()
     recipe = Path(recipe)
     sys.path.insert(0, str(recipe))
-    from authorize import Authorization, rpc
+    from authorize import Authorization, cast, rpc
 
     node_argv = [anvil, '--host', '127.0.0.1', '--port', '18545']
     if a.actor_bundle:
@@ -343,7 +410,8 @@ def start(a):
             return
 
     genesis = json.loads((state_dir / GENESIS_CONFIG).read_text())
-    _, msp_key, payer_key, *worker_keys = genesis['private_keys']
+    if len(genesis['available_accounts']) != 3 + len(WORKERS):
+        raise RuntimeError('Chain checkpoint has the wrong provider count; regenerate it with --chain-only')
     _, msp, payer, *payees = genesis['available_accounts']
     manifest = json.loads((state_dir / DEPLOYMENT).read_text())
     if state_dir != work:
@@ -357,14 +425,9 @@ def start(a):
                './cmd/rhizome-devsigner', './cmd/rhizome')
 
     with ExitStack() as stack:
-        node_config = work / 'node.json'
-        processes = [start_node(stack, work, rpc, node_argv, 'fvm-anvil', node_config,
-                                '--state', archive, '--block-time', '1')]
-        node_info = json.loads(node_config.read_text())
-        if {address.lower() for address in node_info['available_accounts']} != {
-            address.lower() for address in genesis['available_accounts']
-        }:
-            raise RuntimeError('Chain checkpoint and saved account metadata do not match')
+        node, keys = restore_chain(stack, work, rpc, node_argv, archive, genesis)
+        _, msp_key, payer_key, *worker_keys = keys
+        processes = [node]
 
         project, compose_file, sql = start_databases(stack, work, recipe)
         curio_env = os.environ | manifest['curioEnv'] | {
@@ -378,12 +441,17 @@ def start(a):
             # loopback sources. Never expose these test SPs beyond loopback.
             'CURIO_PULL_ALLOW_INSECURE': '1',
         }
+        backend_payer = Authorization(SimpleNamespace(private_key=msp_key, rpc_url=RPC, timeout=60), manifest)
         providers, smoke_providers = [], []
         for worker, payee, key in zip(WORKERS, payees, worker_keys, strict=True):
             proc = start_worker(stack, work, skiff, sql, worker, curio_env, payee, key)
             processes.append(proc)
+            registry_id = backend_payer.uint(c['registry'], 'getProviderIdByAddress(address)(uint256)', payee)
+            if registry_id <= 0:
+                raise RuntimeError(f'{worker.id} is missing from the backend Service Provider Registry')
             providers.append({
-                'id': worker.id, 'base_url': worker.origin, 'audience': worker.id, 'payee': payee,
+                'id': worker.id, 'registry_id': registry_id,
+                'base_url': worker.origin, 'audience': worker.id, 'payee': payee,
                 'max_size': 64 << 10, 'approved': True, 'endorsed': worker == WORKERS[0],
                 'native_devnet': True,
             })
@@ -396,7 +464,7 @@ def start(a):
             'deployments': {'devnet': {'id': str(CHAIN_ID), 'rpc_url': RPC,
                                       'pdp': c['pdp'], 'fwss': c['fwss'], 'filecoin_pay': c['payments']}},
             'clients': [{'deployment': 'devnet', 'sender': msp, 'payee': msp, 'client': payer}],
-            'backend': {'deployment': 'devnet', 'payer': msp, 'creation_depth': 2},
+            'backend': {'deployment': 'devnet', 'payer': msp, 'creation_depth': BACKEND_CREATION_DEPTH},
             'signer_url': SIGNER, 'providers': providers,
             'grant': {'issuer': 'rhizome-dev', 'key_id': 'dev',
                       'signing_seed_file': str(work / 'grant-seed')},
@@ -426,16 +494,28 @@ def start(a):
         wait_for('devnet signer', 30, signer_ready)
         rhizome_env = os.environ | {'RHIZOME_MODE': 'devnet', 'RHIZOME_CONFIG': str(config_file)}
         run_logged(work / 'migrate.log', bin_dir / 'rhizome', 'migrate', env=rhizome_env)
+        for index, (worker, provider) in enumerate(zip(WORKERS, smoke_providers, strict=True)):
+            datasets = []
+            for slot in range(DATASETS_PER_PROVIDER):
+                # Reserve a deterministic nonce range separate from native
+                # pull simulations, whose creation nonce comes from a UUID.
+                client_id = (1 << 63) + index * DATASETS_PER_PROVIDER + slot
+                dataset = provision_dataset(backend_payer, cast, rpc, worker, provider['worker'], client_id)
+                run_logged(work / f'{worker.id}-register-{slot + 1}.log',
+                           bin_dir / 'rhizome', 'register-backend-dataset', worker.id,
+                           dataset['dataSetId'], dataset['creationTxHash'], env=rhizome_env)
+                datasets.append(dataset)
+            provider['backendDatasets'] = datasets
         rhizome = start_process(stack, work, 'rhizome', [bin_dir / 'rhizome', 'serve'], rhizome_env)
         processes.append(rhizome)
         wait_for('Rhizome readiness', 30,
                  lambda: check_running(*rhizome) is None and healthy(ADMIN + '/readyz'))
 
-        first = smoke_providers[0]
+        # Smoke evidence is written only after every fixture is registered and
+        # the service can accept admissions.
         write_json(work / 'smoke.json', {
             'rpcUrl': RPC, 'rhizomeEndpoint': f"{RHIZOME}/deployments/{CHAIN_ID}/{c['fwss'].lower()}",
-            'adminEndpoint': ADMIN, 'curioServiceURL': first['serviceURL'],
-            'retrievalURL': first['retrievalURL'], 'worker': first['worker'],
+            'adminEndpoint': ADMIN, 'backendCreationDepth': BACKEND_CREATION_DEPTH,
             'msp': msp, 'payer': payer, 'payerKey': payer_key, 'providers': smoke_providers,
             'chainId': CHAIN_ID, 'genesisTimestamp': int(genesis['genesis_timestamp']), 'contracts': c,
             'composeProject': project, 'composeFile': str(compose_file),

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
@@ -17,23 +18,22 @@ import (
 
 const (
 	CallerClient  = "client"
-	callerProving = "proving"
+	CallerProving = "proving"
 )
 
 var (
 	ErrNotFound  = errors.New("txmanager: no claimable transaction")
 	ErrConflict  = errors.New("txmanager: conflicting transaction evidence")
 	ErrLostClaim = errors.New("txmanager: work claim expired or superseded")
+	ErrStopped   = errors.New("txmanager: request stopped before signing")
 	ErrInvalid   = errors.New("txmanager: invalid input or transition")
 )
 
 var errStaleObservation = errors.New("txmanager: chain branch changed during observation")
 
-// Wakes makes the request caller due in the publisher's transaction. The
-// callbacks may only write scheduling state, without locking domain rows.
+// Wakes schedules the Client dataset without taking its domain lock.
 type Wakes struct {
-	Client  func(ctx context.Context, tx pgx.Tx, admissionID pgtype.UUID) error
-	Proving func(ctx context.Context, tx pgx.Tx, datasetID, actionID pgtype.UUID) error
+	Dataset func(ctx context.Context, tx pgx.Tx, datasetID pgtype.UUID) error
 }
 
 type Store struct {
@@ -66,19 +66,20 @@ type Receipt struct {
 }
 
 type Claim struct {
-	ID, State   string
-	Generation  int64
-	SenderNonce *uint64
-	Call        Call
-	Signed      *SignedTx
-	Receipt     *receiptBlock
-	operationID pgtype.UUID
-	fwss        string
-	callerScope string
-	issued      bool
-	replacement *SignedTx
-	requestID   pgtype.UUID
-	branch      int64
+	ID, State     string
+	Generation    int64
+	SenderNonce   *uint64
+	Call          Call
+	Signed        *SignedTx
+	Receipt       *receiptBlock
+	operationID   pgtype.UUID
+	fwss          string
+	callerScope   string
+	issued        bool
+	replacement   *SignedTx
+	requestID     pgtype.UUID
+	branch        int64
+	appendBinding *evm.AppendBinding
 }
 
 type claimScope struct {
@@ -127,6 +128,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		c.Call = readCall(call)
 		c.State = call.State
 		c.branch = call.Branch
+		c.appendBinding = appendBinding(&call)
 
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
@@ -208,7 +210,7 @@ func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue 
 	}
 	return s.withClaimLocks(ctx, c, issue, basis, func(q *transactions.Queries, w lockedWork) error {
 		if w.SenderNonce == nil || w.ReceiptBlockHash.Valid || w.HasCancellation ||
-			(!issue && w.CallerModule == callerProving) {
+			(!issue && w.CallerModule == CallerProving) {
 			return ErrInvalid
 		}
 		if issue {
@@ -262,7 +264,7 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 		return ErrInvalid
 	}
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.CallerModule != callerProving || w.SenderNonce == nil || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
+		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.SenderNonce == nil || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
@@ -274,7 +276,7 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 
 func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.CallerModule != callerProving || w.Issued || w.ReceiptBlockHash.Valid {
+		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.Issued || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
 		// The lane permits no newer assignment until its holder is consumed or
@@ -347,7 +349,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		return fmt.Errorf("%w: unsuccessful receipt carries admission IDs", ErrInvalid)
 	}
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce == nil || !w.Signed || (w.CallerModule == callerProving && hash == "") {
+		if w.SenderNonce == nil || !w.Signed || (w.CallerModule == CallerProving && hash == "") {
 			return fmt.Errorf("%w: missing executed transaction identity", ErrInvalid)
 		}
 		attempt, err := q.ReceiptAttempt(ctx, transactions.ReceiptAttemptParams{ID: w.id, Hash: hash})
@@ -364,9 +366,9 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		case receipt.Success:
 			state = "confirmed"
 		}
-		if w.CallerModule == callerProving {
+		if w.CallerModule == CallerProving || attempt == 2 {
 			if !w.Issued || receipt.DatasetID != nil || len(receipt.PieceIDs) != 0 {
-				return fmt.Errorf("%w: receipt is not an outcome of an issued proving attempt", ErrInvalid)
+				return fmt.Errorf("%w: receipt is not an outcome of an issued proof or cancellation", ErrInvalid)
 			}
 		} else if receipt.Success {
 			expected := w.ExpectedDatasetID
@@ -475,19 +477,16 @@ type lockedWork struct {
 }
 
 func (s *Store) wake(ctx context.Context, w lockedWork) error {
-	switch w.CallerModule {
-	case CallerClient:
-		if s.wakes.Client != nil {
-			return s.wakes.Client(ctx, w.tx, w.WakeKey)
-		}
-	case callerProving:
-		if s.wakes.Proving != nil {
-			return s.wakes.Proving(ctx, w.tx, w.WakeKey, w.id)
-		}
-	default:
-		return fmt.Errorf("%w: unsupported transaction caller %q", ErrInvalid, w.CallerModule)
+	if err := transactions.New(w.tx).MarkApplicationDue(ctx, w.id); err != nil {
+		return err
 	}
-	return fmt.Errorf("%w: missing transaction outcome wake for %q", ErrInvalid, w.CallerModule)
+	if s.wakes.Dataset != nil {
+		return s.wakes.Dataset(ctx, w.tx, w.WakeKey)
+	}
+	if w.CallerModule == CallerProving {
+		return fmt.Errorf("%w: missing proof dataset wake", ErrInvalid)
+	}
+	return nil
 }
 
 func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*transactions.Queries, lockedWork) error) error {

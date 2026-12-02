@@ -9,12 +9,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
-	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
@@ -68,7 +66,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	dueProof()
 	pass()
 
-	admissions := clientservice.NewStore(pools[0], requests, storage.New(pools[0]))
+	admissions := admissionsForTest(pools[0], requests)
 	input := acceptance(scopedUploads(t, ctx, admissions), 91)
 	input.Call.Sender, input.Call.Target = call.Sender, call.Target
 	admission := must(admissions.Accept(ctx, input))(t)

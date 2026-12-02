@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -77,6 +78,7 @@ func requireTransactionScopes(configured []clientConfig, required []txmanager.Ex
 
 type providerConfig struct {
 	ID                                 string `yaml:"id"`
+	RegistryID                         uint64 `yaml:"registry_id"`
 	BaseURL                            string `yaml:"base_url"`
 	Audience                           string `yaml:"audience"`
 	Payee                              string `yaml:"payee"`
@@ -96,20 +98,23 @@ func (p providerConfig) scope(issuer string) string {
 	if p.NativeDevnet {
 		profile = "native-devnet"
 	}
-	fields, _ := json.Marshal([]string{"rhizome-provider:v2", profile, issuer, p.Audience,
-		common.HexToAddress(p.Payee).Hex(), p.PDPURL, p.CreationURL, p.RetrievalURL, p.PullURL, p.PullStatusURL, p.RefreshURL})
+	fields, _ := json.Marshal([]string{"rhizome-provider:v3", profile, issuer, p.Audience,
+		strconv.FormatUint(p.RegistryID, 10), common.HexToAddress(p.Payee).Hex(),
+		p.PDPURL, p.CreationURL, p.RetrievalURL, p.PullURL, p.PullStatusURL, p.RefreshURL})
 	digest := sha256.Sum256(fields)
 	return hex.EncodeToString(digest[:])
 }
 
 func loadProviders(providers []providerConfig) ([]providerConfig, error) {
 	seen := make(map[string]bool, len(providers))
+	seenRegistry := make(map[uint64]bool, len(providers))
 	for i := range providers {
 		p := &providers[i]
-		if p.ID == "" || seen[p.ID] || !validAddress(p.Payee) || p.Audience == "" {
-			return nil, errors.New("provider requires unique ID, payee and audience")
+		if p.ID == "" || seen[p.ID] || p.RegistryID == 0 || seenRegistry[p.RegistryID] || !validAddress(p.Payee) || p.Audience == "" {
+			return nil, errors.New("provider requires unique id and positive registry_id, payee and audience")
 		}
 		seen[p.ID] = true
+		seenRegistry[p.RegistryID] = true
 		u, err := url.Parse(p.BaseURL)
 		if err != nil || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
 			return nil, fmt.Errorf("provider %q requires an origin as base_url", p.ID)

@@ -13,15 +13,21 @@ const batchCandidates = `-- name: BatchCandidates :many
 SELECT id::text AS id, piece_cid FROM (
     SELECT DISTINCT ON (commitment_root) id, piece_cid, commit_by
     FROM storage_batch_ready_placements
-    WHERE provider_id = $1 AND retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
+    WHERE provider_id = $1 AND provider_scope = $2
+    AND required_profile = $3
+    AND registry_id = $4::numeric
+    AND retained_until > statement_timestamp() + $5::bigint * interval '1 millisecond'
     ORDER BY commitment_root, commit_by, id
-) AS ready ORDER BY commit_by, ready.id LIMIT $3
+) AS ready ORDER BY commit_by, ready.id LIMIT $6
 `
 
 type BatchCandidatesParams struct {
-	ProviderID    string
-	ReadyMarginMs int64
-	BatchLimit    int32
+	ProviderID      string
+	ProviderScope   string
+	RequiredProfile string
+	RegistryID      uint64
+	ReadyMarginMs   int64
+	BatchLimit      int32
 }
 
 type BatchCandidatesRow struct {
@@ -30,7 +36,14 @@ type BatchCandidatesRow struct {
 }
 
 func (q *Queries) BatchCandidates(ctx context.Context, arg BatchCandidatesParams) ([]BatchCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, batchCandidates, arg.ProviderID, arg.ReadyMarginMs, arg.BatchLimit)
+	rows, err := q.db.Query(ctx, batchCandidates,
+		arg.ProviderID,
+		arg.ProviderScope,
+		arg.RequiredProfile,
+		arg.RegistryID,
+		arg.ReadyMarginMs,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -60,98 +73,92 @@ func (q *Queries) ConsumeBatchReadiness(ctx context.Context, batchID string) err
 }
 
 const countPendingBatches = `-- name: CountPendingBatches :one
-SELECT count(*) FROM storage_applicable_batches b JOIN storage_backend_operations op ON op.id = b.id
-WHERE b.dataset_id = $1::text::uuid AND op.provider_id = $2 AND op.kind = 'add'
-AND op.abandoned_at IS NULL AND op.effect_tx_hash IS NULL AND op.plan_until > clock_timestamp()
+SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
+WHERE d.provider_id = $1 AND d.provider_scope = $2
+AND d.profile = $3 AND d.lost_at IS NULL
+AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp()
+AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
 `
 
 type CountPendingBatchesParams struct {
-	DatasetID  string
-	ProviderID string
+	ProviderID      string
+	ProviderScope   string
+	RequiredProfile string
 }
 
 func (q *Queries) CountPendingBatches(ctx context.Context, arg CountPendingBatchesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countPendingBatches, arg.DatasetID, arg.ProviderID)
+	row := q.db.QueryRow(ctx, countPendingBatches, arg.ProviderID, arg.ProviderScope, arg.RequiredProfile)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
 }
 
-const createDataset = `-- name: CreateDataset :exec
-INSERT INTO storage_datasets (id, provider_id) VALUES ($1::text::uuid, $2)
+const dueBatchDestination = `-- name: DueBatchDestination :one
+SELECT p.provider_id, p.provider_scope, p.required_profile, p.registry_id::uint64 AS registry_id
+FROM storage_batch_ready_placements p
+JOIN ROWS FROM (unnest($1::text[]), unnest($2::text[])) AS target(id, scope)
+    ON (target.id, target.scope) = (p.provider_id, p.provider_scope)
+WHERE p.retained_until > statement_timestamp() + $3::bigint * interval '1 millisecond'
+AND EXISTS (SELECT 1 FROM storage_eligible_destinations d
+    WHERE (d.provider_id, d.provider_scope, d.registry_id, d.profile) = (p.provider_id, p.provider_scope, p.registry_id, p.required_profile))
+GROUP BY p.provider_id, p.provider_scope, p.required_profile, p.registry_id
+HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment_root) >= $4::bigint)
+AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
+    WHERE (d.provider_id, d.provider_scope, d.profile) = (p.provider_id, p.provider_scope, p.required_profile)
+    AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
+    AND (b.issued_at IS NOT NULL OR b.frozen_at > d.new_work_after)
+    AND b.plan_until > statement_timestamp()) < $5::bigint
+ORDER BY min(p.commit_by), p.provider_id, p.provider_scope, p.required_profile, p.registry_id LIMIT 1
 `
 
-type CreateDatasetParams struct {
-	ID         string
-	ProviderID string
-}
-
-func (q *Queries) CreateDataset(ctx context.Context, arg CreateDatasetParams) error {
-	_, err := q.db.Exec(ctx, createDataset, arg.ID, arg.ProviderID)
-	return err
-}
-
-const dueBatchProvider = `-- name: DueBatchProvider :one
-SELECT p.provider_id FROM storage_batch_ready_placements p
-JOIN unnest($1::text[]) WITH ORDINALITY AS target(id, ordinal) ON target.id = p.provider_id
-LEFT JOIN storage_dataset_slots slot ON slot.provider_id = p.provider_id
-LEFT JOIN storage_datasets d ON d.id = slot.current_id
-LEFT JOIN storage_backend_operations creation ON creation.id = d.id
-WHERE p.retained_until > statement_timestamp() + $2::bigint * interval '1 millisecond'
-AND coalesce(slot.retry_after <= statement_timestamp(), true)
-AND (slot.current_id IS NULL OR d.ready_for_additions
-    AND creation.intent ->> 'ProviderScope' = ($3::text[])[target.ordinal::integer])
-AND (SELECT count(*) FROM storage_applicable_batches b JOIN storage_backend_operations op ON op.id = b.id
-    WHERE b.dataset_id = slot.current_id AND op.provider_id = p.provider_id AND op.kind = 'add'
-    AND op.abandoned_at IS NULL AND op.effect_tx_hash IS NULL
-    AND op.plan_until > statement_timestamp()) < $4::bigint
-GROUP BY p.provider_id, slot.current_id
-HAVING slot.current_id IS NULL OR min(p.commit_by) <= statement_timestamp() OR
-    count(DISTINCT p.commitment_root) >= $5::bigint
-ORDER BY min(p.commit_by), p.provider_id LIMIT 1
-`
-
-type DueBatchProviderParams struct {
+type DueBatchDestinationParams struct {
 	EligibleProviders []string
-	ReadyMarginMs     int64
 	ProviderScopes    []string
-	MaxPending        int64
+	ReadyMarginMs     int64
 	BatchLimit        int64
+	MaxPending        int64
 }
 
-func (q *Queries) DueBatchProvider(ctx context.Context, arg DueBatchProviderParams) (string, error) {
-	row := q.db.QueryRow(ctx, dueBatchProvider,
+type DueBatchDestinationRow struct {
+	ProviderID      string
+	ProviderScope   string
+	RequiredProfile string
+	RegistryID      uint64
+}
+
+func (q *Queries) DueBatchDestination(ctx context.Context, arg DueBatchDestinationParams) (DueBatchDestinationRow, error) {
+	row := q.db.QueryRow(ctx, dueBatchDestination,
 		arg.EligibleProviders,
-		arg.ReadyMarginMs,
 		arg.ProviderScopes,
-		arg.MaxPending,
+		arg.ReadyMarginMs,
 		arg.BatchLimit,
+		arg.MaxPending,
 	)
-	var provider_id string
-	err := row.Scan(&provider_id)
-	return provider_id, err
-}
-
-const ensureSlot = `-- name: EnsureSlot :exec
-INSERT INTO storage_dataset_slots (provider_id) VALUES ($1) ON CONFLICT DO NOTHING
-`
-
-func (q *Queries) EnsureSlot(ctx context.Context, providerID string) error {
-	_, err := q.db.Exec(ctx, ensureSlot, providerID)
-	return err
+	var i DueBatchDestinationRow
+	err := row.Scan(
+		&i.ProviderID,
+		&i.ProviderScope,
+		&i.RequiredProfile,
+		&i.RegistryID,
+	)
+	return i, err
 }
 
 const freezeBatch = `-- name: FreezeBatch :exec
-INSERT INTO storage_batches (id, dataset_id, target_dataset_id, target_creation_generation)
-VALUES ($1::text::uuid, $2::text::uuid, $3::numeric,
-    $4)
+INSERT INTO storage_batches (id, dataset_id, target_dataset_id, required_profile, nonce, intent, plan_until)
+VALUES ($1::text::uuid, $2::text::uuid, $3::numeric, $4,
+    $5::numeric, $6::jsonb,
+    clock_timestamp() + $7::bigint * interval '1 millisecond')
 `
 
 type FreezeBatchParams struct {
-	ID                       string
-	DatasetID                string
-	TargetDatasetID          uint64
-	TargetCreationGeneration int64
+	ID              string
+	DatasetID       string
+	TargetDatasetID uint64
+	RequiredProfile string
+	Nonce           uint64
+	Intent          []byte
+	PlanBudgetMs    int64
 }
 
 func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error {
@@ -159,7 +166,10 @@ func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error 
 		arg.ID,
 		arg.DatasetID,
 		arg.TargetDatasetID,
-		arg.TargetCreationGeneration,
+		arg.RequiredProfile,
+		arg.Nonce,
+		arg.Intent,
+		arg.PlanBudgetMs,
 	)
 	return err
 }
@@ -181,84 +191,77 @@ func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntries
 	return err
 }
 
-const freezeOperation = `-- name: FreezeOperation :exec
-INSERT INTO storage_backend_operations (id, provider_id, kind, nonce, intent, plan_until)
-VALUES ($1::text::uuid, $2, $3, $4::numeric, $5::jsonb,
-    clock_timestamp() + $6::bigint * interval '1 millisecond')
+const lockBatchCandidateSources = `-- name: LockBatchCandidateSources :exec
+SELECT s.id FROM unnest($1::text[]) AS candidate(id)
+JOIN storage_placements p ON p.id = candidate.id::uuid
+JOIN storage_staged_sources s ON s.id = p.source_id
+ORDER BY s.piece_cid, s.provider_id COLLATE "C", s.provider_scope COLLATE "C",
+    s.reference COLLATE "C", s.access_mode COLLATE "C", s.access_scope COLLATE "C" FOR SHARE OF s
 `
 
-type FreezeOperationParams struct {
-	ID           string
-	ProviderID   string
-	Kind         string
-	Nonce        uint64
-	Intent       []byte
-	PlanBudgetMs int64
-}
-
-func (q *Queries) FreezeOperation(ctx context.Context, arg FreezeOperationParams) error {
-	_, err := q.db.Exec(ctx, freezeOperation,
-		arg.ID,
-		arg.ProviderID,
-		arg.Kind,
-		arg.Nonce,
-		arg.Intent,
-		arg.PlanBudgetMs,
-	)
+func (q *Queries) LockBatchCandidateSources(ctx context.Context, placementIds []string) error {
+	_, err := q.db.Exec(ctx, lockBatchCandidateSources, placementIds)
 	return err
 }
 
-const lockDataset = `-- name: LockDataset :one
-SELECT (b.intent ->> 'ProviderScope')::text AS provider_scope, d.ready_for_additions,
-    coalesce(b.effect_tx_hash, '')::text AS effect_tx_hash, coalesce(b.effect_block_hash, '')::text AS effect_block_hash,
-    coalesce(b.effect_block_number, 0)::uint64 AS effect_block_number,
-    coalesce(d.assigned_dataset_id, 0)::uint64 AS assigned_dataset_id, b.nonce, d.confirmation_generation
-FROM storage_datasets d JOIN storage_backend_operations b ON b.id = d.id
-WHERE d.id = $1::text::uuid FOR UPDATE OF d
+const lockBatchDestination = `-- name: LockBatchDestination :exec
+SELECT pg_advisory_xact_lock(hashtextextended(
+    json_build_array('storage batch destination', $1::text,
+        $2::text, $3::text)::text, 0))
 `
 
-type LockDatasetRow struct {
-	ProviderScope          string
-	ReadyForAdditions      bool
-	EffectTxHash           string
-	EffectBlockHash        string
-	EffectBlockNumber      uint64
-	AssignedDatasetID      uint64
-	Nonce                  uint64
-	ConfirmationGeneration int64
+type LockBatchDestinationParams struct {
+	ProviderID      string
+	ProviderScope   string
+	RequiredProfile string
 }
 
-func (q *Queries) LockDataset(ctx context.Context, id string) (LockDatasetRow, error) {
-	row := q.db.QueryRow(ctx, lockDataset, id)
-	var i LockDatasetRow
-	err := row.Scan(
-		&i.ProviderScope,
-		&i.ReadyForAdditions,
-		&i.EffectTxHash,
-		&i.EffectBlockHash,
-		&i.EffectBlockNumber,
-		&i.AssignedDatasetID,
-		&i.Nonce,
-		&i.ConfirmationGeneration,
+func (q *Queries) LockBatchDestination(ctx context.Context, arg LockBatchDestinationParams) error {
+	_, err := q.db.Exec(ctx, lockBatchDestination, arg.ProviderID, arg.ProviderScope, arg.RequiredProfile)
+	return err
+}
+
+const lockNextDataset = `-- name: LockNextDataset :one
+SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
+FROM storage_datasets
+WHERE provider_id = $1 AND provider_scope = $2
+AND profile = $3 AND new_work_after IS NOT NULL
+AND registry_id = $4::numeric
+ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE
+`
+
+type LockNextDatasetParams struct {
+	ProviderID      string
+	ProviderScope   string
+	RequiredProfile string
+	RegistryID      uint64
+}
+
+type LockNextDatasetRow struct {
+	ID                  string
+	AssignedDatasetID   uint64
+	ClientDatasetID     uint64
+	CreationTxHash      string
+	CreationBlockHash   string
+	CreationBlockNumber uint64
+}
+
+func (q *Queries) LockNextDataset(ctx context.Context, arg LockNextDatasetParams) (LockNextDatasetRow, error) {
+	row := q.db.QueryRow(ctx, lockNextDataset,
+		arg.ProviderID,
+		arg.ProviderScope,
+		arg.RequiredProfile,
+		arg.RegistryID,
 	)
-	return i, err
-}
-
-const lockSlot = `-- name: LockSlot :one
-SELECT coalesce(current_id::text, '')::text AS current_id,
-    coalesce(retry_after > clock_timestamp(), false)::boolean AS cooled
-FROM storage_dataset_slots WHERE provider_id = $1 FOR UPDATE
-`
-
-type LockSlotRow struct {
-	CurrentID string
-	Cooled    bool
-}
-
-func (q *Queries) LockSlot(ctx context.Context, providerID string) (LockSlotRow, error) {
-	row := q.db.QueryRow(ctx, lockSlot, providerID)
-	var i LockSlotRow
-	err := row.Scan(&i.CurrentID, &i.Cooled)
+	var i LockNextDatasetRow
+	err := row.Scan(
+		&i.ID,
+		&i.AssignedDatasetID,
+		&i.ClientDatasetID,
+		&i.CreationTxHash,
+		&i.CreationBlockHash,
+		&i.CreationBlockNumber,
+	)
 	return i, err
 }
 
@@ -267,16 +270,15 @@ SELECT p.id::text AS id, (p.commit_by <= statement_timestamp())::boolean AS due
 FROM unnest($1::text[]) WITH ORDINALITY AS candidate(id, entry_index)
 JOIN storage_batch_ready_placements p ON p.id = candidate.id::uuid
 WHERE p.retained_until > clock_timestamp() + $2::bigint * interval '1 millisecond'
-AND (SELECT count(DISTINCT x.provider_id) FROM storage_established_placements x WHERE x.piece_cid = p.piece_cid
-    AND x.provider_id = ANY($3::text[])) < $4::bigint
+AND (SELECT count(DISTINCT x.registry_id) FROM storage_established_placements x
+    WHERE (x.piece_cid, x.required_profile) = (p.piece_cid, p.required_profile)) < $3::bigint
 ORDER BY candidate.entry_index
 `
 
 type RecheckBatchCandidatesParams struct {
-	PlacementIds      []string
-	ReadyMarginMs     int64
-	EligibleProviders []string
-	ProtectionTarget  int64
+	PlacementIds     []string
+	ReadyMarginMs    int64
+	ProtectionTarget int64
 }
 
 type RecheckBatchCandidatesRow struct {
@@ -285,12 +287,7 @@ type RecheckBatchCandidatesRow struct {
 }
 
 func (q *Queries) RecheckBatchCandidates(ctx context.Context, arg RecheckBatchCandidatesParams) ([]RecheckBatchCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, recheckBatchCandidates,
-		arg.PlacementIds,
-		arg.ReadyMarginMs,
-		arg.EligibleProviders,
-		arg.ProtectionTarget,
-	)
+	rows, err := q.db.Query(ctx, recheckBatchCandidates, arg.PlacementIds, arg.ReadyMarginMs, arg.ProtectionTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -310,16 +307,10 @@ func (q *Queries) RecheckBatchCandidates(ctx context.Context, arg RecheckBatchCa
 }
 
 const selectDataset = `-- name: SelectDataset :exec
-UPDATE storage_dataset_slots SET current_id = $1::text::uuid, retry_after = NULL
-WHERE provider_id = $2
+UPDATE storage_datasets SET last_selected_at = clock_timestamp() WHERE id = $1::text::uuid
 `
 
-type SelectDatasetParams struct {
-	DatasetID  string
-	ProviderID string
-}
-
-func (q *Queries) SelectDataset(ctx context.Context, arg SelectDatasetParams) error {
-	_, err := q.db.Exec(ctx, selectDataset, arg.DatasetID, arg.ProviderID)
+func (q *Queries) SelectDataset(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, selectDataset, id)
 	return err
 }

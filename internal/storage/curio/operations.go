@@ -25,15 +25,9 @@ func NewOperations(commit *commitment.Client, staging *staging.Client, retrieval
 }
 
 func (p Operations) Prepare(ctx context.Context, intent storage.Intent) ([]byte, error) {
-	var op commitment.Operation
-	var err error
-	if intent.Creation == nil {
-		op, err = p.commit.PrepareCreate(ctx, intent.Nonce)
-	} else {
-		op, err = p.commit.PrepareAdd(ctx, backendInclusion(intent.Creation), intent.Nonce, intent.PieceCIDs)
-	}
+	op, err := p.commit.PrepareAdd(ctx, backendInclusion(intent.Creation), intent.Nonce, intent.PieceCIDs)
 	if err != nil {
-		return nil, err
+		return nil, commitmentError(err)
 	}
 	return json.Marshal(op)
 }
@@ -45,12 +39,19 @@ func (p Operations) Submit(ctx context.Context, request []byte, creation *storag
 	}
 	hash, err := p.commit.Submit(ctx, op, backendInclusion(creation))
 	if err != nil {
-		return "", err
+		return "", commitmentError(err)
 	}
 	return hash.Hex(), nil
 }
 
-func (p Operations) Observe(ctx context.Context, request []byte, originalHash string, previous *storage.Inclusion) (storage.Observation, error) {
+func commitmentError(err error) error {
+	if errors.Is(err, commitment.ErrDatasetCreationLost) {
+		return storage.ErrDatasetCreationLost
+	}
+	return err
+}
+
+func (p Operations) Observe(ctx context.Context, request []byte, originalHash string, creation, previous *storage.Inclusion) (storage.Observation, error) {
 	if originalHash == "" {
 		return storage.Observation{}, nil
 	}
@@ -65,7 +66,7 @@ func (p Operations) Observe(ctx context.Context, request []byte, originalHash st
 	if err := json.Unmarshal(request, &op); err != nil {
 		return storage.Observation{}, err
 	}
-	result, err := p.commit.Observe(ctx, op, hash, backendInclusion(previous))
+	result, err := p.commit.Observe(ctx, op, hash, backendInclusion(creation), backendInclusion(previous))
 	observed := storage.Observation{Failed: result.Failed, Orphaned: result.Orphaned}
 	if inclusion := result.Inclusion; inclusion != nil {
 		observed.Inclusion = &storage.Inclusion{
@@ -77,7 +78,7 @@ func (p Operations) Observe(ctx context.Context, request []byte, originalHash st
 			observed.Inclusion.BlockHash = inclusion.BlockHash.Hex()
 		}
 	}
-	return observed, err
+	return observed, commitmentError(err)
 }
 
 func backendInclusion(i *storage.Inclusion) *commitment.Inclusion {

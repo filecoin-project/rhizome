@@ -20,8 +20,19 @@ const runCommand = promisify(execFile)
 const config = JSON.parse(await readFile(join(run, 'smoke.json'), 'utf8'))
 const { rhizomeEndpoint, providers } = config
 for (const url of [config.rpcUrl, rhizomeEndpoint, config.adminEndpoint]) assertLoopback(url)
-assert.equal(providers?.length, 3, 'smoke requires three real Curio providers')
+const protectionTarget = 3
+assert(providers.length > protectionTarget, 'smoke needs an eligible Curio provider beyond the protection target')
 assert.equal(new Set(providers.map(({ id }) => id)).size, providers.length)
+const backendDatasets = new Map()
+for (const provider of providers) {
+  assert(provider.backendDatasets.length >= 2, `rotation requires multiple datasets at ${provider.id}`)
+  for (const { dataSetId, creationTxHash } of provider.backendDatasets) {
+    assert.match(dataSetId, /^[1-9][0-9]*$/)
+    assert.match(creationTxHash, /^0x[0-9a-f]{64}$/)
+    assert(!backendDatasets.has(dataSetId), `duplicate fixture dataset ${dataSetId}`)
+    backendDatasets.set(dataSetId, { provider, creationTxHash })
+  }
+}
 const uploadProviders = new Map(providers.map((provider) => {
   const serviceURL = assertLoopback(provider.serviceURL)
   const retrievalURL = assertLoopback(provider.retrievalURL)
@@ -99,49 +110,79 @@ async function pdpTransaction(hash, sender, abi = chain.contracts.pdp.abi) {
   return { receipt, ...decodeFunctionData({ abi, data: tx.input }) }
 }
 
+async function checkRegistrations() {
+  const rows = await databaseJSON(`
+    SELECT coalesce(json_agg(json_build_object(
+      'providerId', provider_id,
+      'dataSetId', assigned_dataset_id::text,
+      'creationTxHash', creation_tx_hash
+    )), '[]'::json)
+    FROM storage_datasets
+    WHERE profile = 'standard' AND eligible AND lost_at IS NULL
+  `)
+  assert.equal(rows.length, backendDatasets.size, 'smoke requires all fixture destinations registered before admission')
+  for (const { providerId, dataSetId, creationTxHash } of rows) {
+    const registration = backendDatasets.get(dataSetId)
+    assert(registration, `unexpected registered backend dataset ${dataSetId}`)
+    assert.equal(providerId, registration.provider.id)
+    assert.equal(creationTxHash, registration.creationTxHash)
+  }
+}
+
 async function waitForBackend(uploads) {
   const pieces = uploads.map(({ pieceCid }, index) => {
     const bytes = Piece.from(pieceCid).toHex().slice(2)
     return `(${index}, decode('${bytes}', 'hex'))`
   }).join(', ')
-  return waitUntil('established placements on all three Curio providers', async () => {
+  return waitUntil('established standard protection for each piece', async () => {
     const rows = await databaseJSON(`
       WITH wanted(idx, cid) AS (VALUES ${pieces})
       SELECT coalesce(json_agg(json_build_object(
         'index', wanted.idx,
         'providerId', p.provider_id,
         'placementId', p.id,
-        'dataSetId', p.dataset_id::text,
+        'dataSetId', d.assigned_dataset_id::text,
+        'creationTxHash', d.creation_tx_hash,
         'pieceId', p.piece_id::text,
-        'txHash', op.effect_tx_hash
-      ) ORDER BY wanted.idx, p.id), '[]'::json)
+        'txHash', b.effect_tx_hash
+      ) ORDER BY wanted.idx, p.provider_id, p.id), '[]'::json)
       FROM wanted
-      JOIN storage_established_placements p ON p.piece_cid = wanted.cid
+      JOIN storage_established_placements p ON p.piece_cid = wanted.cid AND p.required_profile = 'standard'
       JOIN storage_batch_entries e ON e.placement_id = p.id
-      JOIN storage_backend_operations op ON op.id = e.batch_id
+      JOIN storage_batches b ON b.id = e.batch_id
+      JOIN storage_datasets d ON d.id = b.dataset_id AND d.profile = p.required_profile
+        AND d.provider_id = p.provider_id AND d.provider_scope = p.provider_scope AND d.assigned_dataset_id = p.dataset_id
     `)
-    const backend = providers.map(({ id }) => {
-      const placements = uploads.map(({ pieceCid }, index) => {
-        const matching = rows.filter((row) => row.providerId === id && row.index === index)
-        assert(matching.length <= 1, `Curio ${id} has duplicate established placements for ${pieceCid}`)
-        const [row] = matching
-        return row && { cid: pieceCid, placementId: row.placementId, pieceId: row.pieceId, txHash: row.txHash, dataSetId: row.dataSetId }
-      })
-      if (placements.some((placement) => !placement)) return null
-      const dataSetId = placements[0].dataSetId
-      assert(placements.every((placement) => placement.dataSetId === dataSetId), `Curio ${id} did not reuse its backend dataset`)
-      return { providerId: id, dataSetId, placements }
-    })
-    return backend.every(Boolean) ? backend : null
+    const covered = uploads.map((_, index) =>
+      [...new Set(rows.filter((row) => row.index === index).map(({ providerId }) => providerId))].sort())
+    if (covered.some((ids) => ids.length < protectionTarget)) return null
+    assert(covered.every((ids) => ids.length === protectionTarget), 'protection target counts distinct SPs, not destinations')
+    const statuses = await Promise.all(uploads.map(({ pieceCid }) =>
+      getJSON(config.adminEndpoint, `/storage/protection/${pieceCid}`, { pendingOn503: true })))
+    if (statuses.some((status) => !status || status.establishedProviders.length < protectionTarget || status.plannedProviders.length > 0)) {
+      return null
+    }
+    for (const [index, status] of statuses.entries()) {
+      assert.deepEqual(status.establishedProviders, covered[index], 'protection status must match established memberships')
+    }
+    for (const row of rows) {
+      const registration = backendDatasets.get(row.dataSetId)
+      assert(registration, `placement used a backend dataset not provisioned by this run: ${row.dataSetId}`)
+      assert.equal(row.providerId, registration.provider.id)
+      assert.equal(row.creationTxHash, registration.creationTxHash)
+    }
+    return rows
   }, 120_000)
 }
 
-async function checkBackend(provider, backend, data) {
-  const dataSetId = BigInt(backend.dataSetId)
+async function checkBackend(dataSetId, placements, pieces) {
+  const { provider, creationTxHash } = backendDatasets.get(dataSetId)
   const { id, worker, serviceURL } = provider
-  assert.notEqual(backend.placements[0].pieceId, backend.placements[1].pieceId)
+  dataSetId = BigInt(dataSetId)
+  assert.equal(new Set(placements.map(({ pieceId }) => pieceId)).size, placements.length)
   const [created, ...duplicates] = await pdpEvents('DataSetCreated', dataSetId)
   assert(created && duplicates.length === 0, 'backend dataset must have exactly one canonical creation')
+  assert.equal(created.transactionHash, creationTxHash, 'backend placement did not use the registered creation')
   assert(isAddressEqual(created.args.storageProvider, worker))
   const create = await pdpTransaction(created.transactionHash, worker)
   assert.equal(create.functionName, 'createDataSet', 'backend must use standalone CreateDataSet, not create-and-add')
@@ -153,15 +194,16 @@ async function checkBackend(provider, backend, data) {
   const tracked = await getJSON(serviceURL, `/pdp/data-sets/${dataSetId}`)
   assert.equal(BigInt(tracked.id), dataSetId)
 
-  const receipts = await Promise.all(backend.placements.map(async ({ cid, pieceId, txHash }, i) => {
+  const receipts = await Promise.all(placements.map(async ({ index, pieceId, txHash }) => {
+    const { cid, bytes } = pieces[index]
     pieceId = BigInt(pieceId)
     const add = await pdpTransaction(txHash, worker, addABI)
     assert.equal(add.functionName, 'addPieces')
     assert.equal(add.args[0], dataSetId, 'Curio AddPieces must target the existing backend dataset')
     assert(isAddressEqual(add.args[1], zeroAddress), 'backend AddPieces must not create a dataset')
     assert.notEqual(add.args[3], '0x', 'backend AddPieces must carry MSP authorization')
-    assert(add.receipt.blockNumber > create.receipt.blockNumber + finality,
-      'Curio AddPieces was included before the standalone creation could reach finality')
+    assert(add.receipt.blockNumber > create.receipt.blockNumber + BigInt(config.backendCreationDepth),
+      'Curio AddPieces was included before the registered creation could reach confirmation depth')
     const expectedCID = Piece.from(cid).toHex()
     assert(add.args[2].some((entry) => entry.data === expectedCID), 'Curio AddPieces calldata is missing the expected CID')
     const onChainCID = await client.readContract({
@@ -170,7 +212,7 @@ async function checkBackend(provider, backend, data) {
     assert.equal(onChainCID.data, expectedCID, 'backend on-chain membership has the wrong CID')
     assert(tracked.pieces.some((p) => BigInt(p.pieceId) === pieceId && p.pieceCid === cid && p.subPieceCid === cid),
       'Curio did not track a full piece with the expected commitment')
-    await checkBytes(provider, cid, data[i])
+    await checkBytes(provider, cid, bytes)
     return add.receipt
   }))
   const membershipBlock = receipts.reduce((latest, receipt) => receipt.blockNumber > latest ? receipt.blockNumber : latest, 0n)
@@ -251,7 +293,7 @@ async function checkReplays(dir, results) {
       return row?.state === 'confirmed' ? row : null
     })
     assert.deepEqual(before.uploads, [{
-      uploadId: result.uploadId, providerId: result.uploadProviderId, pieceCid: result.pieceCid,
+      uploadId: result.uploadId, providerId: result.uploadProviderId, pieceCidHex: Piece.from(result.pieceCid).toHex().slice(2),
     }])
     assert.deepEqual(before.memberships, [{ dataSetId: String(result.dataSetId), pieceId: String(result.pieceId) }])
     console.log(`${phase} replay: ${await replay(dir, phase, result)}`)
@@ -286,8 +328,9 @@ function storedReceipt(hash) {
         'history', (SELECT count(*) FROM tx_receipts WHERE request_id = tx.id),
         'inclusions', (SELECT count(*) FROM client_inclusions WHERE admission_id = a.id),
         'uploads', (SELECT json_agg(json_build_object('uploadId', e.upload_id, 'providerId', u.provider_id,
-          'pieceCid', e.piece_cid) ORDER BY e.entry_index) FROM client_entries e
-          JOIN client_uploads u ON u.id = e.upload_id WHERE e.admission_id = a.id),
+          'pieceCidHex', encode(e.piece_cid, 'hex')) ORDER BY e.entry_index) FROM client_entries e
+          JOIN client_uploads u ON (u.id, u.client, u.chain_id, u.fwss) = (e.upload_id, e.client, e.chain_id, e.fwss)
+          WHERE e.admission_id = a.id),
         'memberships', (SELECT coalesce(json_agg(json_build_object('dataSetId', ci.dataset_id::text,
           'pieceId', (ci.first_piece_id + e.entry_index)::text) ORDER BY e.entry_index), '[]'::json)
           FROM client_entries e WHERE e.admission_id = ci.admission_id)
@@ -427,6 +470,8 @@ async function runUpload(dir, phase, data, existing) {
     uploadId, uploadProviderId: provider.id, txHash: outcome.txHash, confirmedTxHash }
 }
 
+await checkRegistrations()
+
 if (mode === '--replay') {
   const results = JSON.parse(await readFile(join(replayDir, 'result.json'), 'utf8'))
   await checkReplays(replayDir, results)
@@ -440,7 +485,12 @@ if (mode === '--replay') {
   const firstData = fixture(reorg ? 'reorg/create' : 'create', 1024)
   const nextData = fixture(reorg ? 'reorg/append' : 'append', 8192)
   const create = await runUpload(dir, 'create', firstData)
+  await waitUntil('applicable client dataset creation before append', async () =>
+    (await storedReceipt(create.txHash))?.state === 'confirmed')
   const snapshot = reorg ? await rpc('evm_snapshot') : null
+  // Separate batches for the two pieces so shared providers must rotate
+  // across their independently registered destinations.
+  const firstBackend = reorg ? null : await waitForBackend([create])
   const append = await runUpload(dir, 'append', nextData, create)
   assert.equal(append.dataSetId, create.dataSetId)
   assert.equal(append.pieceId, create.pieceId + 1n)
@@ -457,21 +507,32 @@ if (mode === '--replay') {
     console.log(`Verified client proof ${clientProof.transactionHash} after append reorg.`)
   } else {
     results.backend = await waitForBackend([create, append])
-    const backendIDs = new Set(results.backend.map(({ dataSetId }) => BigInt(dataSetId)))
-    assert.equal(backendIDs.size, providers.length)
-    assert(!backendIDs.has(create.dataSetId), 'a backend dataset must not be the client-facing dataset')
-    const backend = await Promise.all(results.backend.map((state, index) =>
-      checkBackend(providers[index], state, [firstData, nextData])))
-    await writeJSON(join(dir, 'backend-receipts.json'), Object.fromEntries(providers.map(({ id }, index) =>
-      [id, backend[index].receipts])))
+    const byDataset = new Map()
+    const firstDatasetIDs = new Set(firstBackend.map(({ dataSetId }) => dataSetId))
+    assert.deepEqual(results.backend.filter(({ index }) => index === 0), firstBackend,
+      'appending changed established placements for the first piece')
+    for (const row of results.backend) {
+      assert.notEqual(BigInt(row.dataSetId), create.dataSetId, 'a backend dataset must not be the client-facing dataset')
+      if (row.index === 1) {
+        assert(!firstDatasetIDs.has(row.dataSetId),
+          `Curio ${row.providerId} did not rotate across eligible backend datasets`)
+      }
+      if (!byDataset.has(row.dataSetId)) byDataset.set(row.dataSetId, [])
+      byDataset.get(row.dataSetId).push(row)
+    }
+    const pieces = [{ cid: create.pieceCid, bytes: firstData }, { cid: append.pieceCid, bytes: nextData }]
+    const backend = await Promise.all([...byDataset].map(async ([dataSetId, placements]) =>
+      [dataSetId, await checkBackend(dataSetId, placements, pieces)]))
+    await writeJSON(join(dir, 'backend-receipts.json'), Object.fromEntries(backend.map(([dataSetId, { receipts }]) =>
+      [dataSetId, receipts])))
     const [clientProof, ...backendProofs] = await Promise.all([
       waitForClientProof(create.dataSetId, append.confirmedTxHash),
-      ...results.backend.map(({ dataSetId }, index) =>
-        waitForBackendProof(providers[index], BigInt(dataSetId), backend[index].membershipBlock)),
+      ...backend.map(([dataSetId, { membershipBlock }]) =>
+        waitForBackendProof(backendDatasets.get(dataSetId).provider, BigInt(dataSetId), membershipBlock)),
     ])
     await writeJSON(join(dir, 'proof-receipts.json'), {
       client: clientProof,
-      backend: Object.fromEntries(providers.map(({ id }, index) => [id, backendProofs[index]])),
+      backend: Object.fromEntries(backend.map(([dataSetId], index) => [dataSetId, backendProofs[index]])),
     })
     console.log(`Verified client proof ${clientProof.transactionHash} and ${backendProofs.length} Curio proofs.`)
   }

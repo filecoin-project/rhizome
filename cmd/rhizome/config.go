@@ -68,6 +68,10 @@ type configFile struct {
 }
 
 func loadConfig(serve bool) (config, error) {
+	return loadConfigMode(serve, false)
+}
+
+func loadConfigMode(serve, operator bool) (config, error) {
 	var c config
 	path := os.Getenv("RHIZOME_CONFIG")
 	if path == "" {
@@ -113,14 +117,8 @@ func loadConfig(serve bool) (config, error) {
 		fwss     common.Address
 		pay      common.Address
 	}
-	type contracts struct{ verifier, pay common.Address }
-	type deploymentKey struct {
-		chainID int64
-		fwss    common.Address
-	}
 	deployments := make(map[string]deployment, len(file.Deployments))
-	networks := make(map[int64]contracts)
-	deploymentSelectors := make(map[deploymentKey]bool, len(file.Deployments))
+	chainIDs := make(map[int64]string, len(file.Deployments))
 	for name, ch := range file.Deployments {
 		if name == "" {
 			return c, errors.New("deployment name must not be empty")
@@ -132,18 +130,11 @@ func loadConfig(serve bool) (config, error) {
 		if !validURL(ch.RPCURL, false) || !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
 			return c, fmt.Errorf("deployments.%s requires a valid RPC URL and contract addresses", name)
 		}
-		d := deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS), common.HexToAddress(ch.FilecoinPay)}
-		binding := contracts{d.verifier, d.pay}
-		if previous, ok := networks[id]; ok && previous != binding {
-			return c, errors.New("deployments on a chain must share verifier and filecoin_pay")
+		if previous, ok := chainIDs[id]; ok {
+			return c, fmt.Errorf("deployments %q and %q configure the same chain ID %d", previous, name, id)
 		}
-		networks[id] = binding
-		selector := deploymentKey{id, d.fwss}
-		if deploymentSelectors[selector] {
-			return c, errors.New("duplicate deployment selector")
-		}
-		deploymentSelectors[selector] = true
-		deployments[name] = d
+		chainIDs[id] = name
+		deployments[name] = deployment{id, ch.RPCURL, common.HexToAddress(ch.PDP), common.HexToAddress(ch.FWSS), common.HexToAddress(ch.FilecoinPay)}
 	}
 	bc, ok := deployments[file.Backend.Deployment]
 	if !ok {
@@ -175,6 +166,17 @@ func loadConfig(serve bool) (config, error) {
 				Sender: common.HexToAddress(entry.Sender), Payee: common.HexToAddress(entry.Payee)},
 		})
 	}
+	if !serve && !operator {
+		return c, nil
+	}
+	if file.Grant.Issuer == "" {
+		return c, errors.New("grant issuer is required")
+	}
+	c.grantIssuer = file.Grant.Issuer
+	c.providers, err = loadProviders(file.Providers)
+	if err != nil {
+		return c, err
+	}
 	if !serve {
 		return c, nil
 	}
@@ -182,12 +184,8 @@ func loadConfig(serve bool) (config, error) {
 		return c, errors.New("signer_url must be an absolute HTTP(S) URL")
 	}
 	c.signerURL = file.SignerURL
-	c.providers, err = loadProviders(file.Providers)
-	if err != nil {
-		return c, err
-	}
-	if file.Grant.Issuer == "" || file.Grant.KeyID == "" {
-		return c, errors.New("grant issuer and key_id are required")
+	if file.Grant.KeyID == "" {
+		return c, errors.New("grant key_id is required")
 	}
 	seed, err := readSecret(file.Grant.SigningSeedFile, "grant.signing_seed_file")
 	if err != nil {
@@ -197,7 +195,7 @@ func loadConfig(serve bool) (config, error) {
 	if err != nil || len(c.grantSeed) != 32 {
 		return c, errors.New("grant signing seed must encode a 32-byte Ed25519 seed as base64")
 	}
-	c.grantIssuer, c.grantKeyID = file.Grant.Issuer, file.Grant.KeyID
+	c.grantKeyID = file.Grant.KeyID
 	c.httpAddr, c.adminAddr = file.HTTPAddr, file.AdminAddr
 	if c.httpAddr == "" {
 		c.httpAddr = ":8080"

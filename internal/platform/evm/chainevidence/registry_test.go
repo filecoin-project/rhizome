@@ -16,7 +16,7 @@ func TestPostgresNetworkBindingCannotBeRetargeted(t *testing.T) {
 	first := chainevidence.Deployment{ChainID: 42,
 		Verifier: common.HexToAddress("0x12"), FilecoinPay: common.HexToAddress("0x34"), FWSS: common.HexToAddress("0x56")}
 	second := first
-	second.FWSS = common.HexToAddress("0x78")
+	second.ChainID++
 	if err := postgres.Install(ctx, pools[0], func(ctx context.Context, tx pgx.Tx) error {
 		if err := chainevidence.InstallDeployment(ctx, tx, first); err != nil {
 			return err
@@ -31,11 +31,11 @@ func TestPostgresNetworkBindingCannotBeRetargeted(t *testing.T) {
 		}
 	}
 	rebound := first
-	rebound.Verifier = common.HexToAddress("0xabcd")
+	rebound.FWSS = common.HexToAddress("0xabcd")
 	if err := pgx.BeginFunc(ctx, pools[1], func(tx pgx.Tx) error {
 		return chainevidence.InstallDeployment(ctx, tx, rebound)
 	}); err == nil {
-		t.Fatal("allowed a different verifier for the registered chain ID")
+		t.Fatal("allowed a different FWSS for the registered chain ID")
 	}
 	if err := chainevidence.VerifyDeployment(ctx, pools[1], first); err != nil {
 		t.Fatal(err)

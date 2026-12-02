@@ -87,41 +87,13 @@ func (a *Adapter) readAll(ctx context.Context, view evm.View, reads []readReques
 	return nil
 }
 
-type tipsetCID struct {
-	CID string `json:"/"`
-}
-
 func (a *Adapter) beacon(ctx context.Context, view evm.View, epoch uint64) (common.Hash, error) {
-	// The two RPC surfaces use distinct block identities. Resolve the native
-	// key at the pinned EVM height and compare the native digest with the same
-	// precompile the verifier calls, executed on the exact EVM hash. The native
-	// key (not [] or null) anchors the beacon RPC itself.
-	var anchor struct {
-		Height *uint64
-		Cids   []tipsetCID
-	}
-	if err := a.client.CallContext(ctx, &anchor, "Filecoin.ChainGetTipSetByHeight", view.BlockNumber, []tipsetCID{}); err != nil {
-		return common.Hash{}, fmt.Errorf("read native tipset at epoch %d: %w", view.BlockNumber, err)
-	}
-	if anchor.Height == nil || *anchor.Height != view.BlockNumber || len(anchor.Cids) != 1 || anchor.Cids[0].CID == "" {
-		return common.Hash{}, errors.New("no native anchor at the proving view")
-	}
-	var digest []byte // Lotus/fvm-anvil gives base64 JSON for a byte slice.
-	if err := a.client.CallContext(ctx, &digest, "Filecoin.StateGetRandomnessDigestFromBeacon", epoch, anchor.Cids); err != nil {
-		return common.Hash{}, fmt.Errorf("read beacon digest at epoch %d: %w", epoch, err)
-	}
-	if len(digest) != common.HashLength {
-		return common.Hash{}, errors.New("invalid native beacon digest length")
-	}
-	actual, err := readAt(ctx, a, view, a.cfg.Verifier, pdp.PackGetRandomness(uintArg(epoch)), pdp.UnpackGetRandomness)
+	// The verifier reads the same beacon value during proof execution.
+	seed, err := readAt(ctx, a, view, a.cfg.Verifier, pdp.PackGetRandomness(uintArg(epoch)), pdp.UnpackGetRandomness)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	seed := common.BytesToHash(digest)
-	if common.BigToHash(actual) != seed {
-		return common.Hash{}, errors.New("native beacon digest differs from the pinned verifier seed")
-	}
-	return seed, nil
+	return common.BigToHash(seed), nil
 }
 
 const maxFEVMGas = 10_000_000_000

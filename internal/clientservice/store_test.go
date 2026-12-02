@@ -17,6 +17,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -33,7 +34,7 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 		ChainID: testDeployment.ChainID, FWSS: common.HexToAddress(testDeployment.FWSS),
 		Verifier: common.HexToAddress("0x" + strings.Repeat("d", 40)),
 	})
-	wakes := txmanager.Wakes{Client: WakeAdmissionOutcome}
+	wakes := txmanager.Wakes{}
 	writerWork, readerWork := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
 	return ctx, NewStore(pools[0], writerWork, storage.New(pools[0])), NewStore(pools[1], readerWork, storage.New(pools[1]))
 }
@@ -118,12 +119,14 @@ func acceptance(upload Upload, nonce string, pieces ...string) Acceptance {
 	}
 	return Acceptance{
 		Client:          upload.Client,
+		FWSS:            testDeployment.FWSS,
 		Payee:           "0x" + strings.Repeat("e", 40),
 		ClientDatasetID: uint256.FromUint64(54),
 		DatasetID:       new(uint64(21)),
+		RequiredProfile: placementprofile.Standard,
+		MinimumSourceUntil: now.Add(time.Minute),
 		AddNonce: NonceKey{
 			ChainID: testDeployment.ChainID,
-			FWSS:    testDeployment.FWSS,
 			Payer:   "0x" + strings.Repeat("b", 40),
 			Nonce:   n,
 		},
@@ -144,7 +147,7 @@ func withCreate(a Acceptance, nonce uint256.Int) Acceptance {
 	key.Nonce = nonce
 	a.CreateNonce = &key
 	a.ClientDatasetID = nonce
-	a.DatasetID = nil
+	a.DatasetID, a.AppendCreation = nil, nil
 	return a
 }
 
@@ -161,25 +164,24 @@ func requireSameAdmission(t *testing.T, got, want Admission) {
 
 func requireAcceptanceWrites(t *testing.T, ctx context.Context, s *Store, admissions, entries, claims int) {
 	t.Helper()
-	var gotAdmissions, gotEntries, gotInterests, gotClaims, gotRequests, gotWakes int
+	var gotAdmissions, gotEntries, gotDemand, gotClaims, gotRequests int
 	err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM client_admissions),
-		(SELECT count(*) FROM client_entries), (SELECT count(*) FROM storage_interests),
-		(SELECT count(*) FROM tx_fwss_nonce_claims), (SELECT count(*) FROM tx_requests),
-		(SELECT count(*) FROM client_admission_work)`).Scan(
-		&gotAdmissions, &gotEntries, &gotInterests, &gotClaims, &gotRequests, &gotWakes)
+		(SELECT count(*) FROM client_entries), (SELECT count(*) FROM client_protection_demand),
+		(SELECT count(*) FROM tx_fwss_nonce_claims), (SELECT count(*) FROM tx_requests)`).Scan(
+		&gotAdmissions, &gotEntries, &gotDemand, &gotClaims, &gotRequests)
 	requireError(t, err, nil)
-	if gotAdmissions != admissions || gotEntries != entries || gotInterests != entries ||
-		gotClaims != claims || gotRequests != admissions || gotWakes != admissions {
-		t.Fatalf("admission/entry/interest/claim/request/wake rows = %d/%d/%d/%d/%d/%d; want %d/%d/%d/%d/%d/%d",
-			gotAdmissions, gotEntries, gotInterests, gotClaims, gotRequests, gotWakes,
-			admissions, entries, entries, claims, admissions, admissions)
+	if gotAdmissions != admissions || gotEntries != entries || gotDemand != entries ||
+		gotClaims != claims || gotRequests != admissions {
+		t.Fatalf("admission/entry/demand/claim/request rows = %d/%d/%d/%d/%d; want %d/%d/%d/%d/%d",
+			gotAdmissions, gotEntries, gotDemand, gotClaims, gotRequests, admissions, entries, entries, claims, admissions)
 	}
 }
 
 func requireProtectedInterests(t *testing.T, ctx context.Context, s *Store, a Admission) {
 	t.Helper()
-	rows, err := s.pool.Query(ctx, `SELECT entry_index, piece_cid, protect
-		FROM storage_interests WHERE admission_id = $1::text::uuid ORDER BY entry_index`, a.ID)
+	rows, err := s.pool.Query(ctx, `SELECT e.entry_index, e.piece_cid, NOT a.failed
+		FROM client_entries e JOIN client_admissions a ON a.id = e.admission_id
+		WHERE e.admission_id = $1::text::uuid ORDER BY e.entry_index`, a.ID)
 	requireError(t, err, nil)
 	defer rows.Close()
 	for i, entry := range a.Entries {
@@ -257,6 +259,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	// or reuse one entry for the repeated PieceCID.
 	alternative := must(two.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-B", testUploadScope, constraints))(t)
 	retry := accepted.Acceptance
+	retry.MinimumSourceUntil = winner.input.MinimumSourceUntil
 	retry.Call.Data = []byte{9, 8, 7, 6}
 	retry.Call.GasLimit++
 	retry.Entries = slices.Clone(winner.input.Entries)
@@ -286,7 +289,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	requireAcceptanceWrites(t, ctx, one, 1, len(winner.input.Entries), 2)
 	piece := must(piececid.ParseText(losingPiece))(t)
 	var losingStorageWork bool
-	err = one.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM storage_pieces WHERE piece_cid = $1)
+	err = one.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM piece_work WHERE piece_cid = $1)
 		OR EXISTS (SELECT 1 FROM storage_staged_sources WHERE provider_id = $2)`,
 		piece.Bytes, string(alternative.ProviderID)).Scan(&losingStorageWork)
 	requireError(t, err, nil)
@@ -308,15 +311,12 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	requireAcceptanceWrites(t, ctx, one, 1, len(winner.input.Entries), 2)
 
 	otherChain := Deployment{ChainID: 1, FWSS: testDeployment.FWSS}
-	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
 	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
 	testdb.Deployments(t, ctx, one.pool,
-		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier},
-		chainevidence.Deployment{ChainID: otherFWSS.ChainID, FWSS: common.HexToAddress(otherFWSS.FWSS), Verifier: verifier})
+		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier})
 	foreignChain := must(two.CreateDeploymentUpload(ctx, otherChain, "alice", "provider-A", testUploadScope, constraints))(t)
-	foreignFWSS := must(two.CreateDeploymentUpload(ctx, otherFWSS, "alice", "provider-A", testUploadScope, constraints))(t)
 	wrongSource := withCreate(acceptance(upload, "13"), uint256.FromUint64(14))
-	for _, source := range []Upload{bob, foreignChain, foreignFWSS} {
+	for _, source := range []Upload{bob, foreignChain} {
 		wrongSource.Entries[1].UploadID = source.ID
 		if _, err := one.Accept(ctx, wrongSource); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("accepted out-of-scope upload %s: %v", source.ID, err)
@@ -351,7 +351,7 @@ func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	}
 	requireAcceptanceWrites(t, ctx, two, 0, 0, 0)
 	var storageWork bool
-	err = two.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM storage_pieces)
+	err = two.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM piece_work)
 		OR EXISTS (SELECT 1 FROM storage_staged_sources)`).Scan(&storageWork)
 	requireError(t, err, nil)
 	if storageWork {
@@ -389,7 +389,7 @@ func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
 		{"malformed piece CID", func(e *Entry) { e.PieceCID = "not-a-cid" }, nil},
 	} {
 		t.Run(invalid.name, func(t *testing.T) {
-			input := acceptance(upload, "22", testPieceA)
+			input := withCreate(acceptance(upload, "22", testPieceA), uint256.FromUint64(54))
 			invalid.change(&input.Entries[0])
 			if _, err := one.Accept(ctx, input); err == nil || invalid.want != nil && !errors.Is(err, invalid.want) {
 				t.Fatalf("invalid evidence produced error %v; want rejection of %s", err, invalid.name)
@@ -402,18 +402,17 @@ func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
 func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	otherChain := Deployment{ChainID: 314160, FWSS: testDeployment.FWSS}
-	otherFWSS := Deployment{ChainID: testDeployment.ChainID, FWSS: "0x" + strings.Repeat("e", 40)}
+	unregisteredFWSS := "0x" + strings.Repeat("e", 40)
 	verifier := common.HexToAddress("0x" + strings.Repeat("d", 40))
 	testdb.Deployments(t, ctx, writer.pool,
-		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier},
-		chainevidence.Deployment{ChainID: otherFWSS.ChainID, FWSS: common.HexToAddress(otherFWSS.FWSS), Verifier: verifier})
+		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier})
 
-	deployments := []Deployment{testDeployment, otherChain, otherFWSS}
-	admissions := make([]Admission, 0, len(deployments))
-	for _, d := range deployments {
+	deployments := [...]Deployment{testDeployment, otherChain}
+	var admissions [len(deployments)]Admission
+	for i, d := range deployments {
 		u := must(writer.CreateDeploymentUpload(ctx, d, "alice", "provider-A", testUploadScope, testUploadConstraints()))(t)
 		input := acceptance(u, "100", testPieceA)
-		input.AddNonce.ChainID, input.AddNonce.FWSS, input.Call.ChainID = d.ChainID, d.FWSS, d.ChainID
+		input.AddNonce.ChainID, input.FWSS, input.Call.ChainID = d.ChainID, d.FWSS, d.ChainID
 		input = withCreate(input, uint256.FromUint64(54))
 		op := must(writer.Accept(ctx, input))(t)
 		replayed := must(reader.LookupAcceptance(ctx, input))(t)
@@ -428,14 +427,15 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if _, err := reader.LookupAcceptance(ctx, changed); !errors.Is(err, ErrConflict) {
 			t.Fatalf("replay with changed payee: got %v, want conflict", err)
 		}
-		admissions = append(admissions, op)
-	}
-	for i := range admissions {
-		for j := range i {
-			if admissions[i].ID == admissions[j].ID {
-				t.Fatal("different deployment reused an admission")
-			}
+		changed = input
+		changed.FWSS = unregisteredFWSS
+		if _, err := reader.LookupAcceptance(ctx, changed); !errors.Is(err, ErrConflict) {
+			t.Fatalf("replay with changed FWSS address: got %v, want conflict", err)
 		}
+		admissions[i] = op
+	}
+	if admissions[0].ID == admissions[1].ID {
+		t.Fatal("chains sharing the payer and nonces reused an admission")
 	}
 	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
 	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
@@ -455,13 +455,13 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 			}
 		}
 	}
-	var interests, pieces int
-	requireError(t, writer.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM storage_interests WHERE protect),
-		(SELECT count(*) FROM storage_pieces)`).Scan(&interests, &pieces), nil)
-	if interests != 3 || pieces != 1 {
-		t.Fatalf("shared content has %d interests and %d piece rows", interests, pieces)
+	var demand, pieces int
+	requireError(t, writer.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM client_protection_demand),
+		(SELECT count(*) FROM piece_work WHERE required_profile = 'standard')`).Scan(&demand, &pieces), nil)
+	if demand != 2 || pieces != 1 {
+		t.Fatalf("shared content has %d demand entries and %d planning keys", demand, pieces)
 	}
-	_, err := writer.pool.Exec(ctx, `UPDATE client_entries SET fwss = $1 WHERE admission_id = $2::uuid`, otherFWSS.FWSS, admissions[0].ID)
+	_, err := writer.pool.Exec(ctx, `UPDATE client_entries SET fwss = $1 WHERE admission_id = $2::uuid`, unregisteredFWSS, admissions[0].ID)
 	if err == nil {
 		t.Fatal("database allowed an entry to cross deployment bindings")
 	}

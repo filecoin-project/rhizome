@@ -13,35 +13,42 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/jackc/pgx/v5"
 )
 
 type backendTestSP struct {
 	protectionSP
+	onPrepare func(Intent) error
 	onSubmit  func(context.Context, []byte, *Inclusion) (string, error)
-	onObserve func(Intent, string, *Inclusion) (Observation, error)
-	onCreation func(Intent, string, *Inclusion) (Observation, error)
+	onObserve func(Intent, string, *Inclusion, *Inclusion) (Observation, error)
+}
+
+func (p *backendTestSP) Prepare(ctx context.Context, intent Intent) ([]byte, error) {
+	if p.onPrepare != nil {
+		if err := p.onPrepare(intent); err != nil {
+			return nil, err
+		}
+	}
+	return p.protectionSP.Prepare(ctx, intent)
 }
 
 func (p *backendTestSP) Submit(ctx context.Context, req []byte, creation *Inclusion) (string, error) {
-	if creation != nil && p.onSubmit != nil {
+	if p.onSubmit != nil {
 		return p.onSubmit(ctx, req, creation)
 	}
 	return p.protectionSP.Submit(ctx, req, creation)
 }
 
-func (p *backendTestSP) Observe(ctx context.Context, req []byte, status string, previous *Inclusion) (Observation, error) {
+func (p *backendTestSP) Observe(ctx context.Context, req []byte, status string, creation, previous *Inclusion) (Observation, error) {
+	if p.onObserve == nil {
+		return p.protectionSP.Observe(ctx, req, status, creation, previous)
+	}
 	var intent Intent
 	if err := json.Unmarshal(req, &intent); err != nil {
 		return Observation{}, err
 	}
-	if intent.Creation != nil && p.onObserve != nil {
-		return p.onObserve(intent, status, previous)
-	}
-	if intent.Creation == nil && p.onCreation != nil {
-		return p.onCreation(intent, status, previous)
-	}
-	return p.protectionSP.Observe(ctx, req, status, previous)
+	return p.onObserve(intent, status, creation, previous)
 }
 
 type backendTest struct {
@@ -51,6 +58,7 @@ type backendTest struct {
 	second  *Worker
 	sp      *backendTestSP
 	piece   string
+	dataset string
 }
 
 func newBackendTest(t *testing.T) *backendTest {
@@ -74,18 +82,9 @@ func newBackendTest(t *testing.T) *backendTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &backendTest{t: t, ctx: ctx, first: first, second: second, sp: sp}
+	dataset := registerTestDataset(t, ctx, first.store, binding, "A", "scope-a", sp.dataset)
+	f := &backendTest{t: t, ctx: ctx, first: first, second: second, sp: sp, dataset: dataset}
 	f.piece = f.addPiece(1)
-	f.freeze(true)
-	var create string
-	if err := second.store.pool.QueryRow(ctx, `SELECT current_id::text FROM storage_dataset_slots WHERE provider_id = 'A'`).Scan(&create); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 { // Prepare, submit, then observe an inclusion without depth.
-		f.advance(first, create)
-	}
-	f.freeze(false)
-	f.advance(second, create) // Creation reaches depth after takeover.
 	return f
 }
 
@@ -95,18 +94,29 @@ func (f *backendTest) addPiece(index byte) string {
 	now := time.Now()
 	store := f.first.store
 	if err := store.begin(f.ctx, func(tx pgx.Tx) error {
-		if err := store.LockPieces(f.ctx, tx, []string{key}); err != nil {
+		if err := store.LockProtection(f.ctx, tx, []string{key}, placementprofile.Standard); err != nil {
 			return err
 		}
-		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: key, ProviderID: "A", RetrievalURL: "https://a.test/piece/" + key,
+		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: key, ProviderID: "A", ProviderScope: "scope-a",
+			AccessMode: PublicSource, RetrievalURL: "https://a.test/piece/" + key,
 			ObservedAt: now, RetainedUntil: now.Add(time.Hour)}}); err != nil {
 			return err
 		}
-		return store.ApplyInterests(f.ctx, tx, []Interest{{AdmissionID: "00000000-0000-4000-8000-000000000001", EntryIndex: int(index), PieceCID: key, Protect: true}})
+		admission := fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
+		return setTestDemand(f.t, f.ctx, store, tx, f.first.binding, admission, []string{key})
 	}); err != nil {
 		f.t.Fatal(err)
 	}
-	f.plan()
+	for range 8 {
+		planned, err := f.second.planOne(f.ctx)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if !planned {
+			return key
+		}
+	}
+	f.t.Fatal("protection plans did not drain")
 	return key
 }
 
@@ -128,11 +138,19 @@ func (f *backendTest) newBatch() string {
 	f.t.Helper()
 	f.freeze(true)
 	var id string
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_backend_operations
-		WHERE kind = 'add' ORDER BY frozen_at DESC LIMIT 1`).Scan(&id); err != nil {
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_batches
+		ORDER BY frozen_at DESC LIMIT 1`).Scan(&id); err != nil {
 		f.t.Fatal(err)
 	}
 	return id
+}
+
+func (f *backendTest) assertTarget(batch, dataset string) {
+	f.t.Helper()
+	var target string
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT dataset_id::text FROM storage_batches WHERE id = $1::text::uuid`, batch).Scan(&target); err != nil || target != dataset {
+		f.t.Fatalf("batch target = %q, %v; want %q", target, err, dataset)
+	}
 }
 
 func (f *backendTest) claim(id string) ioClaim {
@@ -170,18 +188,18 @@ func (f *backendTest) progress(established, planned []string) {
 
 func (f *backendTest) expirePlan(id string) {
 	f.t.Helper()
-	f.exec(`UPDATE storage_backend_operations SET plan_until = statement_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, id)
+	f.exec(`UPDATE storage_batches SET plan_until = statement_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, id)
 	f.advance(f.second, id)
 }
 
 func (f *backendTest) allowRetry(id string) {
 	f.t.Helper()
-	f.exec(`UPDATE storage_backend_operations SET retry_after = statement_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, id)
-	f.exec(`UPDATE storage_pieces SET plan_after = statement_timestamp()`)
+	f.exec(`UPDATE storage_batches SET retry_after = statement_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, id)
+	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
 	f.plan()
 }
 
-func TestPostgresBackendLostStatusReplansWithoutResubmitting(t *testing.T) {
+func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	f := newBackendTest(t)
 	f.sp.loseNextAdd = true
 	first := f.newBatch()
@@ -189,10 +207,14 @@ func TestPostgresBackendLostStatusReplansWithoutResubmitting(t *testing.T) {
 	if err := f.first.advanceBackend(f.ctx, f.claim(first)); !errors.Is(err, errLostProviderResponse) {
 		t.Fatalf("lost first POST: %v", err)
 	}
+	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
+		return Observation{}, errors.New("attempted discovery without an attributed status Location")
+	}
 	f.advance(f.second, first) // Before the budget ends, do not POST or observe.
 	f.progress(nil, []string{"A"})
 	f.expirePlan(first)
 	f.progress(nil, nil)
+	f.sp.onObserve = nil
 	f.plan() // The retirement wakes the piece, but the cooldown still applies.
 	f.freeze(false)
 	f.allowRetry(first)
@@ -203,6 +225,11 @@ func TestPostgresBackendLostStatusReplansWithoutResubmitting(t *testing.T) {
 	f.progress([]string{"A"}, nil)
 	if len(f.sp.adds) != 2 || f.sp.adds[0].ID != first || f.sp.adds[1].ID != second || f.sp.adds[0].Nonce == f.sp.adds[1].Nonce {
 		t.Fatalf("replacement did not use a distinct authorization: %+v", f.sp.adds)
+	}
+	for _, add := range f.sp.adds {
+		if add.Nonce == 0 || add.Nonce >= 1<<63 {
+			t.Fatalf("AddPieces nonce %d is outside the worker range", add.Nonce)
+		}
 	}
 	var exact bool
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT a.id <> b.id AND a.source_id = b.source_id
@@ -262,7 +289,7 @@ func TestPostgresBackendTakeoverFencesPossiblyIssuedPOST(t *testing.T) {
 	}
 	var issuedWithoutStatus bool
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT issued_at IS NOT NULL AND status_hash IS NULL
-		FROM storage_backend_operations WHERE id = $1::text::uuid`, id).Scan(&issuedWithoutStatus); err != nil || !issuedWithoutStatus || posts.Load() != 1 {
+		FROM storage_batches WHERE id = $1::text::uuid`, id).Scan(&issuedWithoutStatus); err != nil || !issuedWithoutStatus || posts.Load() != 1 {
 		t.Fatalf("takeover changed the issued identity: durable=%t posts=%d err=%v", issuedWithoutStatus, posts.Load(), err)
 	}
 }
@@ -274,7 +301,7 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f.advance(f.first, old)
 	var calls int
 	var success, orphan bool
-	f.sp.onObserve = func(intent Intent, status string, previous *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(intent Intent, status string, _, previous *Inclusion) (Observation, error) {
 		calls++
 		if intent.ID != old || status != hash(f.sp.dataset*100+1) {
 			return Observation{}, fmt.Errorf("takeover used wrong frozen status resource: %s %s", intent.ID, status)
@@ -309,10 +336,10 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f.advance(f.first, old)
 	f.progress(nil, []string{"A"}) // The fresh batch, not the orphaned placement.
 	var retired bool
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT op.effect_tx_hash IS NULL AND op.effect_block_hash IS NULL
-			AND op.effect_block_number IS NULL AND op.status_hash IS NOT NULL AND op.track_until IS NULL
-			AND b.assignment_first IS NULL AND b.assignment_count IS NULL
-		FROM storage_batches b JOIN storage_backend_operations op ON op.id = b.id WHERE b.id = $1::text::uuid`, old).Scan(&retired); err != nil || !retired {
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT effect_tx_hash IS NULL AND effect_block_hash IS NULL
+			AND effect_block_number IS NULL AND status_hash IS NOT NULL AND track_until IS NULL
+			AND assignment_first IS NULL AND assignment_count IS NULL
+		FROM storage_batches WHERE id = $1::text::uuid`, old).Scan(&retired); err != nil || !retired {
 		t.Fatalf("orphaned Add not retired with its original status: %t, %v (replacement %s)", retired, err, fresh)
 	}
 	orphan = false // A stale successful response must not be solicited again.
@@ -326,71 +353,202 @@ func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 	f := newBackendTest(t)
 	id := f.newBatch()
 	f.advance(f.first, id) // Prepare.
-	f.advance(f.first, id) // Issue and save the original status.
-	f.expirePlan(id) // Provider effect is unresolved as the reservation ends.
-	f.exec(`UPDATE storage_backend_operations SET track_until = statement_timestamp() - interval '1 second'
+	f.advance(f.first, id) // Save the original status Location.
+	// No worker recorded release before takeover. Its cutoff is nonetheless
+	// determined by the expired reservation, not the time takeover sees it.
+	f.exec(`UPDATE storage_batches SET plan_until = statement_timestamp() - interval '16 minutes'
 		WHERE id = $1::text::uuid`, id)
-	f.sp.onObserve = func(Intent, string, *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
 		return Observation{}, errors.New("polled unresolved backend status past its deadline")
 	}
 	f.advance(f.second, id)
+	f.advance(f.second, id)
 	f.progress(nil, nil)
+	var cutoffWasFixed bool
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT b.abandoned_at = b.plan_until
+		AND b.track_until = b.plan_until + interval '15 minutes' AND io.due_at IS NULL
+		FROM storage_batches b JOIN storage_io io ON io.id = b.id
+		WHERE b.id = $1::text::uuid`, id).Scan(&cutoffWasFixed); err != nil || !cutoffWasFixed {
+		t.Fatalf("takeover reopened the expired status window: cutoff fixed=%v, err=%v", cutoffWasFixed, err)
+	}
 }
 
-func TestPostgresBackendPlacementRequiresExactCreationGeneration(t *testing.T) {
+func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveLoss(t *testing.T) {
 	f := newBackendTest(t)
-	var parent string
-	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT current_id::text FROM storage_dataset_slots WHERE provider_id = 'A'`).Scan(&parent); err != nil {
-		t.Fatal(err)
-	}
-	batch := f.newBatch()
+	first := f.newBatch()
+	f.assertTarget(first, f.dataset)
 	for range 3 {
-		f.advance(f.first, batch)
+		f.advance(f.first, first)
 	}
 	f.progress([]string{"A"}, nil)
 	f.exec(`UPDATE storage_staged_sources SET observed_at = statement_timestamp() - interval '2 hours',
-		retained_until = statement_timestamp() - interval '1 hour'`)
-	rotated, err := NewWorker(f.second.store, Config{Binding: f.second.binding, Assessment: testAssessment("A"), Providers: []Provider{
-		{ID: "A", Scope: "scope-a", RetrievalURL: "https://rotated.test/piece/", Operations: f.sp},
-	}})
-	if err != nil {
+		retained_until = statement_timestamp() - interval '1 hour' WHERE retrieval_url = $1`, "https://a.test/piece/"+f.piece)
+	routes, err := f.second.WitnessSources(f.ctx, f.piece)
+	if err != nil || !slices.Equal(routes, []string{"https://a.test/piece/" + f.piece}) {
+		t.Fatalf("committed copy did not supply a witness route without staging: %v, %v", routes, err)
+	}
+
+	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 52)
+	f.addPiece(2)
+	second := f.newBatch()
+	f.assertTarget(second, alternate)
+	for range 3 {
+		f.advance(f.second, second)
+	}
+	// A restricted dataset must not take the next rotation slot even though
+	// its profile matches and it has never been selected.
+	restricted := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 53)
+	f.exec(`UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant' WHERE id = $1::text::uuid`, restricted)
+	f.addPiece(3)
+	third := f.newBatch()
+	f.assertTarget(third, f.dataset)
+
+	// Unknown health cannot retire existing copies or prevent retry of the
+	// original prepared authorization. Positive anchor loss is different.
+	unknown := errors.New("canonical RPC unavailable")
+	f.sp.onPrepare = func(Intent) error { return unknown }
+	if err := f.first.advanceBackend(f.ctx, f.claim(third)); !errors.Is(err, unknown) {
+		t.Fatalf("unknown creation readiness = %v; want transient failure", err)
+	}
+	f.progress([]string{"A"}, nil)
+	f.sp.onPrepare = func(Intent) error { return ErrDatasetCreationLost }
+	f.advance(f.second, third)
+	f.progress(nil, nil)
+	f.sp.onPrepare = nil
+
+	// Re-using the numeric verifier ID after a reorg cannot make the lost
+	// membership usable again, even when the new destination is eligible.
+	f.exec(`INSERT INTO storage_datasets (provider_id, provider_scope, registry_id, profile, payer, payee,
+			assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number)
+		SELECT provider_id, provider_scope, registry_id, profile, payer, payee,
+			assigned_dataset_id, client_dataset_id, $2, $3, creation_block_number + 1
+		FROM storage_datasets WHERE id = $1::text::uuid`, f.dataset, hash(2000), hash(2001))
+	f.progress(nil, nil)
+	routes, err = f.second.WitnessSources(f.ctx, f.piece)
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("obsolete registered creation supplied a witness: %v, %v", routes, err)
+	}
+	f.sp.onObserve = func(Intent, string, *Inclusion, *Inclusion) (Observation, error) {
+		return Observation{}, errors.New("polled an Add after loss of its exact parent")
+	}
+	f.advance(f.second, first)
+	f.progress(nil, nil)
+}
+
+func TestPostgresBackendSavedStatusRequiresExactCreation(t *testing.T) {
+	f := newBackendTest(t)
+	confirmed := f.newBatch()
+	for range 3 {
+		f.advance(f.first, confirmed)
+	}
+	oldCreation := f.sp.adds[0].Creation.TxHash
+	pendingPiece := f.addPiece(2)
+	pending := f.newBatch()
+	f.assertTarget(pending, f.dataset)
+	f.advance(f.first, pending)
+	f.advance(f.first, pending)
+
+	otherDataset := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 52)
+	otherPiece := f.addPiece(3)
+	other := f.newBatch()
+	f.assertTarget(other, otherDataset)
+	for range 3 {
+		f.advance(f.first, other)
+	}
+
+	unknown := errors.New("creation block unavailable")
+	verificationErr := unknown
+	f.sp.onObserve = func(intent Intent, saved string, creation, _ *Inclusion) (Observation, error) {
+		// The provider can report success for a dataset with the same numeric
+		// ID on another fork. Its saved handle doesn't verify the creation.
+		result := Observation{Inclusion: &Inclusion{TxHash: saved, BlockHash: hash(701), BlockNumber: 100,
+			DataSetID: intent.Creation.DataSetID, ClientDataSetID: intent.Creation.ClientDataSetID, PieceIDs: []uint64{3}, Success: true}}
+		if creation != nil && creation.TxHash == oldCreation {
+			return result, verificationErr
+		}
+		return result, nil
+	}
+	for _, batch := range []string{pending, confirmed} {
+		if err := f.second.advanceBackend(f.ctx, f.claim(batch)); !errors.Is(err, unknown) {
+			t.Fatalf("unknown creation for %s: %v", batch, err)
+		}
+	}
+	f.progress([]string{"A"}, nil)
+	if got, err := f.second.Progress(f.ctx, pendingPiece); err != nil || len(got.EstablishedProviders) != 0 {
+		t.Fatalf("unverified confirmation became coverage: %+v, %v", got, err)
+	}
+
+	verificationErr = ErrDatasetCreationLost
+	f.advance(f.second, pending)
+	f.progress(nil, nil)
+	if got, err := f.second.Progress(f.ctx, otherPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("creation loss affected a different registered dataset: %+v, %v", got, err)
+	}
+	var retiredWithoutAssignment bool
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT d.lost_at IS NOT NULL AND b.assignment_count IS NULL
+		AND b.abandoned_at IS NOT NULL AND b.status_hash IS NOT NULL AND b.effect_tx_hash IS NULL
+		FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+		WHERE b.id = $1::text::uuid`, pending).Scan(&retiredWithoutAssignment); err != nil || !retiredWithoutAssignment {
+		t.Fatalf("saved handle on orphaned creation was not retired without assignment: %t, %v", retiredWithoutAssignment, err)
+	}
+}
+
+func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
+	f := newBackendTest(t)
+	established := f.newBatch()
+	for range 3 {
+		f.advance(f.first, established)
+	}
+	issuedPiece := f.addPiece(2)
+	issued := f.newBatch()
+	f.advance(f.first, issued)
+	f.advance(f.first, issued)
+	frozenPiece := f.addPiece(3)
+	frozen := f.newBatch()
+	f.advance(f.first, frozen) // Persist the signed request without issue.
+	alternate := registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 53)
+	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
 		t.Fatal(err)
 	}
-	// Calling a different replica's configuration does not stage a new copy.
-	// The witness fallback resolves the established provider from that replica.
-	routes, err := rotated.WitnessSources(f.ctx, f.piece)
-	if err != nil || !slices.Equal(routes, []string{"https://rotated.test/piece/" + f.piece}) {
-		t.Fatalf("established witness did not use configured route: %v, %v", routes, err)
+	f.advance(f.second, issued)
+	f.progress([]string{"A"}, nil)
+	if got, err := f.second.Progress(f.ctx, issuedPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("ineligible destination lost its issued outcome: %+v, %v", got, err)
 	}
-	f.exec(`UPDATE storage_dataset_slots SET current_id = NULL WHERE provider_id = 'A'`)
-	f.progress([]string{"A"}, nil) // Slot rotation alone does not affect membership.
-
-	var old Inclusion
-	f.sp.onCreation = func(_ Intent, _ string, previous *Inclusion) (Observation, error) {
-		if previous != nil {
-			old = *previous
-			return Observation{Orphaned: true}, nil
+	checkReleased := func() {
+		t.Helper()
+		if got, err := f.second.Progress(f.ctx, frozenPiece); err != nil || len(got.EstablishedProviders) != 0 || len(got.PlannedProviders) != 0 {
+			t.Fatalf("disabled destination kept its old unissued reservation: %+v, %v", got, err)
 		}
-		return Observation{Inclusion: &old}, nil // Even an identical creation is a newer generation.
 	}
-	f.advance(f.second, parent)
-	f.progress(nil, nil)
-	f.advance(f.first, parent)
-	f.progress(nil, nil)
-	routes, err = rotated.WitnessSources(f.ctx, f.piece)
-	if err != nil || len(routes) != 0 {
-		t.Fatalf("obsolete parent generation supplied witness fallback: %v, %v", routes, err)
+	checkReleased()
+	// No worker saw the old batch while disabled. Re-enabling the dataset
+	// must not resurrect the reservation or let the old authorization escape.
+	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, true); err != nil {
+		t.Fatal(err)
 	}
-	f.sp.onObserve = func(Intent, string, *Inclusion) (Observation, error) {
-		return Observation{}, errors.New("polled Add after exact parent was invalidated")
+	checkReleased()
+	f.advance(f.second, frozen)
+	if len(f.sp.adds) != 2 || f.sp.adds[1].ID != issued || f.sp.adds[1].Creation.DataSetID != f.sp.dataset {
+		t.Fatalf("ineligibility retargeted the issued batch or posted the frozen one: %+v", f.sp.adds)
 	}
-	f.advance(f.second, batch)
-	f.progress(nil, nil)
+	for range 2 {
+		f.plan()
+	}
+	replacement := f.newBatch()
+	f.assertTarget(replacement, alternate)
+	for range 3 {
+		f.advance(f.second, replacement)
+	}
+	if got, err := f.second.Progress(f.ctx, frozenPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
+		t.Fatalf("unissued batch was not replanned on the eligible destination: %+v, %v", got, err)
+	}
 }
 
 func TestPostgresBackendCapsPendingBatches(t *testing.T) {
 	f := newBackendTest(t)
 	oldest := f.newBatch()
+	registerTestDataset(t, f.ctx, f.first.store, f.first.binding, "A", "scope-a", 54)
 	for j := 1; j < maxPendingBatches; j++ {
 		f.addPiece(byte(j + 1))
 		f.newBatch()
@@ -411,7 +569,7 @@ func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 		f.advance(f.first, id)
 	}
 	orphan := false
-	f.sp.onObserve = func(intent Intent, saved string, prior *Inclusion) (Observation, error) {
+	f.sp.onObserve = func(intent Intent, saved string, _, prior *Inclusion) (Observation, error) {
 		if intent.ID == first && orphan && prior != nil {
 			return Observation{Orphaned: true, Failed: true}, nil
 		}
@@ -447,9 +605,12 @@ func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 
 func TestPostgresExpiredLastSourceNeedsPositiveRefresh(t *testing.T) {
 	f := newBackendTest(t)
+	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
+		t.Fatalf("consume initial source wake: woke=%v err=%v", woke, err)
+	}
 	f.exec(`UPDATE storage_staged_sources SET observed_at = statement_timestamp() - interval '2 hours',
 		retained_until = statement_timestamp() - interval '1 hour'`)
-	f.exec(`UPDATE storage_pieces SET plan_after = statement_timestamp()`)
+	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp()`)
 	f.plan()
 	var refresh string
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_refreshes WHERE finished_at IS NULL`).Scan(&refresh); err != nil {
@@ -473,6 +634,9 @@ func TestPostgresExpiredLastSourceNeedsPositiveRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRoutes([]string{"https://a.test/piece/" + f.piece})
+	if woke, err := f.second.wakeOneSource(f.ctx); err != nil || !woke {
+		t.Fatalf("refresh did not wake protection: woke=%v err=%v", woke, err)
+	}
 	f.plan()
 	f.progress(nil, []string{"A"})
 }

@@ -11,117 +11,95 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const addOutcomeHint = `-- name: AddOutcomeHint :exec
-INSERT INTO fulfillment_outcome_hints (dataset_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING
-`
-
-type AddOutcomeHintParams struct {
-	DatasetID pgtype.UUID
-	ActionID  pgtype.UUID
-}
-
-func (q *Queries) AddOutcomeHint(ctx context.Context, arg AddOutcomeHintParams) error {
-	_, err := q.db.Exec(ctx, addOutcomeHint, arg.DatasetID, arg.ActionID)
-	return err
-}
-
 const applyOutcome = `-- name: ApplyOutcome :exec
-UPDATE fulfillment_actions SET
+UPDATE proof_actions SET
     resolved_at = CASE WHEN $1::boolean THEN coalesce(resolved_at, clock_timestamp()) ELSE resolved_at END,
     awaiting_outcome = NOT $1::boolean,
-    applied_revision = $2::bigint, applied_success = $3::boolean
-WHERE id = $4
+    applied_revision = $2::bigint
+WHERE id = $3
 `
 
 type ApplyOutcomeParams struct {
 	Resolved bool
 	Revision int64
-	Success  bool
 	ID       pgtype.UUID
 }
 
 func (q *Queries) ApplyOutcome(ctx context.Context, arg ApplyOutcomeParams) error {
-	_, err := q.db.Exec(ctx, applyOutcome,
-		arg.Resolved,
-		arg.Revision,
-		arg.Success,
-		arg.ID,
-	)
+	_, err := q.db.Exec(ctx, applyOutcome, arg.Resolved, arg.Revision, arg.ID)
 	return err
 }
 
 const claimDataset = `-- name: ClaimDataset :one
 WITH due AS (
-    SELECT w.id FROM fulfillment_dataset_work w
-    WHERE w.scope = $1 AND w.claim_at <= statement_timestamp()
-    ORDER BY w.claim_at, w.id LIMIT 1 FOR UPDATE SKIP LOCKED
-), claimed AS (
-    UPDATE fulfillment_dataset_work AS w SET generation = w.generation + 1,
-        lease_until = clock_timestamp() + ($2::bigint * interval '1 microsecond'),
-        due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
-    FROM due WHERE w.id = due.id RETURNING w.id, w.generation
+    SELECT w.dataset_id FROM proof_dataset_work w
+    WHERE w.chain_id = $2 AND w.claim_at <= statement_timestamp()
+    ORDER BY w.claim_at, w.dataset_id LIMIT 1 FOR UPDATE SKIP LOCKED
 )
-SELECT c.id, c.generation, d.dataset FROM claimed c JOIN fulfillment_datasets d ON d.id = c.id
+UPDATE proof_dataset_work AS w SET generation = w.generation + 1,
+    lease_until = clock_timestamp() + ($1::bigint * interval '1 microsecond'),
+    due_at = CASE WHEN w.due_at > statement_timestamp() THEN w.due_at END
+FROM due WHERE w.dataset_id = due.dataset_id RETURNING w.dataset_id, w.generation
 `
 
 type ClaimDatasetParams struct {
-	Scope   string
 	LeaseUs int64
+	ChainID int64
 }
 
 type ClaimDatasetRow struct {
-	ID         pgtype.UUID
+	DatasetID  pgtype.UUID
 	Generation int64
-	Dataset    uint64
 }
 
 func (q *Queries) ClaimDataset(ctx context.Context, arg ClaimDatasetParams) (ClaimDatasetRow, error) {
-	row := q.db.QueryRow(ctx, claimDataset, arg.Scope, arg.LeaseUs)
+	row := q.db.QueryRow(ctx, claimDataset, arg.LeaseUs, arg.ChainID)
 	var i ClaimDatasetRow
-	err := row.Scan(&i.ID, &i.Generation, &i.Dataset)
+	err := row.Scan(&i.DatasetID, &i.Generation)
 	return i, err
 }
 
 const fenceDataset = `-- name: FenceDataset :one
 WITH locked AS MATERIALIZED (
-    SELECT generation, lease_until FROM fulfillment_dataset_work WHERE id = $2 FOR NO KEY UPDATE
+    SELECT generation, lease_until FROM proof_dataset_work WHERE dataset_id = $2 FOR NO KEY UPDATE
 )
 SELECT (generation = $1::bigint AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked
 `
 
 type FenceDatasetParams struct {
 	Generation int64
-	ID         pgtype.UUID
+	DatasetID  pgtype.UUID
 }
 
 func (q *Queries) FenceDataset(ctx context.Context, arg FenceDatasetParams) (bool, error) {
-	row := q.db.QueryRow(ctx, fenceDataset, arg.Generation, arg.ID)
+	row := q.db.QueryRow(ctx, fenceDataset, arg.Generation, arg.DatasetID)
 	var current_lease bool
 	err := row.Scan(&current_lease)
 	return current_lease, err
 }
 
 const finishDataset = `-- name: FinishDataset :exec
-UPDATE fulfillment_dataset_work SET lease_until = NULL,
+UPDATE proof_dataset_work SET lease_until = NULL,
     due_at = least(due_at, CASE WHEN $1::bigint >= 0
         THEN clock_timestamp() + ($1::bigint * interval '1 microsecond') END)
-WHERE id = $2
+WHERE dataset_id = $2
 `
 
 type FinishDatasetParams struct {
-	DelayUs int64
-	ID      pgtype.UUID
+	DelayUs   int64
+	DatasetID pgtype.UUID
 }
 
 func (q *Queries) FinishDataset(ctx context.Context, arg FinishDatasetParams) error {
-	_, err := q.db.Exec(ctx, finishDataset, arg.DelayUs, arg.ID)
+	_, err := q.db.Exec(ctx, finishDataset, arg.DelayUs, arg.DatasetID)
 	return err
 }
 
 const getAction = `-- name: GetAction :one
-SELECT a.semantic_key, a.expected, d.dataset
-FROM fulfillment_actions a JOIN fulfillment_datasets d ON d.id = a.dataset_id
-WHERE a.id = $1 AND d.scope = $2
+SELECT a.semantic_key, a.expected, a.dataset_id, a.verifier_dataset_id, a.creation_inclusion_revision,
+       a.creation_block_number, a.creation_block_hash, a.creation_tx_hash
+FROM proof_actions a JOIN tx_requests t ON t.id = a.id
+WHERE a.id = $1 AND t.caller_scope = $2
 `
 
 type GetActionParams struct {
@@ -130,31 +108,34 @@ type GetActionParams struct {
 }
 
 type GetActionRow struct {
-	SemanticKey string
-	Expected    []byte
-	Dataset     uint64
+	SemanticKey               string
+	Expected                  []byte
+	DatasetID                 pgtype.UUID
+	VerifierDatasetID         uint64
+	CreationInclusionRevision int64
+	CreationBlockNumber       uint64
+	CreationBlockHash         string
+	CreationTxHash            string
 }
 
 func (q *Queries) GetAction(ctx context.Context, arg GetActionParams) (GetActionRow, error) {
 	row := q.db.QueryRow(ctx, getAction, arg.ID, arg.Scope)
 	var i GetActionRow
-	err := row.Scan(&i.SemanticKey, &i.Expected, &i.Dataset)
+	err := row.Scan(
+		&i.SemanticKey,
+		&i.Expected,
+		&i.DatasetID,
+		&i.VerifierDatasetID,
+		&i.CreationInclusionRevision,
+		&i.CreationBlockNumber,
+		&i.CreationBlockHash,
+		&i.CreationTxHash,
+	)
 	return i, err
 }
 
-const hasOutcomeHint = `-- name: HasOutcomeHint :one
-SELECT EXISTS (SELECT 1 FROM fulfillment_outcome_hints WHERE dataset_id = $1)::boolean
-`
-
-func (q *Queries) HasOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, hasOutcomeHint, datasetID)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
 const hasOutstandingAction = `-- name: HasOutstandingAction :one
-SELECT EXISTS (SELECT 1 FROM fulfillment_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean
+SELECT EXISTS (SELECT 1 FROM proof_actions WHERE dataset_id = $1 AND awaiting_outcome)::boolean
 `
 
 func (q *Queries) HasOutstandingAction(ctx context.Context, datasetID pgtype.UUID) (bool, error) {
@@ -165,55 +146,83 @@ func (q *Queries) HasOutstandingAction(ctx context.Context, datasetID pgtype.UUI
 }
 
 const insertAction = `-- name: InsertAction :one
-INSERT INTO fulfillment_actions AS action (id, dataset_id, chain_id, semantic_key, expected, is_proof)
-SELECT gen_random_uuid(), dataset.id, dataset.chain_id, $1, $2, $3
-FROM fulfillment_datasets AS dataset WHERE dataset.id = $4 RETURNING action.id
+INSERT INTO proof_actions (id, dataset_id, chain_id, semantic_key, expected, is_proof, verifier_dataset_id,
+                           creation_inclusion_revision, creation_block_number, creation_block_hash, creation_tx_hash)
+VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id
 `
 
 type InsertActionParams struct {
-	SemanticKey string
-	Expected    []byte
-	IsProof     bool
-	DatasetID   pgtype.UUID
+	DatasetID                 pgtype.UUID
+	ChainID                   int64
+	SemanticKey               string
+	Expected                  []byte
+	IsProof                   bool
+	VerifierDatasetID         uint64
+	CreationInclusionRevision int64
+	CreationBlockNumber       uint64
+	CreationBlockHash         string
+	CreationTxHash            string
 }
 
 func (q *Queries) InsertAction(ctx context.Context, arg InsertActionParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, insertAction,
+		arg.DatasetID,
+		arg.ChainID,
 		arg.SemanticKey,
 		arg.Expected,
 		arg.IsProof,
-		arg.DatasetID,
+		arg.VerifierDatasetID,
+		arg.CreationInclusionRevision,
+		arg.CreationBlockNumber,
+		arg.CreationBlockHash,
+		arg.CreationTxHash,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
 }
 
-const latestAppliedProofs = `-- name: LatestAppliedProofs :many
-SELECT d.dataset, proof.id, proof.applied_revision FROM fulfillment_datasets d
+const latestApplicableProofs = `-- name: LatestApplicableProofs :many
+SELECT proof.verifier_dataset_id, proof.tx_hash
+FROM proof_dataset_work w
+JOIN client_dataset_creations c ON c.id = w.dataset_id AND c.chain_id = w.chain_id
 JOIN LATERAL (
-    SELECT a.id, a.applied_revision FROM fulfillment_actions a WHERE a.dataset_id = d.id AND a.is_proof AND a.applied_success
+    SELECT a.verifier_dataset_id, mined.signed_hash AS tx_hash
+    FROM proof_actions a
+    JOIN tx_requests t ON t.id = a.id AND t.outcome_revision = a.applied_revision
+    JOIN chain_reconciliation_basis b ON b.chain_id = t.chain_id AND b.branch = t.validated_branch
+    JOIN tx_receipts r ON r.request_id = t.id AND r.block_hash = t.receipt_block_hash
+    JOIN tx_attempts mined ON mined.request_id = r.request_id AND mined.attempt_number = r.attempt_number
+    WHERE a.dataset_id = w.dataset_id AND a.is_proof AND t.caller_scope = $1
+      AND r.success AND t.state <> 'canceled'
+      -- Match the original creation, even when Client has applied a new inclusion revision for it.
+      AND a.verifier_dataset_id = c.dataset_id AND a.creation_block_number = c.creation_block
+      AND a.creation_block_hash = c.creation_hash AND a.creation_tx_hash = c.creation_tx
     ORDER BY a.created_at DESC, a.id LIMIT 1
 ) AS proof ON true
-WHERE d.scope = $1 ORDER BY d.dataset LIMIT 128
+WHERE w.chain_id = $2 ORDER BY w.dataset_id LIMIT 128
 `
 
-type LatestAppliedProofsRow struct {
-	Dataset         uint64
-	ID              pgtype.UUID
-	AppliedRevision int64
+type LatestApplicableProofsParams struct {
+	Scope   string
+	ChainID int64
 }
 
-func (q *Queries) LatestAppliedProofs(ctx context.Context, scope string) ([]LatestAppliedProofsRow, error) {
-	rows, err := q.db.Query(ctx, latestAppliedProofs, scope)
+type LatestApplicableProofsRow struct {
+	VerifierDatasetID uint64
+	TxHash            string
+}
+
+func (q *Queries) LatestApplicableProofs(ctx context.Context, arg LatestApplicableProofsParams) ([]LatestApplicableProofsRow, error) {
+	rows, err := q.db.Query(ctx, latestApplicableProofs, arg.Scope, arg.ChainID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []LatestAppliedProofsRow
+	var items []LatestApplicableProofsRow
 	for rows.Next() {
-		var i LatestAppliedProofsRow
-		if err := rows.Scan(&i.Dataset, &i.ID, &i.AppliedRevision); err != nil {
+		var i LatestApplicableProofsRow
+		if err := rows.Scan(&i.VerifierDatasetID, &i.TxHash); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -222,113 +231,55 @@ func (q *Queries) LatestAppliedProofs(ctx context.Context, scope string) ([]Late
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAction = `-- name: LockAction :one
+SELECT id FROM proof_actions WHERE id = $1 AND dataset_id = $2 FOR NO KEY UPDATE
+`
+
+type LockActionParams struct {
+	ID        pgtype.UUID
+	DatasetID pgtype.UUID
+}
+
+func (q *Queries) LockAction(ctx context.Context, arg LockActionParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockAction, arg.ID, arg.DatasetID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const lockDataset = `-- name: LockDataset :one
-SELECT fwss, scope FROM fulfillment_datasets WHERE id = $1 FOR NO KEY UPDATE
+SELECT id FROM client_datasets WHERE id = $1 FOR NO KEY UPDATE
 `
 
-type LockDatasetRow struct {
-	Fwss  string
-	Scope string
-}
-
-func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (LockDatasetRow, error) {
+func (q *Queries) LockDataset(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, lockDataset, id)
-	var i LockDatasetRow
-	err := row.Scan(&i.Fwss, &i.Scope)
-	return i, err
-}
-
-const nextOutcomeHint = `-- name: NextOutcomeHint :one
-SELECT h.action_id FROM fulfillment_outcome_hints h
-JOIN fulfillment_actions a ON a.id = h.action_id AND a.dataset_id = h.dataset_id
-WHERE h.dataset_id = $1 ORDER BY a.created_at, h.action_id LIMIT 1 FOR NO KEY UPDATE OF a
-`
-
-func (q *Queries) NextOutcomeHint(ctx context.Context, datasetID pgtype.UUID) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, nextOutcomeHint, datasetID)
-	var action_id pgtype.UUID
-	err := row.Scan(&action_id)
-	return action_id, err
+	err := row.Scan(&id)
+	return id, err
 }
 
 const registerDataset = `-- name: RegisterDataset :exec
-WITH dataset AS (
-    INSERT INTO fulfillment_datasets (scope, chain_id, fwss, dataset)
-    VALUES ($1, $2::bigint, $3::text, $4::numeric)
-    ON CONFLICT (scope, dataset) DO NOTHING RETURNING id, scope
-)
-INSERT INTO fulfillment_dataset_work (id, scope) SELECT id, scope FROM dataset
+INSERT INTO proof_dataset_work (dataset_id, chain_id) VALUES ($1, $2)
+ON CONFLICT (dataset_id) DO NOTHING
 `
 
 type RegisterDatasetParams struct {
-	Scope   string
-	ChainID int64
-	Fwss    string
-	Dataset uint64
+	DatasetID pgtype.UUID
+	ChainID   int64
 }
 
 func (q *Queries) RegisterDataset(ctx context.Context, arg RegisterDatasetParams) error {
-	_, err := q.db.Exec(ctx, registerDataset,
-		arg.Scope,
-		arg.ChainID,
-		arg.Fwss,
-		arg.Dataset,
-	)
+	_, err := q.db.Exec(ctx, registerDataset, arg.DatasetID, arg.ChainID)
 	return err
-}
-
-const removeOutcomeHint = `-- name: RemoveOutcomeHint :exec
-DELETE FROM fulfillment_outcome_hints WHERE dataset_id = $1 AND action_id = $2
-`
-
-type RemoveOutcomeHintParams struct {
-	DatasetID pgtype.UUID
-	ActionID  pgtype.UUID
-}
-
-func (q *Queries) RemoveOutcomeHint(ctx context.Context, arg RemoveOutcomeHintParams) error {
-	_, err := q.db.Exec(ctx, removeOutcomeHint, arg.DatasetID, arg.ActionID)
-	return err
-}
-
-const requiredDeployments = `-- name: RequiredDeployments :many
-SELECT DISTINCT chain_id, fwss, scope FROM fulfillment_datasets ORDER BY chain_id, fwss, scope
-`
-
-type RequiredDeploymentsRow struct {
-	ChainID int64
-	Fwss    string
-	Scope   string
-}
-
-func (q *Queries) RequiredDeployments(ctx context.Context) ([]RequiredDeploymentsRow, error) {
-	rows, err := q.db.Query(ctx, requiredDeployments)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []RequiredDeploymentsRow
-	for rows.Next() {
-		var i RequiredDeploymentsRow
-		if err := rows.Scan(&i.ChainID, &i.Fwss, &i.Scope); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const wakeDataset = `-- name: WakeDataset :execrows
-UPDATE fulfillment_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE id = $1
+UPDATE proof_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE dataset_id = $1
 `
 
-func (q *Queries) WakeDataset(ctx context.Context, id pgtype.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, wakeDataset, id)
+func (q *Queries) WakeDataset(ctx context.Context, datasetID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, wakeDataset, datasetID)
 	if err != nil {
 		return 0, err
 	}

@@ -13,7 +13,6 @@ import (
 )
 
 func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
-	eligible := w.eligibleIDs()
 	pull, err := w.store.q.ReadPull(ctx, c.id)
 	if err != nil {
 		return err
@@ -22,35 +21,45 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 	if err := json.Unmarshal(pull.Intent, &req); err != nil {
 		return err
 	}
-	provider, err := w.provider(req.DestinationProviderID)
-	if err != nil {
-		return err
-	}
-	if provider.Scope != req.DestinationScope {
-		return errors.New("pull's original destination scope is not configured")
-	}
-	cid, placement := pull.PieceCid, pull.PlacementID
-	base := w.providers[req.SourceProviderID].RetrievalURL
-	routeCurrent := base != "" && base+"/"+req.PieceCID == req.SourceURL
+	provider := w.providers[req.DestinationProviderID]
+	sourceProvider := w.providers[req.SourceProviderID]
+	destinationCurrent := provider.Operations != nil && provider.Scope == req.DestinationScope &&
+		req.DestinationAccessMode == PublicSource && req.DestinationAccessScope == ""
+	sourceCurrent := sourceProvider.Scope == req.SourceScope &&
+		req.SourceAccessMode == PublicSource && req.SourceAccessScope == ""
+	routeCurrent := sourceProvider.RetrievalURL != "" && sourceProvider.RetrievalURL+"/"+req.PieceCID == req.SourceURL
+	cid, profile, placement := pull.PieceCid, pull.RequiredProfile, pull.PlacementID
 	var issuedAt time.Time
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
-		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
+		if err := lockProtection(ctx, tx, [][]byte{cid}, profile); err != nil {
 			return err
 		}
 		q := storagesql.New(tx)
+		lockedDatasets, err := q.LockPullDatasets(ctx, c.id)
+		if err != nil {
+			return err
+		}
+		if err := q.LockPullStagedSource(ctx, c.id); err != nil {
+			return err
+		}
+		// A destination enabled since the locking statement cannot authorize first issue.
 		state, err := q.PullIssueState(ctx, storagesql.PullIssueStateParams{
-			ID: c.id, EligibleProviders: eligible, SourceUrl: req.SourceURL,
-			RouteCurrent: routeCurrent, SourceProvider: req.SourceProviderID,
+			ID: c.id, SourceUrl: req.SourceURL, SourceProvider: req.SourceProviderID, SourceScope: req.SourceScope,
+			DestinationProvider: req.DestinationProviderID, DestinationScope: req.DestinationScope,
+			RouteCurrent: routeCurrent, ReadyMarginMs: readyMargin.Milliseconds(), LockedDatasetIds: lockedDatasets,
 		})
 		if err != nil {
 			return err
 		}
 		if state.IssuedAt.Valid {
+			if !destinationCurrent {
+				return errors.New("pull's original destination staging access is not configured")
+			}
 			issuedAt = state.IssuedAt.Time
 			return fenceIO(ctx, tx, c)
 		}
-		if !state.CanIssue {
-			if err := finishTransfer(ctx, tx, c.id, placement, cid, "", time.Time{}, false); err != nil {
+		if !state.CanIssue || !destinationCurrent || !sourceCurrent || !w.isEligible(req.DestinationProviderID) {
+			if err := finishTransfer(ctx, tx, c.id, placement, cid, profile, "", time.Time{}, false); err != nil {
 				return err
 			}
 			return finishIO(ctx, tx, c, -1)
@@ -78,7 +87,7 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 		return errors.New("pull returned invalid or uncorrelated staging evidence")
 	}
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
+		if err := lockProtection(ctx, tx, [][]byte{cid}, profile); err != nil {
 			return err
 		}
 		var source string
@@ -86,30 +95,36 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 		if !result.DefinitiveFailure {
 			// A recovered response is the exact result of the original request,
 			// not proof that the source was re-observed at recovery time.
-			if _, err := saveSource(ctx, tx, cid, req.DestinationProviderID, result.StagingReference, result.RetrievalURL, issuedAt, result.RetainedUntil); err != nil {
+			q := storagesql.New(tx)
+			evidence := StagedSource{
+				ProviderID: req.DestinationProviderID, ProviderScope: req.DestinationScope, Reference: result.StagingReference,
+				AccessMode: req.DestinationAccessMode, AccessScope: req.DestinationAccessScope,
+				RetrievalURL: result.RetrievalURL, ObservedAt: issuedAt, RetainedUntil: result.RetainedUntil,
+			}
+			if err := saveSource(ctx, q, cid, evidence); err != nil {
 				return err
 			}
-			pulled, err := storagesql.New(tx).PulledSource(ctx, storagesql.PulledSourceParams{
-				PieceCid: cid, ProviderID: req.DestinationProviderID, Reference: result.StagingReference,
-				EligibleProviders: eligible,
+			pulled, err := q.PulledSource(ctx, storagesql.PulledSourceParams{
+				PieceCid: cid, RequiredProfile: profile, ProviderID: evidence.ProviderID, ProviderScope: evidence.ProviderScope,
+				Reference: evidence.Reference, AccessMode: evidence.AccessMode, AccessScope: evidence.AccessScope,
 			})
 			if err != nil {
 				return err
 			}
 			source = pulled.SourceID
 			now, retained := pulled.CheckedAt.Time, pulled.RetainedUntil.Time
-			if pulled.Available && retained.After(now) {
+			if pulled.Available && retained.After(now.Add(readyMargin)) {
 				deadline = commitDeadline(now, retained, int(pulled.Established))
 			}
 		}
-		if err := finishTransfer(ctx, tx, c.id, placement, cid, source, deadline, result.DefinitiveFailure); err != nil {
+		if err := finishTransfer(ctx, tx, c.id, placement, cid, profile, source, deadline, result.DefinitiveFailure); err != nil {
 			return err
 		}
 		return finishIO(ctx, tx, c, -1)
 	})
 }
 
-func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []byte, source string, deadline time.Time, failed bool) error {
+func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []byte, profile, source string, deadline time.Time, failed bool) error {
 	q := storagesql.New(tx)
 	if err := q.FinishPull(ctx, storagesql.FinishPullParams{ID: id, Failed: failed, SourceID: source}); err != nil {
 		return err
@@ -122,7 +137,7 @@ func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []
 			return err
 		}
 		if rows != 0 {
-			return duePiece(ctx, tx, cid)
+			return wakeProtection(ctx, tx, cid, profile)
 		}
 	}
 	state := "canceled"
@@ -132,11 +147,10 @@ func finishTransfer(ctx context.Context, tx pgx.Tx, id, placement string, cid []
 	if err := q.CloseWaitingPlacement(ctx, storagesql.CloseWaitingPlacementParams{ID: placement, State: state}); err != nil {
 		return err
 	}
-	return duePiece(ctx, tx, cid)
+	return wakeProtection(ctx, tx, cid, profile)
 }
 
 func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
-	eligible := w.eligibleIDs()
 	refresh, err := w.store.q.ReadRefresh(ctx, c.id)
 	if err != nil {
 		return err
@@ -151,30 +165,32 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 		return err
 	}
 	req.PieceCID = piece.String()
-	provider, err := w.provider(req.ProviderID)
-	if err != nil {
-		return err
-	}
+	provider := w.providers[req.ProviderID]
+	bindingCurrent := provider.Operations != nil && provider.Scope == refresh.ProviderScope
 	var issuedAt time.Time
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
-		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
+		q := storagesql.New(tx)
+		profiles, err := q.LockSourceProtection(ctx, cid)
+		if err != nil {
 			return err
 		}
-		q := storagesql.New(tx)
+		if err := q.LockRefreshSource(ctx, c.id); err != nil {
+			return err
+		}
 		state, err := q.RefreshIssueState(ctx, storagesql.RefreshIssueStateParams{
-			ID: c.id, EligibleProviders: eligible, ProtectionTarget: protectionTarget,
+			ID: c.id, RequiredProfiles: profiles, ProtectionTarget: protectionTarget,
 		})
 		if err != nil {
 			return err
 		}
 		if state.IssuedAt.Valid {
-			if !state.ProviderScope.Valid || state.ProviderScope.String != provider.Scope {
+			if !bindingCurrent || !state.ProviderScope.Valid || state.ProviderScope.String != provider.Scope {
 				return errors.New("refresh's original provider scope is not configured")
 			}
 			issuedAt = state.IssuedAt.Time
 			return fenceIO(ctx, tx, c)
 		}
-		if !state.Needed {
+		if !state.Needed || !bindingCurrent {
 			if err := q.FinishRefresh(ctx, storagesql.FinishRefreshParams{ID: c.id}); err != nil {
 				return err
 			}
@@ -200,9 +216,6 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 		return fmt.Errorf("retention guarantee ends before the requested deadline %s", req.RetainUntil)
 	}
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
-		if err := lockPieces(ctx, tx, [][]byte{cid}); err != nil {
-			return err
-		}
 		q := storagesql.New(tx)
 		if result.DefinitiveFailure {
 			// Order loss against concurrent observations by when the refresh
@@ -216,9 +229,6 @@ func (w *Worker) advanceRefresh(ctx context.Context, c ioClaim) error {
 			return err
 		}
 		if err := q.FinishRefresh(ctx, storagesql.FinishRefreshParams{ID: c.id, Failed: result.DefinitiveFailure}); err != nil {
-			return err
-		}
-		if err := duePiece(ctx, tx, cid); err != nil {
 			return err
 		}
 		return finishIO(ctx, tx, c, -1)

@@ -9,7 +9,9 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/provider"
+	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
@@ -18,14 +20,19 @@ type clientStore interface {
 	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, string, UploadConstraints) (Upload, error)
 	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
 	FindByNonce(context.Context, NonceKey) (Admission, error)
+	TrackedCreation(context.Context, Deployment, string, string, uint256.Int, evm.View, admissionChain) (pgtype.UUID, *evm.Inclusion, string, error)
+	CurrentAdmissionBasis(context.Context, int64) (txmanager.Basis, error)
 	Accept(context.Context, Acceptance) (Admission, error)
 	FirstHash(context.Context, string) (string, error)
 	DeploymentStatusByHash(context.Context, Deployment, string) (AdmissionStatus, error)
 }
 
 type admissionChain interface {
-	VerifyAuthorizationAgainstChain(context.Context, evm.Request) (evm.Authorization, error)
+	VerifyAuthorizationAgainstChain(context.Context, evm.Request, evm.CreationLookup) (evm.Authorization, error)
 	VerifySignedRequest(evm.Request, *uint256.Int) (evm.Authorization, error)
+	Canonical(context.Context, uint64, common.Hash) (bool, error)
+	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
+	Receipt(context.Context, common.Hash, []byte, uint256.Int) (*evm.Inclusion, error)
 	EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error)
 }
 
@@ -44,6 +51,8 @@ type Config struct {
 	// BackendEvidence reads an already available, scoped view. Missing, stale
 	// and incomplete evidence is unknown. The callback must not probe or do RPC.
 	BackendEvidence func() BackendEvidence
+	// EligibleDestinations counts distinct eligible SPs for this verified profile.
+	EligibleDestinations func(context.Context, string) (int, error)
 }
 
 type UploadProvider struct {

@@ -7,8 +7,6 @@ package chainsql
 
 import (
 	"context"
-
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const advanceBasis = `-- name: AdvanceBasis :exec
@@ -18,31 +16,6 @@ UPDATE chain_reconciliation_basis SET branch = branch + 1 WHERE chain_id = $1
 func (q *Queries) AdvanceBasis(ctx context.Context, chainID int64) error {
 	_, err := q.db.Exec(ctx, advanceBasis, chainID)
 	return err
-}
-
-const deploymentMatches = `-- name: DeploymentMatches :one
-SELECT n.verifier = $1 AND n.filecoin_pay = $2 AS matches
-FROM chain_networks n JOIN chain_deployments d USING (chain_id)
-WHERE n.chain_id = $3 AND d.fwss = $4
-`
-
-type DeploymentMatchesParams struct {
-	Verifier    string
-	FilecoinPay string
-	ChainID     int64
-	Fwss        string
-}
-
-func (q *Queries) DeploymentMatches(ctx context.Context, arg DeploymentMatchesParams) (pgtype.Bool, error) {
-	row := q.db.QueryRow(ctx, deploymentMatches,
-		arg.Verifier,
-		arg.FilecoinPay,
-		arg.ChainID,
-		arg.Fwss,
-	)
-	var matches pgtype.Bool
-	err := row.Scan(&matches)
-	return matches, err
 }
 
 const ensureBasis = `-- name: EnsureBasis :exec
@@ -56,36 +29,26 @@ func (q *Queries) EnsureBasis(ctx context.Context, chainID int64) error {
 	return err
 }
 
-const insertChainDeployment = `-- name: InsertChainDeployment :exec
-INSERT INTO chain_deployments (chain_id, fwss)
-VALUES ($1, $2)
-ON CONFLICT DO NOTHING
-`
-
-type InsertChainDeploymentParams struct {
-	ChainID int64
-	Fwss    string
-}
-
-func (q *Queries) InsertChainDeployment(ctx context.Context, arg InsertChainDeploymentParams) error {
-	_, err := q.db.Exec(ctx, insertChainDeployment, arg.ChainID, arg.Fwss)
-	return err
-}
-
 const insertChainNetwork = `-- name: InsertChainNetwork :exec
-INSERT INTO chain_networks (chain_id, verifier, filecoin_pay)
-VALUES ($1, $2, $3)
-ON CONFLICT DO NOTHING
+INSERT INTO chain_networks (chain_id, fwss, verifier, filecoin_pay)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (chain_id) DO NOTHING
 `
 
 type InsertChainNetworkParams struct {
 	ChainID     int64
+	Fwss        string
 	Verifier    string
 	FilecoinPay string
 }
 
 func (q *Queries) InsertChainNetwork(ctx context.Context, arg InsertChainNetworkParams) error {
-	_, err := q.db.Exec(ctx, insertChainNetwork, arg.ChainID, arg.Verifier, arg.FilecoinPay)
+	_, err := q.db.Exec(ctx, insertChainNetwork,
+		arg.ChainID,
+		arg.Fwss,
+		arg.Verifier,
+		arg.FilecoinPay,
+	)
 	return err
 }
 
@@ -98,6 +61,31 @@ func (q *Queries) LockBasis(ctx context.Context, chainID int64) (int64, error) {
 	var branch int64
 	err := row.Scan(&branch)
 	return branch, err
+}
+
+const matchDeployment = `-- name: MatchDeployment :one
+SELECT chain_id FROM chain_networks
+WHERE chain_id = $1 AND fwss = $2
+    AND verifier = $3 AND filecoin_pay = $4
+`
+
+type MatchDeploymentParams struct {
+	ChainID     int64
+	Fwss        string
+	Verifier    string
+	FilecoinPay string
+}
+
+func (q *Queries) MatchDeployment(ctx context.Context, arg MatchDeploymentParams) (int64, error) {
+	row := q.db.QueryRow(ctx, matchDeployment,
+		arg.ChainID,
+		arg.Fwss,
+		arg.Verifier,
+		arg.FilecoinPay,
+	)
+	var chain_id int64
+	err := row.Scan(&chain_id)
+	return chain_id, err
 }
 
 const shareBasis = `-- name: ShareBasis :one

@@ -20,6 +20,8 @@ RETURNING a.id, a.generation, a.sender_nonce;
 -- name: ReadRequest :one
 SELECT a.id, a.caller_module, a.caller_scope, a.caller_operation_id, a.chain_id, a.fwss, a.sender, a.target, a.value,
        a.gas_limit, a.calldata, a.state, a.outcome_revision, a.inclusion_revision, a.validated_branch,
+       a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
+       a.append_client_dataset_id, a.append_payer, a.append_payee,
        b.branch, s.signed_hash, s.signed_bytes, coalesce(s.issued, false)::boolean AS issued,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
        mined.signed_hash AS receipt_tx_hash,
@@ -37,7 +39,7 @@ SELECT request_id FROM tx_attempts
 WHERE signed_hash = sqlc.arg(hash)::text AND chain_id = sqlc.arg(chain_id)::bigint;
 
 -- name: FirstHash :one
-SELECT coalesce(s.signed_hash, '')::text AS hash FROM tx_requests a
+SELECT coalesce(s.signed_hash, '')::text AS hash, (a.state = 'stopped')::boolean AS stopped FROM tx_requests a
 LEFT JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
 WHERE a.id = $1;
 

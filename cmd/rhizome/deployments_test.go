@@ -71,8 +71,8 @@ func configFixture(t *testing.T, database string) string {
 		t.Fatal(err)
 	}
 	address := "0x" + strings.Repeat("ab", 20)
-	chain := fmt.Sprintf("    id: '1'\n    rpc_url: http://127.0.0.1:18545\n    pdp: %q\n    fwss: %q\n    filecoin_pay: %q\n", address, address, address)
-	return fmt.Sprintf("deployments:\n  primary:\n%sclients:\n  - deployment: primary\n    sender: %q\n    payee: %q\n    client: %q\nbackend:\n  deployment: primary\n  payer: %q\n  creation_depth: 2\nsigner_url: http://localhost:1234\nproviders:\n  - id: sp1\n    base_url: https://sp.example\n    audience: sp1\n    payee: %q\n    max_size: 127\ngrant:\n  issuer: issuer\n  key_id: key\n  signing_seed_file: %q\ndatabase:\n  url_file: %q\n", chain, address, address, address, address, address, seed, db)
+	chain := fmt.Sprintf("    id: '1'\n    rpc_url: http://127.0.0.1:18545\n    pdp: %q\n    fwss: %q\n    filecoin_pay: %q\n", address, "0x"+strings.Repeat("cd", 20), "0x"+strings.Repeat("ef", 20))
+	return fmt.Sprintf("deployments:\n  primary:\n%sclients:\n  - deployment: primary\n    sender: %q\n    payee: %q\n    client: %q\nbackend:\n  deployment: primary\n  payer: %q\n  creation_depth: 2\nsigner_url: http://localhost:1234\nproviders:\n  - id: sp1\n    registry_id: 1\n    base_url: https://sp.example\n    audience: sp1\n    payee: %q\n    max_size: 127\ngrant:\n  issuer: issuer\n  key_id: key\n  signing_seed_file: %q\ndatabase:\n  url_file: %q\n", chain, address, address, address, address, address, seed, db)
 }
 
 func writeConfig(t *testing.T, contents string) {
@@ -85,7 +85,7 @@ func writeConfig(t *testing.T, contents string) {
 }
 
 func TestProviderDerivedScope(t *testing.T) {
-	p := providerConfig{ID: "sp1", BaseURL: "https://sp.example", Audience: "sp1", Payee: "0x1111111111111111111111111111111111111111", MaxSize: 127}
+	p := providerConfig{ID: "sp1", RegistryID: 1, BaseURL: "https://sp.example", Audience: "sp1", Payee: "0x1111111111111111111111111111111111111111", MaxSize: 127}
 	providers, err := loadProviders([]providerConfig{p})
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +107,7 @@ func TestProviderDerivedScope(t *testing.T) {
 		{"origin", func(p *providerConfig) { p.PDPURL = "https://other.example" }},
 		{"audience", func(p *providerConfig) { p.Audience = "other" }},
 		{"payee", func(p *providerConfig) { p.Payee = "0x2222222222222222222222222222222222222222" }},
+		{"registry identity", func(p *providerConfig) { p.RegistryID++ }},
 		{"profile", func(p *providerConfig) { p.NativeDevnet = true }},
 	} {
 		changed := baseline
@@ -143,6 +144,7 @@ func TestConfigStrictAndSecrets(t *testing.T) {
 		fixture + "unknown: true\n",
 		strings.Replace(fixture, "id: '1'", "id: 1", 1),
 		strings.Replace(fixture, "base_url: https://sp.example", "base_url: https://sp.example/path", 1),
+		strings.Replace(fixture, "registry_id: 1", "registry_id: 0", 1),
 		strings.Replace(fixture, "signing_seed_file:", "signing_seed_file: /nonexistent #", 1),
 		fixture + "---\n{}\n",
 	} {
@@ -157,7 +159,7 @@ func TestClientDeployments(t *testing.T) {
 	fixture := configFixture(t, "postgres://localhost/rhizome")
 	primary := strings.SplitN(strings.TrimPrefix(fixture, "deployments:\n"), "clients:\n", 2)[0]
 	second := strings.Replace(primary, "  primary:\n", "  second:\n", 1)
-	second = strings.Replace(second, "fwss: \"0x"+strings.Repeat("ab", 20)+"\"", "fwss: \"0x"+strings.Repeat("cd", 20)+"\"", 1)
+	second = strings.Replace(second, "id: '1'", "id: '2'", 1)
 	fixture = strings.Replace(fixture, "clients:\n", second+"clients:\n", 1)
 	client := strings.SplitN(strings.SplitN(fixture, "clients:\n", 2)[1], "backend:\n", 2)[0]
 	fixture = strings.Replace(fixture, "backend:\n", strings.Replace(client, "deployment: primary", "deployment: second", 1)+"backend:\n", 1)
@@ -166,10 +168,15 @@ func TestClientDeployments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.clients) != 2 || c.clients[0].chain.FWSS == c.clients[1].chain.FWSS {
-		t.Fatal("distinct deployments were not loaded")
+	if len(c.clients) != 2 || c.clients[0].chain.ChainID != 1 || c.clients[1].chain.ChainID != 2 ||
+		c.clients[0].chain.FWSS != c.clients[1].chain.FWSS {
+		t.Fatal("distinct chains with the same contract addresses were not loaded")
 	}
-	writeConfig(t, strings.ReplaceAll(fixture, "id: '1'", "id: '9223372036854775807'"))
+	primaryClient := c.clients[0]
+	if c.backend.deployment() != primaryClient.deployment() || c.backend.RPCURL != primaryClient.rpcURL {
+		t.Fatal("client and backend roles do not share the named chain binding")
+	}
+	writeConfig(t, strings.Replace(fixture, "id: '1'", "id: '9223372036854775807'", 1))
 	if _, err := loadConfig(true); err != nil {
 		t.Fatalf("rejected maximum chain ID: %v", err)
 	}
@@ -178,16 +185,28 @@ func TestClientDeployments(t *testing.T) {
 		strings.Replace(fixture, "deployment: second", "deployment: missing", 1),
 		strings.Replace(fixture, "backend:\n  deployment: primary", "backend:\n  deployment: missing", 1),
 		strings.Replace(fixture, "  second:\n", "  primary:\n", 1),
-		strings.Replace(fixture, second, strings.Replace(second, "0x"+strings.Repeat("cd", 20), "0x"+strings.Repeat("ab", 20), 1), 1),
+		strings.Replace(fixture, "id: '2'", "id: '1'", 1),
 		strings.Replace(fixture, "id: '1'", "id: '9223372036854775808'", 1),
 		strings.Replace(fixture, "id: '1'", "id: '0'", 1),
-		strings.Replace(fixture, "filecoin_pay: \"0x"+strings.Repeat("ab", 20)+"\"", "filecoin_pay: \"0x"+strings.Repeat("ef", 20)+"\"", 1),
-		strings.Replace(fixture, "pdp: \"0x"+strings.Repeat("ab", 20)+"\"", "pdp: \"0x"+strings.Repeat("ef", 20)+"\"", 1),
+		strings.Replace(fixture, "id: '1'", "id: '01'", 1),
 	} {
 		writeConfig(t, bad)
 		if _, err := loadConfig(true); err == nil {
 			t.Fatal("accepted invalid deployment configuration")
 		}
+	}
+
+	for _, field := range []string{"pdp", "fwss", "filecoin_pay"} {
+		t.Run("duplicate_chain_with_different_"+field, func(t *testing.T) {
+			pinned := strings.Replace(second, "id: '2'", "id: '1'", 1)
+			start := strings.Index(pinned, field+": ")
+			end := strings.IndexByte(pinned[start:], '\n') + start
+			conflict := pinned[:start] + fmt.Sprintf("%s: %q", field, "0x"+strings.Repeat("11", 20)) + pinned[end:]
+			writeConfig(t, strings.Replace(fixture, second, conflict, 1))
+			if _, err := loadConfig(true); err == nil {
+				t.Fatal("accepted conflicting contract for the configured chain")
+			}
+		})
 	}
 }
 
@@ -240,7 +259,7 @@ func TestMigrationDoesNotReadGrant(t *testing.T) {
 }
 
 func TestNativeCurioRequiresExplicitLoopbackDevnet(t *testing.T) {
-	p := providerConfig{ID: "skiff", Audience: "skiff", BaseURL: "http://127.0.0.1:18080",
+	p := providerConfig{ID: "skiff", RegistryID: 1, Audience: "skiff", BaseURL: "http://127.0.0.1:18080",
 		Payee: "0x" + strings.Repeat("ab", 20), MaxSize: 1024, NativeDevnet: true}
 	t.Setenv("RHIZOME_MODE", "")
 	if _, err := loadProviders([]providerConfig{p}); err == nil {
