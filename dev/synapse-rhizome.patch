@@ -1,0 +1,244 @@
+From 9f5b6310afe779366e27bcaf7c3c83be92947e44 Mon Sep 17 00:00:00 2001
+From: Kubuxu <oss@kubuxu.com>
+Date: Mon, 30 Nov 2026 16:07:37 +0100
+Subject: [PATCH] feat(storage): support Rhizome-managed uploads
+
+- Allow custom Filecoin chain configurations.
+- Submit ordered upload IDs with prepared commits to a deployment-scoped MSP.
+---
+
+diff --git a/packages/synapse-core/src/chains.ts b/packages/synapse-core/src/chains.ts
+--- a/packages/synapse-core/src/chains.ts
++++ b/packages/synapse-core/src/chains.ts
+@@ -387,8 +387,7 @@ export function asChain(chain: ViemChain): FilecoinChain {
+     'fwss' in chain.contracts &&
+     'genesisTimestamp' in chain &&
+     'legacyPieceStorageIdLimit' in chain &&
+-    typeof (chain as Partial<FilecoinChain>).legacyPieceStorageIdLimit === 'bigint' &&
+-    [mainnet.id, calibration.id, devnet.id].includes(chain.id)
++    typeof (chain as Partial<FilecoinChain>).legacyPieceStorageIdLimit === 'bigint'
+   ) {
+     return chain as FilecoinChain
+   }
+diff --git a/packages/synapse-core/src/sp/add-pieces.ts b/packages/synapse-core/src/sp/add-pieces.ts
+index bc9726e..94e9aad 100644
+--- a/packages/synapse-core/src/sp/add-pieces.ts
++++ b/packages/synapse-core/src/sp/add-pieces.ts
+@@ -18,6 +18,8 @@ export namespace addPiecesApiRequest {
+   export type OptionsType = {
+     /** The service URL of the PDP API. */
+     serviceURL: string
++    /** Rhizome admission metadata. Upload IDs must follow signed piece order. */
++    rhizome?: { uploadIds: readonly string[] }
+     /** The ID of the data set. */
+     dataSetId: bigint
+     /** The pieces to add. */
+@@ -50,6 +52,7 @@ export namespace addPiecesApiRequest {
+       subPieces: { subPieceCid: ToString<PieceCID> }[]
+     }[]
+     extraData: Hex
++    uploadIds?: readonly string[]
+   }
+ }
+ 
+@@ -65,14 +68,19 @@ export namespace addPiecesApiRequest {
+ export async function addPiecesApiRequest(
+   options: addPiecesApiRequest.OptionsType
+ ): Promise<addPiecesApiRequest.OutputType> {
+-  const { serviceURL, dataSetId, pieces, extraData } = options
++  const { serviceURL, dataSetId, pieces, extraData, rhizome } = options
+   const response = await request.post(serviceURLJoin(`pdp/data-sets/${dataSetId}/pieces`, serviceURL), {
++    ...(rhizome && {
++      credentials: 'omit',
++      redirect: 'error',
++    }),
+     json: {
+       pieces: pieces.map((piece) => ({
+         pieceCid: piece.toString(),
+         subPieces: [{ subPieceCid: piece.toString() }],
+       })),
+       extraData: extraData,
++      uploadIds: rhizome?.uploadIds,
+     },
+     signal: options.signal,
+     timeout: RETRY_CONSTANTS.TIMEOUT,
+@@ -89,9 +97,12 @@ export async function addPiecesApiRequest(
+     }
+     throw response.error
+   }
++  if (rhizome && response.result.status !== 201) {
++    throw new AddPiecesError(`Expected 201 Created from Rhizome, got ${response.result.status}`)
++  }
+   const location = response.result.headers.get('Location')
+   const txHash = location?.split('/').pop()
+-  if (!location || !txHash || !isHex(txHash)) {
++  if (!location || !txHash || !isHex(txHash) || (rhizome && txHash.length !== 66)) {
+     throw new LocationHeaderError(location)
+   }
+ 
+diff --git a/packages/synapse-core/src/sp/commit.ts b/packages/synapse-core/src/sp/commit.ts
+index 3a03ef5..16ed310 100644
+--- a/packages/synapse-core/src/sp/commit.ts
++++ b/packages/synapse-core/src/sp/commit.ts
+@@ -1,7 +1,7 @@
+ import type { Account, Address, Chain, Client, Hex, Transport } from 'viem'
+ import * as z from 'zod'
+ import { asChain } from '../chains.ts'
+-import { ZodValidationError } from '../errors/base.ts'
++import { ValidationError, ZodValidationError } from '../errors/base.ts'
+ import { from as pieceCidFrom } from '../piece/parse.ts'
+ import type { PieceCID } from '../piece/piece-cid.ts'
+ import { signAddPieces } from '../typed-data/sign-add-pieces.ts'
+@@ -324,6 +324,8 @@ export namespace submitCommit {
+   export type OptionsType = {
+     /** The service URL of the PDP API. */
+     serviceURL: string
++    /** Send ordered preflight upload IDs to Rhizome. */
++    rhizome?: addPiecesApiRequest.OptionsType['rhizome']
+     /** The commit from {@link prepareAddPieces} or {@link prepareCreateDataSetAndAddPieces}. */
+     commit: Commit
+     /** The record keeper for a `createDataSetAndAddPieces` commit. Defaults to the Warm Storage contract address. */
+@@ -338,6 +340,7 @@ export namespace submitCommit {
+   /** Same as `addPiecesApiRequest` and `createDataSetAndAddPiecesApiRequest`: pass it to the matching waiter. */
+   export type OutputType = addPiecesApiRequest.OutputType
+   export type ErrorType =
++    | ValidationError
+     | addPiecesApiRequest.ErrorType
+     | createDataSetAndAddPiecesApiRequest.ErrorType
+     | asChain.ErrorType
+@@ -391,10 +394,17 @@ export async function submitCommit(
+     throw new ZodValidationError(parsed.error, 'Invalid commit.')
+   }
+   const commit = parsed.data
++  const { rhizome } = options
++  if (rhizome) {
++    if (rhizome.uploadIds.length !== commit.pieces.length || rhizome.uploadIds.some((id) => !id)) {
++      throw new ValidationError('Rhizome requires one upload ID per signed piece.')
++    }
++  }
+   const pieces = commit.pieces.map((piece) => pieceCidFrom(piece.pieceCid))
+   if (commit.kind === 'addPieces') {
+     return addPiecesApiRequest({
+       serviceURL: options.serviceURL,
++      rhizome,
+       dataSetId: BigInt(commit.dataSetId),
+       pieces,
+       extraData: commit.extraData,
+@@ -405,6 +415,7 @@ export async function submitCommit(
+   }
+   return createDataSetAndAddPiecesApiRequest({
+     serviceURL: options.serviceURL,
++    rhizome,
+     recordKeeper: options.recordKeeper ?? asChain(client.chain).contracts.fwss.address,
+     pieces,
+     extraData: commit.extraData,
+diff --git a/packages/synapse-core/src/sp/create-dataset-add-pieces.ts b/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
+index 3d594a2..bf07675 100644
+--- a/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
++++ b/packages/synapse-core/src/sp/create-dataset-add-pieces.ts
+@@ -13,11 +13,14 @@ import { RETRY_CONSTANTS } from '../utils/constants.ts'
+ import { type DroppedPiece, dedupePieces } from '../utils/dedupe-pieces.ts'
+ import { datasetMetadataObjectToEntry, type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
+ import { serviceURLJoin } from '../utils/service-url.ts'
++import type { addPiecesApiRequest } from './add-pieces.ts'
+ 
+ export namespace createDataSetAndAddPiecesApiRequest {
+   export type OptionsType = {
+     /** The service URL of the PDP API. */
+     serviceURL: string
++    /** Rhizome admission metadata. Upload IDs must follow signed piece order. */
++    rhizome?: addPiecesApiRequest.OptionsType['rhizome']
+     /** The address of the record keeper. */
+     recordKeeper: Address
+     /** The extra data for the create data set and add pieces. */
+@@ -51,6 +54,7 @@ export namespace createDataSetAndAddPiecesApiRequest {
+       pieceCid: ToString<PieceCID>
+       subPieces: { subPieceCid: ToString<PieceCID> }[]
+     }[]
++    uploadIds?: readonly string[]
+   }
+ }
+ 
+@@ -66,8 +70,13 @@ export namespace createDataSetAndAddPiecesApiRequest {
+ export async function createDataSetAndAddPiecesApiRequest(
+   options: createDataSetAndAddPiecesApiRequest.OptionsType
+ ): Promise<createDataSetAndAddPiecesApiRequest.OutputType> {
++  const { rhizome } = options
+   // Send the create data set message to the PDP
+   const response = await request.post(serviceURLJoin(`pdp/data-sets/create-and-add`, options.serviceURL), {
++    ...(rhizome && {
++      credentials: 'omit',
++      redirect: 'error',
++    }),
+     json: {
+       recordKeeper: options.recordKeeper,
+       extraData: options.extraData,
+@@ -75,6 +84,7 @@ export async function createDataSetAndAddPiecesApiRequest(
+         pieceCid: piece.toString(),
+         subPieces: [{ subPieceCid: piece.toString() }],
+       })),
++      uploadIds: rhizome?.uploadIds,
+     },
+     signal: options.signal,
+     timeout: RETRY_CONSTANTS.TIMEOUT,
+@@ -91,10 +101,13 @@ export async function createDataSetAndAddPiecesApiRequest(
+     }
+     throw response.error
+   }
++  if (rhizome && response.result.status !== 201) {
++    throw new CreateDataSetError(`Expected 201 Created from Rhizome, got ${response.result.status}`)
++  }
+ 
+   const location = response.result.headers.get('Location')
+   const hash = location?.split('/').pop()
+-  if (!location || !hash || !isHex(hash)) {
++  if (!location || !hash || !isHex(hash) || (rhizome && hash.length !== 66)) {
+     throw new LocationHeaderError(location)
+   }
+ 
+diff --git a/packages/synapse-sdk/src/test/storage-upload.test.ts b/packages/synapse-sdk/src/test/storage-upload.test.ts
+--- a/packages/synapse-sdk/src/test/storage-upload.test.ts
++++ b/packages/synapse-sdk/src/test/storage-upload.test.ts
+@@ -7,7 +7,7 @@
+ import type { AccountClient } from '@filoz/synapse-core'
+ import { calibration } from '@filoz/synapse-core/chains'
+ import * as Mocks from '@filoz/synapse-core/mocks'
+-import type { addPiecesApiRequest } from '@filoz/synapse-core/sp'
++import { type addPiecesApiRequest, submitCommit } from '@filoz/synapse-core/sp'
+ import { assert } from 'chai'
+ import { setup } from 'iso-web/msw'
+ import { HttpResponse, http } from 'msw'
+@@ -59,6 +59,33 @@ describe('Storage Upload', () => {
+     server.resetHandlers()
+   })
+ 
++  for (const create of [false, true]) {
++    it(`replays a prepared ${create ? 'create-and-add' : 'add-pieces'} request with ordered upload IDs`, async () => {
++      const base = `https://rhizome.example.com/msp/deployments/${calibration.id}/${calibration.contracts.fwss.address}`
++      const pieceCid = 'bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy'
++      const common = { clientDataSetId: '1', nonce: '2', payer: client.account.address, pieces: [{ pieceCid }, { pieceCid }], extraData: '0x1234' as const }
++      const commit = create
++        ? { ...common, kind: 'createDataSetAndAddPieces' as const, payee: client.account.address, cdn: false }
++        : { ...common, kind: 'addPieces' as const, dataSetId: '7' }
++      const bodies: unknown[] = []
++      const hash = numberToHex(4, { size: 32 })
++      server.use(
++        http.post(`${base}/pdp/data-sets/${create ? 'create-and-add' : '7/pieces'}`, async ({ request }) => {
++          bodies.push(await request.json())
++          return new HttpResponse(null, { status: 201, headers: { Location: `${base}/status/${hash}` } })
++        })
++      )
++      const saved = JSON.parse(JSON.stringify({ commit, uploadIds: ['first', 'second'], base }))
++      const first = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
++      const replay = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
++      const pieces = [{ pieceCid, subPieces: [{ subPieceCid: pieceCid }] }, { pieceCid, subPieces: [{ subPieceCid: pieceCid }] }]
++      const expected = { ...(create ? { recordKeeper: calibration.contracts.fwss.address } : {}), pieces, extraData: '0x1234', uploadIds: ['first', 'second'] }
++      assert.deepEqual(bodies, [expected, expected])
++      assert.equal(first.txHash, hash)
++      assert.equal(replay.txHash, hash)
++    })
++  }
++
+   it('should support parallel uploads', async () => {
+     const landed: Record<Hex, Mocks.LandedTransaction> = {}
+     let uploadCompleteCount = 0

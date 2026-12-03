@@ -11,9 +11,9 @@ Design for ongoing partial failure. Dependencies can be unavailable, requests ca
 Design recovery alongside execution:
 
 - Persist the intent, identity, and progress needed to resume or reconcile unfinished work after instance loss.
-- Treat an unknown external outcome as unresolved. Establish how to recover it or safely replay the same operation before relying on the integration.
+- Recover the accepted obligation; define how each integration resolves or safely replays unknown outcomes. Where explicitly allowed, replace unconfirmed work after a bounded wait without inferring the earlier effect did not happen. The [Curio backend contract](../design/execution-and-integrations.md#curio-backend-commitments) does this for protection, not for submission of client authorizations or destructive removals.
 - Define a recovery path for interruption before and after each durable write and external effect. Preserve domain invariants and distinguish a definitive domain failure from interrupted execution.
-- Checkpoint when restarting would lose necessary facts, change an escaped effect's identity, or risk material cost or deadlines. Cheap HEAD and RPC reads, admission simulation, polling, and response assembly can restart. Retain attributed results needed by policy or replay, and proof witnesses when recollection risks the round deadline.
+- Persist facts with a named recovery or decision consumer, integrity constraint, or crash boundary. Cheap HEAD and RPC reads, admission simulation, polling, and response assembly can restart. Add proof round and verified-witness checkpoints only if measured recollection cannot meet the takeover budget.
 
 Recoverability avoids software-created dead ends and retains the information needed to recover. Physical loss of every copy can still destroy the data.
 
@@ -23,19 +23,15 @@ The architecture's [recoverable external operations](../architecture.md#recovera
 
 After crashes, failover, temporary outages, or uncertain outcomes, automatically rediscover, reconcile, and resume unfinished work when dependencies and capacity return. Reserve operator intervention for exceptional judgment or remediation, and for deliberate business approvals such as client termination.
 
-## Support rolling updates without stranding durable work
+## Recover within the current version
 
-Rolling deployments must allow overlapping supported versions to share PostgreSQL and durable work safely, without switching every instance together.
-
-Stage schema and durable-record changes so both versions can operate correctly during the transition. Do not let an instance claim work whose format or semantics it cannot safely handle. Existing operation identities and already-authorized payloads must retain their meaning across an upgrade.
-
-Remove obsolete schema and compatibility paths once no supported running version or outstanding work needs them. Verify version overlap and recovery of pre-update work; compatibility does not extend to every historical format.
+All instances sharing a database run the current baseline. During early development, recreate disposable databases when the schema changes; do not carry compatibility shims or old work formats. Within that baseline, process restart, takeover, and ambiguous external effects must preserve durable work.
 
 ## Cancellation and shutdown
 
 A disconnected API client, cancelled context, or expired request deadline may stop an execution attempt. Durably accepted work continues until a separate domain action withdraws it.
 
-On shutdown, stop accepting requests and claiming work, then allow a bounded drain. Preserve unfinished work for recovery even if shutdown is interrupted. An issued external operation may still take effect after cancellation; retain its identity for outcome reconciliation.
+On shutdown, stop accepting requests and claiming work, then allow a bounded drain. Preserve unfinished obligations for recovery even if shutdown is interrupted. An issued external operation may still take effect after cancellation; retain its identity and the evidence required by its recovery contract.
 
 ## Make correctness contracts executable
 
@@ -101,7 +97,7 @@ Use the signer for key custody and signing audit, with operation authorization i
 
 Do not use an ORM. Keep SQL and transaction boundaries explicit and reviewable, especially where correctness depends on constraints, concurrent updates, or atomic changes across records.
 
-Typed SQL code generation versus handwritten parameter/result handling remains undecided. Choose when representative queries and transactions clarify the trade-offs.
+Generate typed query bindings with sqlc for pgx. Keep domain decisions and transaction orchestration in the owning module, not in generated bindings.
 
 ## References and scope
 

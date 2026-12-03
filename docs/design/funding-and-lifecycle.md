@@ -6,9 +6,9 @@ Related: [architecture ownership/policy](../architecture.md#payments-lifecycle),
 
 Payments owns funding observations and readiness, and supplies them to Client service and Storage management. Client service applies admission policy; Storage management owns backend fulfillment. Transaction management executes their durable requests.
 
-Observe each Filecoin Pay payer account at its payment-contract, token, and payer scope, retaining the chain reference. Datasets, rails, and operators can share the account's funds. FWSS operator allowances have their own token/payer/operator scope and aggregate usage. Account for competing uses of shared funds and allowances when assessing each admission.
+Observe Filecoin Pay v1 payer accounts at `(chain_id, token, payer)` and operator allowances at `(chain_id, token, payer, operator)`. Resolve the payment contract from the [chain record](storage-model.md#acceptance-records) and retain the chain reference with each observation. Datasets and rails that use the same account share its funds. Account for competing uses of shared funds and allowances when assessing each admission.
 
-Client-side and SP-side storage terms are separate commercial relationships. Assess MSP backend funding independently of client funding. Mixed client-side terms do not partition placement reuse; reuse can reduce backend costs while preserving the client's signed memberships and contract-enforced charges.
+Client-side and SP-side storage terms are separate commercial relationships. Assess MSP backend funding on the pinned backend chain independently of client funding, even when both use that chain. Mixed client-side terms do not partition placement reuse; the [storage model's compatibility rules](storage-model.md#reuse-compatibility) apply without changing the client's signed memberships and contract-enforced charges.
 
 A [coalesced wake](execution-and-integrations.md#durable-work-coordination) lets Payments discover current account/rail bindings from client dataset changes. Read chain evidence outside PostgreSQL transactions. Under the account or rail lock, check the captured observation revision, live claim, and chain applicability before publishing; on a conflict refresh or leave the key due unless the winning evidence satisfies the same obligation.
 
@@ -44,15 +44,15 @@ These values describe the observed account rather than reserved capacity for a p
 
 | Condition | Before durable acceptance | After durable acceptance |
 | --- | --- | --- |
-| Exact preflight establishes a client funding/allowance failure | Reject through the normal API error path without creating an interest, accepted nonce claim, or client-facing operation. | Reconcile issued attempts. A conclusive admission failure releases only that admission's interests in the [outcome application transaction](storage-workflows.md#inclusion-and-reorgs). |
+| Exact preflight establishes a client funding/allowance failure | Reject through the normal API error path without creating admission entries, accepted nonce claims, or client-facing operation. | Reconcile issued attempts. Only that admission's applicable failure suppresses its [protection demand](storage-workflows.md#inclusion-and-reorgs). |
 | Required client preflight is unavailable or cannot be interpreted reliably | Reject or defer for an unknown dependency result; do not classify it as confirmed client underfunding. | Preserve accepted intent and reconcile when the dependency returns. |
 | Exact client preflight succeeds | Client funding eligibility passes. Apply the known-shortfall gates below using available information. | Reconcile actual execution and reorg outcomes under the durable request identity; preflight reserves no funding. |
-| Original accepted request is replayed | Recover the admission before fresh-admission gates. | Return or recover its retained status and reuse its transactions and interests. |
+| Original accepted request is replayed | Recover the admission before fresh-admission gates. | Return or recover its retained status and reuse its transaction and entries. |
 | Available information shows insufficient MSP backend funding/allowances | Return a retryable admission failure, without extra reads or probes solely for this gate. | Preserve fulfillment and reconciliation until funding returns; the SP is not at fault. |
-| Available information establishes fewer than three eligible SP destinations | Return a retryable admission failure, without discovery or probes solely for this gate. | Preserve accepted demand and continue placement planning and repair as eligibility changes. |
-| Backend funding or three-SP capacity is unknown from available information | Admit if required validation, parking, Upload-SP selection, and other agreed gates pass. Retain the uncertainty without fetching information solely for this gate. | Discover execution needs and obstacles through normal fulfillment, assessment, and funding work; keep obligations durable. |
+| Available information establishes fewer than three eligible SPs with compatible destinations for a required profile | Return a retryable admission failure, without discovery or probes solely for this gate. | Preserve accepted demand and continue placement planning and repair as eligibility changes. |
+| Backend funding or three-SP compatible capacity is unknown from available information | Admit if required validation, parking, Upload-SP selection, and other agreed gates pass. Retain the uncertainty without fetching information solely for this gate. | Discover execution needs and obstacles through normal fulfillment, assessment, and funding work; keep obligations durable. |
 
-Preflight concerns the admission attempt. Ongoing client underfunding requires the still-unselected grace/hold, re-evaluation, and operator-approved termination policy; it does not automatically delete backend data or establish SP fault. Concurrent activity can consume shared funds and allowances after preflight. Request uniqueness and piece locks do not reserve them.
+Preflight concerns the admission attempt. Ongoing client underfunding requires the still-unselected grace/hold, re-evaluation, and operator-approved termination policy; it does not automatically delete backend data or establish SP fault. Concurrent activity can consume shared funds and allowances after preflight. Request uniqueness and protection planning do not reserve them.
 
 ## Agreed admission policies
 
@@ -62,13 +62,15 @@ Use exact contract preflight as the sole client-side admission funding test.
 
 ### Known-shortfall gates for backend funding and provider capacity
 
-Evaluate backend-funding and three-SP capacity gates solely from existing module views, ordinary observations and required-work evidence. Reject when sufficiently complete evidence establishes a shortfall; treat missing or partial evidence as unknown. Retain scope, attribution, freshness and completeness with observations.
+Evaluate backend funding and three-SP capacity solely from existing module views, ordinary observations and required-work evidence. Count distinct eligible SPs with compatible registered destinations for the admission's required [placement profile](storage-model.md#reuse-compatibility); multiple datasets at one SP count once. Configured eligibility alone is an upper bound, not proof of usable capacity or funding. Reject retryably when sufficiently complete evidence establishes a shortfall; treat missing or partial evidence as unknown unless what is known already establishes the shortfall. Retain scope, attribution, freshness and completeness with observations. Unknown capacity is distinct from a known unsupported profile, which fails required validation.
 
 Exact client preflight, suitable Upload-SP selection, and the [parked-source checks](execution-and-integrations.md#parked-source-evidence) still apply. Continue normal assessment, monitoring, and backend-operation validation. Accepted obligations survive later shortfalls and uncertainty.
 
 ## Incoming-rail settlement
 
-Reconcile each incoming rail at `(chain, payment contract, rail ID)`. Payments chooses the target epoch and owns settlement intent and actual progress; Transaction management owns the call's execution and revisable outcome.
+The settlement workflow below is a design, not an implemented worker.
+
+Reconcile each incoming Filecoin Pay v1 rail at `(chain_id, rail_id)`. Payments chooses the target epoch and owns settlement intent and actual progress; Transaction management owns the call's execution and revisable outcome.
 
 1. Read applicable outcomes for the rail's outstanding or revised intents and refresh rail/proving evidence if needed. Apply matched receipt evidence idempotently under the rail lock. Retain actual progress and amounts by intent and receipt, not by the requested target.
 2. Do not open another settlement while an earlier effect is unresolved. An unknown send is recovered through the same transaction request; an applicable no-op or revert is a known transaction outcome, not unresolved transport. Refresh evidence or defer rather than repeatedly issuing a call that cannot advance the rail.

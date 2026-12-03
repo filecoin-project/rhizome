@@ -1,0 +1,23 @@
+name: Durable work
+
+on: [pull_request, push]
+
+permissions:
+  contents: read
+
+jobs:
+  durable-work:
+    name: Durable work tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run focused tests with embedded PostgreSQL
+        run: >-
+          env -u TEST_DATABASE_URL go test -count=1
+          -run '^(TestPostgres|TestBaselineInstall$|TestUnsigned)'
+          ./internal/platform/postgres ./internal/platform/evm/chainevidence ./internal/clientservice ./internal/txmanager ./internal/proving ./internal/storage
+      - name: Check admission and provider boundaries
+        run: go test ./cmd/rhizome ./internal/clientservice ./internal/provider ./internal/storage/curio ./internal/platform/curio/... ./internal/protocol/pdphttp ./internal/platform/evm ./internal/platform/signer/...

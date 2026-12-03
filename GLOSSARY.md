@@ -39,13 +39,25 @@ A storage relationship between two parties governed by selected storage terms. T
 A content-addressed unit of data identified by a PieceCID. Its identity is separate from the storage deals and datasets in which it participates.
 
 **Client interest**:
-A client's requirement that MSP maintain protection for a piece under a client-facing storage relationship. A deleting interest keeps copies available for proving until the on-chain removal is sufficiently confirmed.
+A client's protection requirement for one ordered entry in a client request. A deleting interest keeps copies available for proving until on-chain removal is sufficiently confirmed.
 
 **Placement**:
-A specific storage relationship for a piece at an SP, including its backend dataset membership once committed. It is the unit of repair, may serve multiple client storage deals, and remains distinct from other placements of the same piece at the same SP.
+A specific addition of a piece to a backend dataset at an SP. It may serve multiple client storage deals and remains distinct from other additions of the same piece at that SP.
+
+**Placement profile**:
+The storage-relevant dataset properties shared by a client requirement and a matching backend dataset. A placement satisfies only its own profile.
 
 **PDP dataset**:
 A collection of committed pieces covered by a PDP proving relationship. Client-facing and backend datasets have a many-to-many relationship, with backend datasets pooling pieces from multiple clients.
+
+**Client-facing dataset**:
+A PDP dataset covered by a client-to-MSP storage deal, for which the MSP is responsible for proving.
+
+**Backend dataset**:
+A PDP dataset covered by an MSP-to-SP storage deal, for which the SP is responsible for proving.
+
+**Piece witness**:
+Evidence that challenged data belongs to a piece identified by its PieceCID. It is an input to a PDP proof, not evidence of dataset membership on its own.
 
 **Repair**:
 Restoration of the required storage protection for managed data. Initial replication and replacement of failed copies are instances of the same process.

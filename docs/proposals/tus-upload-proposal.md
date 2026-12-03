@@ -45,7 +45,7 @@ sequenceDiagram
 
 ### MSP preflight
 
-`POST /uploads/preflight` authenticates the client and accepts an optional expected PieceCID. When supplied, its encoded raw size determines the upload length. Otherwise, the client may provide an expected raw size or leave it unknown.
+`POST /uploads/preflight` under the [MSP deployment prefix](../design/execution-and-integrations.md#deployment-scoped-client-api) does not currently require client authentication. The request accepts an optional expected PieceCID. When supplied, its encoded raw size determines the upload length. Otherwise, the client may provide an expected raw size or leave it unknown.
 
 The MSP checks staging limits, selects a provider, and persists an upload record before returning:
 
@@ -57,9 +57,9 @@ The MSP checks staging limits, selects a provider, and persists an upload record
 | `maxSize` | Maximum permitted raw byte count |
 | `creationExpiresAt` | Deadline for creating the resource |
 
-The grant binds the upload ID, client, provider, size limit, optional expected PieceCID, and expiry. A known size is enforced exactly. Repeating preflight with the same client-scoped idempotency key and parameters returns the same upload identity; different parameters conflict.
+The grant binds the upload ID, provider, size limit, optional expected PieceCID, expiry, and the authenticated client if the upload record is bound to one. A known size is enforced exactly. See the [MSP preflight contract](../design/execution-and-integrations.md#upload-preflight-and-destination-handoff) for retry and binding.
 
-The creation grant is an MSP-signed JWT, sent as an Authorization bearer token and verified locally by the provider using the MSP's public keys. Use asymmetric signing so providers cannot issue grants. `creationExpiresAt` limits initial resource creation only. There is no grant renewal: if no resource was created by the deadline, the client can request fresh creation credentials with a new preflight key. Replaying the original preflight does not extend its deadline.
+The creation grant is an MSP-signed JWT, sent as an Authorization bearer token and verified locally by the provider using the MSP's public keys. Use asymmetric signing so providers cannot issue grants. `creationExpiresAt` limits initial resource creation only. A new preflight returns a new upload ID and grant; it does not extend an existing grant.
 
 Preflight authorizes staging only. It does not reserve funds or accept a storage obligation.
 
@@ -91,7 +91,7 @@ The provider advertises the result URL in an application-specific link on creati
 
 ## AddPieces handoff
 
-The SDK signs the resulting PieceCID in AddPieces and supplies the upload ID alongside the signed payload. The MSP uses its upload record to identify the selected provider, not a client-supplied retrieval URL. The result endpoint is for the SDK: the MSP does not verify the direct upload result or require proof that this particular upload supplied the piece.
+The SDK signs the resulting PieceCID in AddPieces and supplies the upload ID alongside the signed payload. For a new admission, the MSP checks the upload record and resolves the provider under the [MSP handoff contract](../design/execution-and-integrations.md#upload-preflight-and-destination-handoff). The result endpoint is for the SDK: the MSP does not verify the direct upload result or require proof that this particular upload supplied the piece.
 
 Before accepting the request, the MSP requires HTTP 200 from the selected provider's configured piece retrieval HEAD endpoint, with Content-Length matching the raw size encoded in the signed PieceCID. It confirms sufficient retention and [witness readiness](../design/execution-and-integrations.md#witness-readiness) independently of the upload result and simulates the exact intended contract call to check authorization and funding.
 

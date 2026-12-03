@@ -2,7 +2,7 @@
 
 The architecture records agreed direction. This index tracks the design contracts and remaining work.
 
-[Architecture](../architecture.md) defines system boundaries and ownership; [engineering principles](../engineering/principles.md) guide implementation. This plan tracks the remaining schema, integration, deployment and operational decisions.
+[Product goals](../product-goals.md) define what Rhizome must deliver; [architecture](../architecture.md) defines system boundaries and ownership; [engineering principles](../engineering/principles.md) guide implementation. This plan tracks remaining design, integration, and operational decisions.
 
 ## Design documents
 
@@ -14,10 +14,12 @@ Keep each contract in one canonical document and link to it from consumers. Add 
 | [Storage workflows](storage-workflows.md) | Admission through initial protection, transaction-aware module APIs and recovery boundaries. Extend through repair, removal, and retrieval. |
 | [Execution and integrations](execution-and-integrations.md) | Durable work coordination and outcome publication; signed request replay, transaction-hash response, upload preflight, and source confirmation. Complete external contracts and transaction/chain/signing integration. |
 | [Funding and lifecycle](funding-and-lifecycle.md) | Funding scope, admission policy, and rail reconciliation. Complete settlement cadence, grace/holds, termination, and run-off. |
-| [Proving and witness assessment](proving-and-assessment.md) | Client-facing schedule, PostgreSQL DDL and worker ownership, witness collection, submission and reorg recovery. Verify deployment compatibility and timing; broader provider assessment remains open. |
-| `docs/design/operations-and-verification.md` — planned | Workload/timing budgets, capacity, outages, rolling updates, observability, and verification. |
+| [Proving and witness assessment](proving-and-assessment.md) | Client-facing schedule, durable action and worker ownership, witness collection, submission and reorg recovery. Verify deployment compatibility and timing; broader provider assessment remains open. |
+| `docs/design/operations-and-verification.md` — planned | Workload/timing budgets, capacity, outages, observability, and verification. |
 
 The standalone [direct tus upload proposal](../proposals/tus-upload-proposal.md) is intended for sharing. Use the [execution and integration contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for the current system design.
+
+The [greenfield domain and data model review](greenfield-domain-and-data-model.md) records the rationale and relational sketch. Use the owning documents above for the agreed contracts and the [operations guide](../operations.md) for the installed baseline.
 
 ## Remaining work
 
@@ -32,43 +34,43 @@ Separate product commitments, protocol deadlines, configurable policy and estima
 ### 2. Close external contracts
 
 - **Curio witnesses:** review the standalone [Curio inclusion proof proposal](../proposals/curio-inclusion-proof-proposal.md) to close the architecture's Q1 with the Curio team. Verify PieceCID-based witnesses for staged and committed data, including authorization, limits, and a first applicable proof before backend commitment.
-- **Synapse:** integrate tus Creation, offset resume, SDK result recovery and per-entry upload routing IDs; verify terms-aware creation signing and signed-request replay while preserving [transaction-hash waiting](execution-and-integrations.md#sdk-transaction-waiting).
+- **Synapse:** carry the signing deployment through the [Rhizome client routes](execution-and-integrations.md#deployment-scoped-client-api), replay, and [transaction-hash waiting](execution-and-integrations.md#sdk-transaction-waiting). Integrate tus Creation, offset resume, SDK result recovery and per-entry upload routing IDs; verify terms-aware creation signing.
 - **Curio upload, staging and pulls:** implement creation-only JWT grants, authenticated resource access and result recovery independent of grant expiry, PieceCID-based retention for direct-upload sources, and single-piece pull authorization and replay using MSP JWTs. Verify recovery after lost Creation and pull responses, retention against execution/recovery budgets, and cleanup races.
-- **Curio backend AddPieces:** close [Curio #1670](https://github.com/filecoin-project/curio/issues/1670) and verify recovery of provider-local tracking if submission escapes before membership tracking is durable.
-- **FWSS / Filecoin Pay / chain access:** pin deployment versions, complete nonce/outcome correlation and state reads, and choose confidence for actions beyond AddPieces, including the finality criterion for backend dataset creation before batching.
+- **Curio backend commitments:** verify the [AddPieces status contract](execution-and-integrations.md#curio-backend-commitments) and bounded recovery without replay or discovery after a lost `Location`. Verify operator registration against canonical creation and provider identity. Sweeping unreported effects is later work.
+- **FWSS / Filecoin Pay / chain access:** pin one FWSS binding per chain and verify client nonce/outcome correlation and state reads. Verify the configured canonical creation depth for backend dataset registration and the separate confidence policy for destructive removals.
 - **Signer:** select transaction/typed-data signing, custody/audit, Filecoin support and failover tooling.
 
 For each integration decision, record the counterpart, affected workflow, exact question and closure evidence.
 
 **Review gate:** every initial workflow has a supported execution and recovery path; unavailable capabilities remain explicit dependencies.
 
-### 3. Make the admission slice implementable
+### 3. Verify admission and recovery
 
-The [admission records](storage-model.md#admission-persistence) and [transaction/API contracts](storage-workflows.md#local-transactions-and-module-apis) cover acceptance, atomic changes to demand, FWSS nonce claims, ordered entries, lease-free outcome application, and initial placements/batches. Preserve authority, preconditions, consistency scope, atomic writes, replay identity, outcome application and caller-visible result when converting them into migrations and Go APIs.
+The [admission records](storage-model.md#admission-persistence) and [transaction/API contracts](storage-workflows.md#local-transactions-and-module-apis) cover atomic acceptance and demand, FWSS nonce claims, ordered entries and recoverable execution. Exercise either ordering of client/backend commitments, reverts and forks, cancellation, lost responses and owner loss. Include lost tus Creation and final PATCH responses, completion after grant expiry, refresh/GC races, pull recovery and a first proof using staged data. Reject backend registration below the configured creation depth.
 
-Cover either ordering of client/backend commitments, definitive failure, lost responses, concurrent wake and outcome application, cancellation and owner loss. Exercise lost tus Creation and final PATCH responses, completion after grant expiry, lost parking refresh responses and refresh/GC races, pull credential renewal, and a first proof using staged data. Verify that an unfinalized backend dataset cannot receive a batch. Follow the defined identity and locking contracts, with database-only transactions.
+Exercise [deployment routing and replay](execution-and-integrations.md#deployment-routing-verification) and verify that processes sharing a database [agree on its backend binding](storage-model.md#reuse-compatibility).
 
-**Review gate:** another engineer can implement the slice and recover it at every boundary; uncertain integration behavior has executable evidence.
+**Review gate:** the admission slice recovers at every boundary; uncertain integration behavior has executable evidence.
 
 ### 4. Complete storage maintenance and retrieval
 
-Specify ordinary repair, provider/dataset-wide replacement, bounded overlapping attempts, urgency-sensitive batching, asynchronous removal, and location selection for staged/suspect/outgoing data. Show competing planning/removal transactions, frozen-batch recovery, and late-result application against current demand.
+Specify ordinary repair, provider/dataset-wide replacement, urgency-sensitive batching, and location selection for staged/suspect/outgoing data. Verify batch rotation across eligible compatible destinations, an eligibility change before versus after issue, and [bounded alternatives for unconfirmed commitments](execution-and-integrations.md#curio-backend-commitments). Coverage deadlines belong to candidate work. Compact membership assignments resolve exact memberships from ordered entries and applicable outcomes without a chain indexer.
 
-**Unresolved:** Decide when a stalled, unresolved backend commitment stops counting as planned protection so it no longer blocks a bounded alternative, especially for sole-copy data. Continue reconciling the original operation and apply late success to its exact placement before replanning.
+Client deletion is required for release; complete its [membership-scoped retention and release](storage-model.md#client-piece-deletion) and asynchronous backend removal. Do not treat a sweep of unreported effects as deletion.
 
 **Review gate:** concurrent planners, remove/re-add with reversed outcomes, and takeover preserve the model's invariants. Exercise a reorg during the deletion confirmation window and confirm no backend copy is retired based on invalidated evidence. Representative cost estimates show urgent work is not starved.
 
 ### 5. Complete proving, assessment, and financial lifecycle
 
-Exercise the [proving deployment gates](proving-and-assessment.md#budgets-and-verification-gates) against target chain contracts and Curio. Complete provider assessment beyond witness-failure attribution.
+Exercise the [proving deployment gates](proving-and-assessment.md#budgets-and-verification-gates) against target deployments. Verify that separate provider assessment and possession monitoring can trigger repair; do not add a per-commitment proof or possession gate.
 
-Exercise the [rail settlement reconciler](funding-and-lifecycle.md#incoming-rail-settlement), then select settlement cadence and payer/asset-scoped funding monitoring. Specify adjustable grace/holds, operator-approved termination with rechecks, and initial run-off behavior. Keep payment shortfall separate from provider failure or deletion.
+Implement the [rail settlement reconciler](funding-and-lifecycle.md#incoming-rail-settlement) and exercise its settlement and recovery scenarios. Select settlement cadence and payer/asset-scoped funding monitoring. Specify adjustable grace/holds, operator-approved termination with rechecks, and initial run-off behavior. Keep payment shortfall separate from provider failure or deletion.
 
 **Review gate:** near-deadline owner loss, partial settlement, and funding recovery during pending termination have unambiguous outcomes.
 
 ### 6. Review operation and rollout
 
-Specify backpressure, proving/urgent-repair priority, bounded shutdown, and recovery of durable work after instance loss or dependency outages. Exercise [leases and concurrent wakes](execution-and-integrations.md#claims-and-concurrent-wakes) under mixed versions. Preserve outstanding identities and authorized payloads across schema transitions. Client continuation of care under another MSP belongs to the [later catalogue and handoff design](../architecture.md#retrieval-and-placement-publication).
+Specify backpressure, proving/urgent-repair priority, bounded shutdown, and recovery after instance loss or dependency outages. Exercise [leases and concurrent wakes](execution-and-integrations.md#claims-and-concurrent-wakes) within the current version. Client continuation of care under another MSP belongs to the [later catalogue and handoff design](../architecture.md#retrieval-and-placement-publication).
 
 **Review gate:** accepted work remains discoverable after restart, routine recovery needs no operator replay/database edits, and every core invariant has a verification scenario.
 

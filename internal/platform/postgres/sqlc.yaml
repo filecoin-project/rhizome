@@ -1,0 +1,89 @@
+version: "2"
+overrides:
+  go:
+    overrides:
+      # Use pgx's native unsigned bindings for the uint64 domain and numeric
+      # parameters/projections (including numeric[] receipt and membership IDs).
+      - db_type: uint64
+        go_type: uint64
+      - db_type: uint64
+        nullable: true
+        go_type: {type: uint64, pointer: true}
+      - db_type: assignable_sender_nonce
+        nullable: true
+        go_type: {type: uint64, pointer: true}
+      - db_type: pg_catalog.numeric
+        go_type: uint64
+      - db_type: pg_catalog.numeric
+        nullable: true
+        go_type: {type: uint64, pointer: true}
+      - db_type: uint256
+        go_type: &uint256 {import: github.com/filecoin-project/rhizome/internal/uint256, type: Int}
+      - db_type: uint256
+        nullable: true
+        go_type: &nullable_uint256 {import: github.com/filecoin-project/rhizome/internal/uint256, type: Int, pointer: true}
+      # sqlc calls the quoted cast ::"numeric" just "numeric"; PostgreSQL
+      # resolves it to the built-in numeric OID for binary pgx parameters.
+      - db_type: numeric
+        go_type: *uint256
+      - db_type: numeric
+        nullable: true
+        go_type: *nullable_uint256
+sql:
+  - engine: postgresql
+    schema: [networks.sql, schema.sql]
+    queries: ../../clientservice/internal/admission
+    gen:
+      go:
+        package: admission
+        out: ../../clientservice/internal/admission
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: [networks.sql, schema.sql]
+    queries: ../../txmanager/internal/transactions
+    gen:
+      go:
+        package: transactions
+        out: ../../txmanager/internal/transactions
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: [networks.sql, schema.sql]
+    queries: ../../proving/internal/proofsql
+    gen:
+      go:
+        package: proofsql
+        out: ../../proving/internal/proofsql
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: [networks.sql, schema.sql]
+    queries: ../../txmanager/internal/sender
+    gen:
+      go:
+        package: sender
+        out: ../../txmanager/internal/sender
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema:
+      - networks.sql
+      - schema.sql
+      - storage.sql
+    queries: ../../storage/internal/storagesql
+    gen:
+      go:
+        package: storagesql
+        out: ../../storage/internal/storagesql
+        sql_package: pgx/v5
+        omit_unused_structs: true
+  - engine: postgresql
+    schema: networks.sql
+    queries: ../evm/chainevidence/internal/chainsql
+    gen:
+      go:
+        package: chainsql
+        out: ../evm/chainevidence/internal/chainsql
+        sql_package: pgx/v5
+        omit_unused_structs: true

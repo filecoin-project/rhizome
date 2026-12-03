@@ -1,18 +1,18 @@
 # Admission to initial protection
 
-An admission is one accepted signed AddPieces request, optionally combined with dataset creation. This workflow covers upload, acceptance, client-facing inclusion and initial backend protection. The [storage model](storage-model.md#admission-persistence) defines records and consistency rules; [execution](execution-and-integrations.md) and [funding](funding-and-lifecycle.md) define external contracts and admission policy.
+An admission is one accepted signed AddPieces request, optionally combined with dataset creation. This target workflow covers upload, acceptance, client-facing inclusion and initial backend protection. It is not a claim about the installed PoC. The [storage model](storage-model.md#admission-persistence) defines target records and consistency rules; [execution](execution-and-integrations.md) and [funding](funding-and-lifecycle.md) define external contracts and admission policy.
 
 ## Observable contract
 
 - The client uses tus directly at an Upload SP. Required parked-source checks, request validation, and preflight precede provisional responsibility.
 - The SDK waits on the returned transaction hash and succeeds at successful client-to-MSP AddPieces inclusion.
-- Backend work begins after acceptance and parking confirmation; each placement completes at successful backend-SP AddPieces inclusion.
-- Reuse compatible protection and in-flight work while retaining each ordered entry's membership and interest.
-- Durable operations reconcile after lost responses; a timeout or unknown outcome does not withdraw accepted demand.
+- Backend work begins after acceptance and parking confirmation; only [positive, correlated Curio status](execution-and-integrations.md#curio-backend-commitments) establishes a backend placement.
+- Reuse compatible protection and in-flight work while retaining each ordered entry's independent membership and demand.
+- A timeout or unknown outcome does not withdraw accepted demand; recover required work or replan under its execution contract.
 
 ## Running scenario
 
-One signed request adds P after it is parked at Upload SP A. If all three placements are needed, A, B and C are selected: A needs commitment, while B and C need transfers followed by commitment. Reused placements reduce that work.
+One signed request adds P after it is parked at Upload SP A. In this example A, B and C have eligible backend datasets matching the required profile. If all three placements are needed, A can commit its staged copy while B and C need transfers first. Without a matching destination at A, its staged copy can still supply transfers.
 
 ```mermaid
 sequenceDiagram
@@ -30,28 +30,31 @@ sequenceDiagram
     C->>CS: Signed client-facing AddPieces with upload ID
     CS->>A: Check retrieval HEAD, retention, and witness readiness
     Note over CS: Validate request, funding context, admission eligibility
-    CS->>SM: Record interests and mark pieces due
+    Note over CS: Persist Client entries under sorted planning-key locks
+    CS->>SM: Publish and recheck source guarantees; wake planning keys
     Note over CS,SM: Same transaction as admission and client-facing transaction intent
-    Note over SM: Plan the remaining deficit under the piece lock
+    Note over SM: Query demand and plan the deficit for the locked CID and profile
     par Client-facing commitment
         TM->>TM: Sign, submit, reconcile client-facing transaction
-        TM-->>CS: Publish current outcome and wake admission
+        TM-->>CS: Publish current outcome
         C->>Chain: Wait for returned transaction hash
         alt Client-facing inclusion
             Chain-->>C: Successful receipt and assigned IDs
             Note over C: SDK storage success
-            Note over CS: Install membership; normal protection is unchanged
-        else Definitive admission failure
-            CS->>SM: Release affected demand in the outcome transaction
+            Note over CS: Read exact membership; normal protection is unchanged
+        else Applicable failure
+            Note over SM: Future plans skip only this admission
         else Outcome still unknown
             Note over CS,TM: Retain operation and reconcile without withdrawing interest
         end
     and Backend protection
         SM->>SP: Authorize eager pulls with MSP JWTs
         Note over SP: Piece bytes move directly SP to SP
-        SM->>SP: Submit ready AddPieces batches to finalized datasets
-        SP-->>SM: Outcomes, or recover through stable operation identity
-        Note over SM: Apply exact placement outcomes and reconcile remaining demand
+        SM->>SP: POST ready AddPieces batches to eligible datasets
+        SP-->>SM: 201 with status Location
+        SM->>SP: GET saved status handle
+        SP-->>SM: 200 with correlated terminal success, or no confirmation
+        Note over SM: Apply exact assignments or replan within the retry budget
     end
 ```
 
@@ -69,7 +72,7 @@ The upload ID identifies the selected provider, not proof of the upload result. 
 
 Identify the request and ordered entries under the [execution contract](execution-and-integrations.md#request-and-entry-identities). Validate authority and correlation, then recover an accepted identical request before new-admission checks. For a new request, confirm parking and perform required client preflight; [funding policy](funding-and-lifecycle.md#agreed-admission-policies) defines contract-only client eligibility and known backend/provider shortfalls.
 
-Evaluate backend-funding and three-SP shortfalls using only already-available evidence. Unknown backend readiness is admissible after mandatory checks pass. A later shortfall leaves accepted work pending for fulfillment and replanning.
+Evaluate backend funding and three-SP shortfalls using only already-available evidence. Known insufficient funding or fewer than three eligible SPs with destinations compatible with the dataset's [placement profile](storage-model.md#reuse-compatibility) rejects retryably. Count distinct SPs, not destinations. Unknown readiness alone does not reject or trigger probes. A later shortfall leaves accepted work pending for fulfillment and replanning.
 
 An accepted replay bypasses new-admission gates. A fresh nonce is a new admission even for identical PieceCIDs.
 
@@ -77,9 +80,9 @@ An accepted replay bypasses new-admission gates. A fresh nonce is a new admissio
 
 In one short PostgreSQL transaction, Client service:
 
-1. Records the validated request, exact authorization/call, and stable ordered entry identities.
-2. Records normal protection demand for each entry through Storage management's API under the ordered piece locks. Marks each affected piece due without planning.
-3. Claims the FWSS nonces and enqueues the client-facing transaction with the admission's outcome wake key.
+1. Reserves the stable local dataset identity for create-and-add, or validates the existing [Rhizome-created dataset binding](execution-and-integrations.md#deployment-scoped-client-api) for an append. Records the validated request, exact authorization/call, and stable ordered entries that establish initial demand.
+2. Locks the affected planning keys and exact sources, publishes and rechecks current source guarantees through Storage, and marks the keys due without planning.
+3. Claims the FWSS nonces and enqueues the client-facing transaction with its caller application wake key.
 
 Each module writes its own records through an API using the shared local transaction. Commit before signing, RPC or provider calls.
 
@@ -87,117 +90,106 @@ Commit accepts the obligation. Cancellation or disconnection then stops the HTTP
 
 ### 4. Plan backend work
 
-Storage management discovers a due piece on its coordination row. In one [short transaction](storage-model.md#planning-consistency-protocol), take the row lock, read current interests, suitable placements and outstanding work, then publish only the remaining deficit and clear or reschedule the due marker. There is no separate planning job or lease.
+On a due `(PieceCID, required profile)` key, lock the key and read [current demand, coverage, and sources](storage-model.md#planning-consistency-protocol). Plan only the remaining deficit at eligible SPs and reschedule the key in the same SQL transaction.
 
 In the running scenario, A needs backend commitment while B and C need transfers and later commitments. This work may run concurrently with the client-facing transaction.
 
 ### 5. Run transfers and form commitments
 
-Persist each transfer's stable identity, exact request, and destination placement before issue. Authorize staging with the [MSP pull JWT](execution-and-integrations.md#provider-pulls) and recover the same operation after a lost response. The pull transfers one piece, and success supplies its staging reference and retention deadline for commitment and refresh scheduling. A staged source can also supply witnesses without counting as a committed placement.
+Persist each pull's stable identity, exact source and destination, and reservation deadline before issue. Recover the same [pull](execution-and-integrations.md#provider-pulls) after a lost response. Its result names a staged source and retention deadline, not a placement.
 
-Batch independently ready placements by destination and urgency. Before freezing a batch, acquire affected piece locks in canonical order, recheck need and readiness, and require a destination dataset with finalized creation. Atomically persist destination, ordered entries, exact payload, stable FWSS client nonce, and placement assignments. Follow the model's lock hierarchy for destination/operation records. Sign and submit after the transaction. Once authorization may have escaped, its payload and memberships remain immutable.
+Build a batch from retained staging at one SP with current compatible demand. Follow the [batch rules](storage-model.md#multi-piece-batches-and-lock-order); no ready-placement record is required.
 
-The SP submits backend AddPieces. Recover through its persisted authorization, correlated receipt and scoped `clientNonces(payer, nonce)` outcome under the [recovery contract](execution-and-integrations.md#correlating-success-and-recovering-an-unknown-outcome).
+After signing, save the exact request and mark it possibly issued in the same commit, then POST once. Save the original status hash from Curio’s `201 Location`; takeover with a hash polls it. Follow the [backend status and recovery contract](execution-and-integrations.md#curio-backend-commitments) if the response or handle is lost.
 
-### 6. Apply client-facing outcomes
+### 6. Read client-facing outcomes
 
-Client service reads the current applicable outcome, correlates inclusion and membership assignments, and makes Payments discovery due through the [application protocol](#inclusion-and-reorgs). Apply any change to retention demand or release evidence through Storage's API in the same transaction. Normal confirmation updates Client membership and can wake Proving without changing Storage demand.
-
-The SDK succeeds when the client-facing transaction is included successfully. A definitive failure withdraws the affected interests; an orphaned failure restores retained service intent. The [inclusion/reorg contract](execution-and-integrations.md#addpieces-inclusion-and-reorgs) defines confirmation and the [response contract](execution-and-integrations.md#transaction-hash-response-contract) defines hash waiting and replay.
+The SDK succeeds at canonical client inclusion, independently of local tracking. Rhizome reads ordered membership and demand directly from [Transaction management's applicable outcome](#inclusion-and-reorgs).
 
 ### 7. Apply backend outcomes and expose progress
 
-Successful backend AddPieces inclusion completes the placement. Apply its exact ordered memberships and chain reference atomically, then make follow-on reconciliation due. After a reorg, retire invalidated mappings and reconcile placement/commit work, reusing parked data.
+Record a correlated result on its original batch. Positive invalidation removes coverage without rewriting escaped intent. Replan when unconfirmed work releases its reservation and anchor late polling to effective release, not takeover. An unknown result neither releases client demand nor authorizes removal. See the [backend status contract](execution-and-integrations.md#curio-backend-commitments).
 
 Protection status reads Storage management's views. Clients retrieve directly from SPs; [maintenance and retrieval design](README.md#4-complete-storage-maintenance-and-retrieval) covers location selection.
 
 ## Local transactions and module APIs
 
-`LocalTx` methods use the caller's PostgreSQL connection and `READ COMMITTED` transaction. The caller commits; signing, RPC and HTTP run outside the transaction. Workers claim durable formats they support.
+`LocalTx` methods use the caller's PostgreSQL connection and `READ COMMITTED` transaction. The caller commits; signing, RPC and HTTP run outside the transaction.
 
-Allocate admission and transaction-request IDs before acceptance writes. This allows the admission's required transaction reference to be inserted before enqueue; verify the returned request ID before committing.
+An admission and its transaction request share one ID. The admission gets it at insert; enqueue the exact call under the same ID before committing.
 
 | API | Contract |
 | --- | --- |
 | `Transactions.ClaimFWSS(tx, owner, claims)` | Insert sorted [FWSS nonce claims](storage-model.md#acceptance-records) for the operation. Return the existing owner on collision; the caller compares the complete authorization. |
-| `Transactions.Enqueue(tx, requestID, callerKey, exactCall, wakeKey)` | Persist or recover the request by caller module/operation. Verify request ID, sender, chain, target, value, calldata and caller wake key; return the retained request ID. |
-| `Transactions.ReadOutcome(tx, requestID)` | Acquire shared reconciliation-basis and request locks in that order. Read the current outcome and validate its saved branch token; return the outcome or `revalidation_required`. |
-| `Storage.LockPieces(tx, keys)` | Take distinct piece locks in canonical order, ensuring coordination rows exist. Call before taking nonce or transaction request locks on paths that use both. |
-| `Storage.ApplyInterests(tx, changes)` | With the affected piece locks already held, apply validated entry-scoped retention changes and make changed pieces due. Acceptance includes immutable source attribution. No inbox or inline planning. |
-| `Payments.RequestReconcile(tx, datasetKey)` | Make the coalesced dataset key due for Payments to discover and refresh its account/rail observations. |
-| `Client.ReadProgress(originalHash or admissionID)` | Recover the operation's current chain facts and ordered results through owner APIs. |
+| `Transactions.EnqueueClient(tx, admissionID, datasetKey, exactCall, …)` | Insert the exact call once, in the same commit as the admission. The Client replay path recovers the existing admission and hash rather than enqueuing again. |
+| `Transactions.GetRequest(requestID)` | Read the exact call, original hash and applicable outcome. An outcome awaiting revalidation cannot authorize a membership. |
+| `Storage.ScheduleProtection(tx, keys)` | Create or wake `(PieceCID, required profile)` work rows in canonical order, holding their locks until commit. No inline planning or copied demand. |
+| `Client.ReadDemand(tx, key)` | Query ordered entries with the key's CID and profile and their current protection demand without locking Client rows. |
+| `Payments.RequestReconcile(tx, datasetKey)` (planned) | Make the coalesced dataset key due for Payments to discover and refresh its account/rail observations. |
+| `Client.ReadProgress(chainID, originalHash or admissionID)` | Recover current chain facts and ordered results through owner APIs. Return only admissions belonging to the chain selected by the validated SDK route. |
 
-Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-order). Acceptance records the admission and entries, then takes piece locks before claiming FWSS nonces and enqueuing the request. Chain-derived application takes the shared branch lock and the Client admission lock first, determines the potentially affected piece keys from the locked admission and its entries, and takes their sorted locks before reading the locked request. Take separate scheduling locks last. Evaluate Client and Storage changes only from validated current facts.
+Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-order). Acceptance takes any required chain and Client locks before planning keys, then checks source guarantees, claims nonces, and enqueues the request. Take separate scheduling locks last.
 
 ### Acceptance and concurrent replay
 
 1. Authenticate and correlate the request, then look up its logical key through FWSS nonce claims. Recover an equivalent accepted request before admission checks; compare the complete envelope, including any creation claim.
-2. For a new request, run mandatory contract preflight, bind each signed PieceCID to the provider selected in its upload record, and apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
-3. In one transaction, insert admission/entries, apply initial interests and mark their pieces due, claim add/create keys, and enqueue the exact call with the admission's work key. Register that key before commit. Persist distinct source attribution and admission evidence.
+2. For a new request, run mandatory contract preflight, validate the dataset binding and supported profile, and bind each signed PieceCID to the provider selected in its upload record. Apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
+3. In one transaction, reserve the provisional dataset if creating, insert the admission and ordered entries, verify current source guarantees, and make the planning keys due. Claim nonces and enqueue the exact call with the dataset wake key. Retain each entry's upload attribution.
 4. On uniqueness conflict, roll back the complete transaction. Load the winning operation in a fresh transaction and compare its bound request. Recover an equivalent operation or return a conflict for different semantics/ownership.
 5. After commit, wait for persisted signed bytes/hash and submission work, then return `201` with the original hash in `Location`. Workers discover accepted work independently of the HTTP connection.
 
-Before commit, verify ordered indexes `0..N-1`, one interest with normal protection demand per signed occurrence, the source binding and valid parked-source evidence for each entry, nonce roles/digests, and the returned transaction ID.
+Before commit, verify ordered indexes `0..N-1` (nonempty, one entry per signed occurrence), the source binding and qualifying current guarantee for each entry, nonce roles/digests, and the returned transaction ID. An earlier HEAD or an evidence merge that discarded a stale observation does not establish current source readiness.
 
 ### Interest application and placement planning
 
-Apply initial demand and later changes through the [same piece-locked protocol](storage-model.md#interest-application-and-reconciliation). When demand changes, the Client decision, Storage interest, and piece due marker commit together. Membership-only changes do not rewrite the interest.
+Acceptance makes the planning key due. Later changes to the current transaction outcome are discovered by the [scheduled pass](storage-model.md#interest-application-and-reconciliation), without copying demand or waking each entry.
 
-Freeze batches under the [ordered locks](storage-model.md#multi-piece-batches-and-lock-order). Recheck need, the destination dataset's finalized creation and accepting state, and placement assignment. Persist payload, nonce claims and ordered entries atomically. Sign after commit and persist signed authorization, provider request and submission work before issue. Retry the saved request; alternative authorizations use new placements and may reuse staged data.
+Use the [batch rules](storage-model.md#multi-piece-batches-and-lock-order) to select a target, freeze and recheck it before issue.
 
-Provision backend datasets separately from AddPieces. Under the destination lock, taking any affected piece locks first, persist standalone creation intent and its nonce claim before signing. Keep the dataset non-accepting until the creation and its on-chain ID meet the required finality. Transfers may stage data independently. Combined creation and initial addition remain supported for client-facing requests, not backend batches.
+### Backend destination registration and eligibility
+
+Operators pre-provision usable datasets at more distinct SPs than the three-copy target requires. Rhizome does not automate dataset creation or maintain slots or hot, spare, or drain roles. Client-facing create-and-add remains supported; backend batches only append to registered destinations. Coordinate provisioning nonces with live workers if the same payer is used on the pinned backend chain.
+
+Before registration, verify the exact canonical creation at configured depth: its block and transaction, verifier dataset ID, FWSS client ID, payer/payee, registry SP, and the placement profile from metadata. Recheck the chain basis on publication. Registration is idempotent for the same verified creation, not for a fork that reuses its numeric ID.
+
+Assign new work only to applicable, eligible destinations matching the provider and required profile. Configured eligibility alone is not evidence of healthy, funded capacity; follow [funding policy](funding-and-lifecycle.md) for admission and fulfillment constraints. Rotate normal and repair batches across compatible eligible destinations. If none remain, leave the deficit due and visible. Staging can proceed independently, but it does not count as established protection.
+
+Making a destination ineligible abandons its unissued batches in the same transaction. Continue reconciling possibly-issued batches against their original incarnation; existing memberships still count. Positive loss stops counting the affected copies. Transient status failures alone do not prove loss.
 
 ### Inclusion and reorgs
 
-| Transition | Atomic local changes and recovery |
-| --- | --- |
-| Publish transaction observation | Capture operation revision, ownership and branch token before external reads. Lock and recheck at publication. [Publish the current outcome and wake the admission](execution-and-integrations.md#transaction-outcome-publication); carry the established inclusion revision until its binding changes. |
-| Retire a superseded binding | Validate that the current outcome supersedes the local inclusion. In its own transaction, clear those mappings and the pointer. Restore normal protection where service is still requested and the old binding no longer justifies reduced demand. Wake Proving for the retired binding and make Payments discovery due. Leave the admission due without advancing its applied revision. |
-| Install current inclusion | Validate the current outcome under the ordered locks. Insert inclusion and membership mappings; change Storage demand only if necessary. Wake Proving if the binding changed, make Payments discovery due, and record the applied revision in the same commit. A mapping conflict rolls back installation, leaving it due after the committed retirement. |
-| Apply without installing | Apply a validated unresolved/failed outcome or a change to evidence for the installed inclusion. Write any corresponding interest changes and the applied revision atomically. For `revalidation_required`, apply nothing; Transaction management wakes the admission when the outcome is applicable again. |
-| Correct a reorg or failure | Retire superseded inclusion and membership mappings first. Re-inclusion uses a new inclusion revision. A definitive failure releases the affected interests while preserving service intent; if orphaned, restore normal protection where service remains requested. Reconcile the original authorization under its retained client nonce. |
+Client derives ordered membership from the currently applicable result and exact dataset creation. On a fork, hide stale assignments until Txmanager revalidates or replaces them. If a fork swaps two assigned IDs, expose only applicable assignments and fail closed on ambiguity. A valid unchanged result becomes visible on revalidation without a Client write.
 
-The [inclusion revision](storage-model.md#execution-and-inclusion-records) identifies the successful inclusion being applied. It remains stable through evidence updates and changes after invalidation/restoration. Reconciliation continues after SDK success.
+An applicable revert or cancellation pauses only that admission's future protection work. An orphaned failure restores demand, and the scheduled planner rediscovers it. A frozen batch can finish with temporary surplus. No failed addition authorizes the release of a live membership; follow the [deletion rules](storage-model.md#client-piece-deletion).
 
-If a fork swaps A's and B's assigned IDs, retire each old mapping in a committed transaction before installing replacements. An installation conflict then leaves the old blocker retired. Backend membership application uses the same sequence under ordered piece locks.
-
-For admission outcomes, explicitly withdrawn entries remain released. Otherwise, terminal failure releases demand; installed inclusion and validated unresolved or retired state require normal protection unless the exact membership follows the [client piece deletion rules](storage-model.md#client-piece-deletion). Do not carry a deletion decision over to a new inclusion. Client service owns membership lookup and uses exact inclusion bindings when applying deletion or correcting a reorg.
-
-Resolve removals to entry/placement, inclusion and exact external target at the authorization/observation view. Persist this binding before handoff, revalidate before issue/retry and apply later results to the recorded relationship. Reconcile escaped effects against their actual chain context.
-
-An ordinary creation reorg affects only a non-accepting backend dataset; no batch can have been frozen against it. If the finality assumption fails, close the slot to new work and reconcile any possibly issued batches against their recorded targets.
+In the planned removal workflow, resolve removals to entry/placement, inclusion and exact external target at the authorization/observation view. Persist this binding before handoff, revalidate applicability and confidence before issue/retry, and apply later results to the recorded relationship. Reconcile escaped effects against their actual chain context.
 
 ### Durable discovery
 
-Transaction management scans unresolved requests and outcomes with stale branch tokens, including resolved success, revert, and conflict. Client service scans the indexed due rows in `client.admission_work` in bounded batches **without locking them for discovery**. Application is SQL-only: no lease, heartbeat, or separate claim transaction.
-
-1. In a short transaction, take the branch, admission, piece, and request locks in the order above. Read the current applicable outcome, then apply any Client and Storage changes.
-2. Lock the wake row last in the same transaction and recheck that it is due. If it is no longer due, roll back the candidate's changes. Otherwise clear it when done, or set a new due time for an incomplete application. Retirement leaves it due; a failed installation rolls back without consuming it. When applicability is unknown, consume the current wake without applying a revision and rely on Transaction management's revalidation wake.
-3. A publisher must lock and update the transaction request before updating the wake. If publication wins, the consumer reads the newer outcome; if application wins, the publisher leaves a fresh wake after it commits. Other admission wake producers must serialize with the facts the consumer reads under those same locks. A crash before commit leaves the wake and the application unchanged.
-
-Lifecycle and funding checks follow their own freshness schedules. Accepted work recovers independently of HTTP waiters.
-
-The SDK follows [transaction inclusion](execution-and-integrations.md#sdk-transaction-waiting) independently of local outcome application.
+Discover accepted work through its durable transaction request and planning key. Neither depends on an HTTP waiter. Transaction management wakes the dataset for changed or newly applicable outcomes; lifecycle and funding checks follow their own schedules.
 
 
 ## Interruption and race obligations
 
 | Event | Required result |
 | --- | --- |
-| Known backend-funding or three-SP shortfall before acceptance | Retryable failure; no accepted demand or client transaction |
+| Known backend-funding or three-compatible-SP shortfall before new acceptance | Retryable failure; no accepted demand or client transaction |
 | Backend readiness unknown, after required validation and parking | Do not probe solely for readiness or reject solely for missing information |
 | Required contract preflight or parked-source evidence cannot be established | Do not accept or issue the client transaction |
-| Admission commits, then the process dies or the response is lost | Recover admission, transaction request, and applied interests; placement planning is already due |
-| A new admission races removal of a shared piece | Its applied interest and removal authorization order through the same piece lock; recheck demand before first issue |
-| A reorg restores demand or revises an exact deletion | Correct the Client decision and Storage demand together; a superseded binding cannot release an interest for the new one |
-| Outcome publication races application, or either process dies | Publication commits with the caller wake; application and wake consumption commit together. A newer outcome is either read in that pass or leaves a fresh wake |
+| Admission commits, then the process dies or the response is lost | Recover dataset, admission, entries and transaction request; placement planning is already due |
+| A new admission races removal of a shared placement | Serialize acceptance and removal under the same CID/profile key; recheck Client demand before first issue |
+| A reorg invalidates an admission failure | Demand is visible from the current outcome; the scheduled planner rediscovers it. |
+| A reorg invalidates deletion evidence or its confidence | Restore full demand and wake the planning key atomically under the [deletion contract](storage-model.md#client-piece-deletion). A superseded binding cannot release a new membership. |
+| Receipt publication is interrupted or data is read during a fork | The correlated result and proof wake commit together; readers never see stale assignments as current. |
 | Transfer response is lost, or owner dies after issuing work | Reconcile the stable operation; retain unknown outcome and fence stale local writes |
 | A parking refresh response is lost or the owner dies | Recover against the same source key and requested deadline; do not assume the refresh took effect |
 | Batch formation is interrupted | Batch and placement assignments exist together or neither does |
-| Backend dataset creation has not reached finality | Do not freeze or issue AddPieces against that dataset; staging may proceed independently |
-| Backend outcome is missing or reorged | Resolve against the persisted authorization at an identified chain view; apply exact ordered memberships, or retain/reconcile unresolved work |
-| Client confirmation precedes replication, or later definitively fails | Report actual progress separately; on failure withdraw only that interest and reconcile shared/issued work |
-| Eligibility falls after acceptance | Preserve demand and replan; do not discard the obligation |
-| One of repeated `[P, P]` entries or Alice's shared interest is removed | Withdraw only its entry/interest; retain protection needed by the other demand |
+| Backend destination was not registered with applicable creation evidence at canonical depth | Do not freeze or issue against it; staging may proceed independently |
+| Backend POST or handle is lost, or owner stops before saving `Location` | Keep minimal issue evidence; do not replay the POST or search events/nonces. Replan within the retry budget when the old work ceases to cover the deficit |
+| Takeover has a saved handle; GET is pending, malformed, mismatched, or unavailable | Poll under the backend status contract; no new membership without positive, correlated terminal success |
+| A known backend confirmation is positively invalidated | Stop counting it and reconcile demand; preserve its historical binding where referenced |
+| Client confirmation precedes replication, or a later outcome fails | Report progress separately; pause only future work for the failed admission while its receipt applies. |
+| Destination becomes ineligible | Preserve demand and applicable old memberships; release unissued frozen reservations, reconcile issued batches against their exact incarnation and replan |
+| One of repeated `[P, P]` entries or a shared membership is deleted | Release only that entry after applicable removal reaches required confidence; retain protection needed by other entries |
 | A-old removal completes after A-new at the same SP | Apply only to A-old and reassess protection |
 
