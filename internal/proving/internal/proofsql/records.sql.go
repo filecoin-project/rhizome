@@ -59,7 +59,7 @@ func (q *Queries) FenceDataset(ctx context.Context, arg FenceDatasetParams) (boo
 	return current_lease, err
 }
 
-const finishDataset = `-- name: FinishDataset :exec
+const finishDataset = `-- name: FinishDataset :execrows
 UPDATE proof_dataset_work SET lease_until = NULL,
     due_at = least(due_at, CASE WHEN $1::bigint >= 0
         THEN clock_timestamp() + ($1::bigint * interval '1 microsecond') END)
@@ -71,9 +71,12 @@ type FinishDatasetParams struct {
 	DatasetID pgtype.UUID
 }
 
-func (q *Queries) FinishDataset(ctx context.Context, arg FinishDatasetParams) error {
-	_, err := q.db.Exec(ctx, finishDataset, arg.DelayUs, arg.DatasetID)
-	return err
+func (q *Queries) FinishDataset(ctx context.Context, arg FinishDatasetParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishDataset, arg.DelayUs, arg.DatasetID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getAction = `-- name: GetAction :one

@@ -25,12 +25,18 @@ type target struct {
 
 func sameTargets(a, b []target) bool { return slices.Equal(a, b) }
 
-func challengeIndices(seed common.Hash, dataset, count, leaves uint64) []*big.Int {
+func validChallengeCount(count uint64) bool {
+	return count > 0 && count <= 64
+}
+
+func challengeIndices(ctx context.Context, seed common.Hash, dataset, count, challengeRange uint64) []*big.Int {
+	assert.That(ctx, validChallengeCount(count) && challengeRange != 0, "proof indices require a bounded challenge count and nonzero range",
+		"dataset_id", dataset, "challenge_count", count, "challenge_range", challengeRange)
 	// Solidity uses abi.encodePacked(uint256 seed, uint256 setId, uint64 i).
 	var payload [72]byte
 	copy(payload[:32], seed[:])
 	binary.BigEndian.PutUint64(payload[56:64], dataset)
-	rangeSize := uintArg(leaves)
+	rangeSize := uintArg(challengeRange)
 	indices := make([]*big.Int, count)
 	for i := range indices {
 		binary.BigEndian.PutUint64(payload[64:], uint64(i))
@@ -47,7 +53,7 @@ func (a *Adapter) challenge(ctx context.Context, s datasetState, dataset uint64)
 		return common.Hash{}, nil, nil, err
 	}
 	id := uintArg(dataset)
-	mapping, err := readAt(ctx, a, s.view, a.cfg.Verifier, pdp.PackFindPieceIds(id, challengeIndices(seed, dataset, s.Count, s.Range)), pdp.UnpackFindPieceIds)
+	mapping, err := readAt(ctx, a, s.view, a.cfg.Verifier, pdp.PackFindPieceIds(id, challengeIndices(ctx, seed, dataset, s.Count, s.Range)), pdp.UnpackFindPieceIds)
 	if err != nil {
 		return common.Hash{}, nil, nil, err
 	}

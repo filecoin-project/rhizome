@@ -21,7 +21,7 @@ func TestChallengeIndicesMatchSolidityPackedWidths(t *testing.T) {
 	// Keccak over cast abi-encode --packed 'f(uint256,uint256,uint64)'
 	// with seed 42, setId 9345, and slots 0..4, reduced mod 284353.
 	want := []uint64{62046, 12929, 278054, 256969, 226920}
-	indices := challengeIndices(common.BigToHash(uintArg(42)), 9345, 5, 284353)
+	indices := challengeIndices(t.Context(), common.BigToHash(uintArg(42)), 9345, 5, 284353)
 	for i, n := range indices {
 		if n.Uint64() != want[i] {
 			t.Fatalf("slot %d challenged %s, want %d", i, n, want[i])

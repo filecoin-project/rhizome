@@ -33,7 +33,7 @@ func (q *Queries) ClaimIO(ctx context.Context, leaseMs int64) (ClaimIORow, error
 	return i, err
 }
 
-const finishIO = `-- name: FinishIO :exec
+const finishIO = `-- name: FinishIO :execrows
 UPDATE storage_io SET lease_until = NULL,
     due_at = LEAST(due_at, CASE WHEN $1::bigint >= 0 THEN clock_timestamp() + $1::bigint * interval '1 millisecond' END)
 WHERE id = $2::text::uuid
@@ -44,9 +44,12 @@ type FinishIOParams struct {
 	ID      string
 }
 
-func (q *Queries) FinishIO(ctx context.Context, arg FinishIOParams) error {
-	_, err := q.db.Exec(ctx, finishIO, arg.DelayMs, arg.ID)
-	return err
+func (q *Queries) FinishIO(ctx context.Context, arg FinishIOParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishIO, arg.DelayMs, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const iOLive = `-- name: IOLive :one

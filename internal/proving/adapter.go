@@ -92,6 +92,11 @@ type schedule struct {
 	Range      uint64
 }
 
+func (s schedule) valid() bool {
+	return s.Window != 0 && s.Window < s.Period && validChallengeCount(s.Count) &&
+		(s.Deadline == 0 || s.Activation != 0 && s.Deadline > s.Activation && (s.Deadline-s.Activation)%s.Period == 0)
+}
+
 type datasetState struct {
 	schedule
 	view                 evm.View
@@ -180,7 +185,7 @@ func (a *Adapter) state(ctx context.Context, view evm.View, dataset uint64) (dat
 	if s.end, err = uintValue(info.PdpEndEpoch, "PDP payment end epoch"); err != nil {
 		return s, err
 	}
-	if s.Period == 0 || s.Window == 0 || s.Window >= s.Period || s.Count == 0 || s.Count > 64 || s.Deadline != 0 && (s.Activation == 0 || s.Deadline <= s.Activation || (s.Deadline-s.Activation)%s.Period != 0) {
+	if !s.schedule.valid() {
 		return s, errors.New("invalid or unsupported FWSS proving schedule")
 	}
 	return s, nil
@@ -207,15 +212,18 @@ func RestoreAction(state []byte, call Call) (*Action, error) {
 	switch e.Kind {
 	case Prove:
 		method = "provePossession"
-		if e.Schedule.Count == 0 || uint64(len(e.Targets)) != e.Schedule.Count || e.Schedule.Period == 0 || e.Schedule.Deadline <= e.Schedule.Activation {
+		if e.Schedule.Deadline == 0 || e.Schedule.Challenge == 0 || e.Schedule.Range == 0 || uint64(len(e.Targets)) != e.Schedule.Count {
 			return nil, errors.New("invalid persisted proof context")
 		}
 	case Activate, Advance:
-		if e.NextChallenge == 0 || e.Schedule.Period == 0 {
+		if e.NextChallenge == 0 {
 			return nil, errors.New("invalid persisted transition context")
 		}
 	default:
 		return nil, errors.New("unknown proving action kind")
+	}
+	if !e.Schedule.valid() {
+		return nil, errors.New("invalid persisted proving schedule")
 	}
 	var dataset [32]byte
 	binary.BigEndian.PutUint64(dataset[24:], e.Dataset)
@@ -316,6 +324,7 @@ func (a *Adapter) Check(ctx context.Context, action *Action, incarnation clients
 		if view.BlockNumber < start {
 			return false, errors.New("proving action is temporarily before the usable challenge window")
 		}
+		// The fresh schedule matches the validated retained proof context, including its nonzero range.
 		seed, targets, _, err := a.challenge(ctx, s, e.Dataset)
 		if err != nil || seed != e.Seed || !sameTargets(targets, e.Targets) {
 			return false, err

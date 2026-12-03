@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/proving/internal/proofsql"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5"
@@ -60,7 +61,13 @@ func fence(ctx context.Context, q *proofsql.Queries, c Lease) error {
 const waitForWake = -time.Microsecond
 
 func finish(ctx context.Context, q *proofsql.Queries, c Lease, next time.Duration) error {
-	return q.FinishDataset(ctx, proofsql.FinishDatasetParams{DatasetID: c.datasetID, DelayUs: next.Microseconds()})
+	count, err := q.FinishDataset(ctx, proofsql.FinishDatasetParams{DatasetID: c.datasetID, DelayUs: next.Microseconds()})
+	if err != nil {
+		return err
+	}
+	assert.That(ctx, count == 1, "finishing a fenced proof lease updates exactly one work row",
+		"dataset_id", c.datasetID, "affected_rows", count)
+	return nil
 }
 
 func (s *Store) Finish(ctx context.Context, c Lease, next time.Duration) error {

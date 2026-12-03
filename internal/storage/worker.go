@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -124,15 +125,23 @@ const (
 var errLostClaim = errors.New("storage I/O lease lost")
 
 type Worker struct {
-	store          *Store
-	binding        Binding
-	providers      map[string]Provider
-	providerIDs    []string
-	routeBases     []string
-	eligible       []string
-	eligiblePayees []string
-	auditBatch     func(context.Context, BatchAudit) (AuditResult, error)
-	logger         *slog.Logger
+	store      *Store
+	binding    Binding
+	providers  map[string]Provider
+	bindings   providerSQLBindings
+	auditBatch func(context.Context, BatchAudit) (AuditResult, error)
+	logger     *slog.Logger
+}
+
+// providerSQLBindings is built once from the normalized provider records.
+// Each pair of columns is projected in lockstep for SQL's multi-array unnest.
+type providerSQLBindings struct {
+	routes struct {
+		providers, bases []string
+	}
+	eligible struct {
+		providers, payees []string
+	}
 }
 
 func NewWorker(s *Store, cfg Config) (*Worker, error) {
@@ -151,8 +160,7 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 		logger = slog.Default()
 	}
 	w := &Worker{store: s, binding: binding, logger: logger, auditBatch: cfg.AuditBatch,
-		providers:   make(map[string]Provider, len(cfg.Providers)),
-		providerIDs: make([]string, 0, len(cfg.Providers))}
+		providers: make(map[string]Provider, len(cfg.Providers))}
 	for _, p := range cfg.Providers {
 		if p.ID == "" || p.Operations == nil || w.providers[p.ID].Operations != nil {
 			return nil, fmt.Errorf("invalid or duplicate storage provider %q", p.ID)
@@ -165,23 +173,29 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 		}
 		p.Payee = strings.ToLower(p.Payee)
 		w.providers[p.ID] = p
-		w.providerIDs = append(w.providerIDs, p.ID)
 	}
-	slices.Sort(w.providerIDs)
-	w.routeBases = make([]string, 0, len(w.providerIDs))
-	for _, id := range w.providerIDs {
-		p := w.providers[id]
-		w.routeBases = append(w.routeBases, p.RetrievalURL)
-		if cfg.Assessment.EligibleReplica(provider.ID(id)) {
-			w.eligible = append(w.eligible, id)
-			w.eligiblePayees = append(w.eligiblePayees, p.Payee)
-		}
-	}
+	w.bindings = projectProviderSQLBindings(w.providers, cfg.Assessment)
 	return w, nil
 }
 
+func projectProviderSQLBindings(providers map[string]Provider, assessment *provider.Policy) providerSQLBindings {
+	var bindings providerSQLBindings
+	bindings.routes.providers = make([]string, 0, len(providers))
+	bindings.routes.bases = make([]string, 0, len(providers))
+	for _, id := range slices.Sorted(maps.Keys(providers)) {
+		p := providers[id]
+		bindings.routes.providers = append(bindings.routes.providers, p.ID)
+		bindings.routes.bases = append(bindings.routes.bases, p.RetrievalURL)
+		if assessment.EligibleReplica(provider.ID(p.ID)) {
+			bindings.eligible.providers = append(bindings.eligible.providers, p.ID)
+			bindings.eligible.payees = append(bindings.eligible.payees, p.Payee)
+		}
+	}
+	return bindings
+}
+
 func (w *Worker) isEligible(providerID string) bool {
-	_, ok := slices.BinarySearch(w.eligible, providerID)
+	_, ok := slices.BinarySearch(w.bindings.eligible.providers, providerID)
 	return ok
 }
 
@@ -337,7 +351,13 @@ func finishIO(ctx context.Context, tx pgx.Tx, c ioClaim, delay time.Duration) er
 	if delay >= 0 {
 		delayMS = delay.Milliseconds()
 	}
-	return storagesql.New(tx).FinishIO(ctx, storagesql.FinishIOParams{ID: c.id, DelayMs: delayMS})
+	count, err := storagesql.New(tx).FinishIO(ctx, storagesql.FinishIOParams{ID: c.id, DelayMs: delayMS})
+	if err != nil {
+		return err
+	}
+	assert.That(ctx, count == 1, "finishing fenced storage I/O updates exactly one row",
+		"io_id", c.id, "rows", count)
+	return nil
 }
 
 func newID(ctx context.Context, tx pgx.Tx) (string, error) {

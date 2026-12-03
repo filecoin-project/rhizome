@@ -19,7 +19,7 @@ WITH locked AS MATERIALIZED (
 )
 SELECT (generation = sqlc.arg(generation)::bigint AND lease_until > clock_timestamp())::boolean AS current_lease FROM locked;
 
--- name: FinishDataset :exec
+-- name: FinishDataset :execrows
 UPDATE proof_dataset_work SET lease_until = NULL,
     due_at = least(due_at, CASE WHEN sqlc.arg(delay_us)::bigint >= 0
         THEN clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond') END)

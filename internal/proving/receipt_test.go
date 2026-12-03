@@ -23,7 +23,7 @@ import (
 func TestDurableProofActionRoundTrip(t *testing.T) {
 	state := expected{
 		Kind: Prove, Dataset: 7,
-		Schedule: schedule{Activation: 10, Deadline: 30, Challenge: 24, Period: 10, Count: 1, Range: 20, Window: 5},
+		Schedule: schedule{Activation: 10, Deadline: 30, Challenge: 26, Period: 10, Count: 1, Range: 20, Window: 5},
 		Seed:     common.HexToHash("0xbeef"),
 		Targets:  []target{{Piece: 3, Leaf: 4, CID: common.HexToHash("0xcafe")}},
 	}
@@ -57,24 +57,48 @@ func TestDurableProofActionRoundTrip(t *testing.T) {
 
 func TestRestoreActionRejectsMismatchedCallOrContext(t *testing.T) {
 	state := expected{
-		Kind: Advance, Dataset: 7,
-		Schedule: schedule{Activation: 10, Deadline: 20, Period: 10}, NextChallenge: 28, NextDeadline: 30,
+		Kind: Prove, Dataset: 7,
+		Schedule: schedule{Activation: 10, Deadline: 20, Challenge: 16, Period: 10, Count: 1, Range: 20, Window: 5},
+		Targets:  []target{{Piece: 3, Leaf: 4}},
 	}
-	call := Call{Data: pdp.PackNextProvingPeriod(uintArg(7), uintArg(28), nil), GasLimit: 100_000_000}
+	id := uintArg(state.Dataset)
+	prove := func(count uint64) []byte {
+		return pdp.PackProvePossession(id, make([]contractevents.IPDPTypesProof, count))
+	}
+	call := Call{Data: prove(1), GasLimit: 100_000_000}
+	advance := func(e *expected, c *Call) {
+		e.Kind, e.NextChallenge, e.NextDeadline = Advance, 28, 30
+		e.Targets = nil
+		c.Data = pdp.PackNextProvingPeriod(id, uintArg(e.NextChallenge), nil)
+	}
 	for _, tt := range []struct {
 		name   string
 		change func(*expected, *Call)
 	}{
 		{"different dataset", func(_ *expected, c *Call) {
-			c.Data = pdp.PackNextProvingPeriod(uintArg(8), uintArg(28), nil)
+			c.Data = pdp.PackProvePossession(uintArg(8), []contractevents.IPDPTypesProof{{}})
 		}},
 		{"different selector", func(_ *expected, c *Call) {
-			c.Data = pdp.PackProvePossession(uintArg(7), nil)
+			c.Data = pdp.PackNextProvingPeriod(id, uintArg(28), nil)
 		}},
-		{"missing transition precondition", func(e *expected, _ *Call) { e.NextChallenge = 0 }},
-		{"missing proof targets", func(e *expected, c *Call) {
-			e.Kind, e.Schedule.Count = Prove, 1
-			c.Data = pdp.PackProvePossession(uintArg(7), nil)
+		{"missing transition precondition", func(e *expected, c *Call) {
+			advance(e, c)
+			e.NextChallenge = 0
+		}},
+		{"missing proof targets", func(e *expected, _ *Call) { e.Targets = nil }},
+		{"missing proof challenge", func(e *expected, _ *Call) { e.Schedule.Challenge = 0 }},
+		{"zero proof range", func(e *expected, _ *Call) { e.Schedule.Range = 0 }},
+		{"excess proof count", func(e *expected, c *Call) {
+			e.Schedule.Count = 65
+			e.Targets = make([]target, e.Schedule.Count)
+			c.Data = prove(e.Schedule.Count)
+		}},
+		{"invalid transition window", func(e *expected, c *Call) {
+			advance(e, c)
+			e.Schedule.Window = e.Schedule.Period
+		}},
+		{"deadline shorter than one period", func(e *expected, _ *Call) {
+			e.Schedule.Deadline = e.Schedule.Activation + e.Schedule.Window
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,7 +118,11 @@ func TestRestoreActionRejectsMismatchedCallOrContext(t *testing.T) {
 func TestProofEffectRequiresFeeAndOrderedChallengeEvidence(t *testing.T) {
 	verifier := common.HexToAddress("0x1234")
 	a := Adapter{cfg: Config{Verifier: verifier}}
-	e := expected{Dataset: 7, Schedule: schedule{Challenge: 20, Deadline: 25, Window: 5}, Targets: []target{{Piece: 3, Leaf: 4}}}
+	e := expected{
+		Kind: Prove, Dataset: 7,
+		Schedule: schedule{Activation: 15, Deadline: 25, Challenge: 20, Period: 10, Count: 1, Range: 20, Window: 5},
+		Targets:  []target{{Piece: 3, Leaf: 4}},
+	}
 	// Even matching evidence must not resolve the action outside the saved window.
 	view := evm.View{BlockNumber: 26}
 	set := common.BigToHash(uintArg(e.Dataset))
@@ -132,7 +160,7 @@ func TestTransitionEffectReadsPinnedSchedule(t *testing.T) {
 	cfg := Config{Verifier: common.HexToAddress("0x1"), FWSS: common.HexToAddress("0x2"), Sender: common.HexToAddress("0x3")}
 	listener := common.HexToAddress("0x4")
 	view := evm.View{BlockHash: common.HexToHash("0xbeef"), BlockNumber: 20}
-	e := expected{Dataset: 7, Schedule: schedule{Period: 10}, NextChallenge: 25}
+	e := expected{Kind: Activate, Dataset: 7, Schedule: schedule{Period: 10, Window: 5, Count: 1}, NextChallenge: 25}
 	id := uintArg(e.Dataset)
 	event := contractevents.PDPNextProvingPeriod
 	data, err := event.Inputs.NonIndexed().Pack(uintArg(e.NextChallenge), uintArg(1))
@@ -192,7 +220,7 @@ func TestProofReceiptConsumesNonceWithoutSuccessOnReplacementCreation(t *testing
 	cfg := Config{Verifier: common.HexToAddress("0x1"), FWSS: common.HexToAddress("0x2"), Sender: crypto.PubkeyToAddress(key.PublicKey)}
 	listener := common.HexToAddress("0x4")
 	view := evm.View{BlockHash: common.HexToHash("0xbeef"), BlockNumber: 20}
-	e := expected{Kind: Activate, Dataset: 7, Schedule: schedule{Period: 10}, NextChallenge: 25}
+	e := expected{Kind: Activate, Dataset: 7, Schedule: schedule{Period: 10, Window: 5, Count: 1}, NextChallenge: 25}
 	id := uintArg(e.Dataset)
 	call := Call{Data: pdp.PackNextProvingPeriod(id, uintArg(e.NextChallenge), nil)}
 	tx, err := types.SignNewTx(key, types.NewLondonSigner(uintArg(314)), &types.DynamicFeeTx{

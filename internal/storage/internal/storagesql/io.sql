@@ -18,7 +18,7 @@ SELECT generation FROM storage_io WHERE id = sqlc.arg(id)::text::uuid FOR UPDATE
 SELECT coalesce(lease_until > clock_timestamp(), false)::boolean AS live
 FROM storage_io WHERE id = sqlc.arg(id)::text::uuid;
 
--- name: FinishIO :exec
+-- name: FinishIO :execrows
 UPDATE storage_io SET lease_until = NULL,
     due_at = LEAST(due_at, CASE WHEN sqlc.arg(delay_ms)::bigint >= 0 THEN clock_timestamp() + sqlc.arg(delay_ms)::bigint * interval '1 millisecond' END)
 WHERE id = sqlc.arg(id)::text::uuid;

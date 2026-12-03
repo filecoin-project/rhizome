@@ -96,7 +96,11 @@ func (s *Store) MarkDatasetLost(ctx context.Context, id string) error {
 	})
 }
 
-func (s *Store) EligibleDestinations(ctx context.Context, profile string, providers, payees []string) (int, error) {
-	n, err := s.q.EligibleDestinations(ctx, storagesql.EligibleDestinationsParams{Profile: profile, Providers: providers, Payees: payees})
+// EligibleDestinations counts distinct configured providers accepting additions for profile.
+func (w *Worker) EligibleDestinations(ctx context.Context, profile string) (int, error) {
+	eligible := w.bindings.eligible
+	n, err := w.store.q.EligibleDestinations(ctx, storagesql.EligibleDestinationsParams{
+		Profile: profile, Providers: eligible.providers, Payees: eligible.payees,
+	})
 	return int(n), err
 }

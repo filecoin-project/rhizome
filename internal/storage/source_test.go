@@ -55,11 +55,11 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	// newer route or increase its known retention.
 	record(second, []StagedSource{testPublicSource(cid, "fallback-2", "fallback-2-live", "https://stale.test/piece",
 		now.Add(-time.Minute), now.Add(4*time.Hour))})
-	reader := &Worker{store: second}
+	providers := make(map[string]Provider, len(sources))
 	for _, source := range sources {
-		reader.providerIDs = append(reader.providerIDs, source.ProviderID)
-		reader.routeBases = append(reader.routeBases, "")
+		providers[source.ProviderID] = Provider{ID: source.ProviderID}
 	}
+	reader := &Worker{store: second, bindings: projectProviderSQLBindings(providers, testAssessment())}
 	got, err := reader.WitnessSources(ctx, cid)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("witness routes = %v, %v; want %v", got, err, want)

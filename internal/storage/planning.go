@@ -37,8 +37,9 @@ func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte, profile s
 	now := demand.CheckedAt.Time
 	next := planRetry
 	if demand.Needed {
+		eligible := w.bindings.eligible
 		coverage, err := q.CountCoverage(ctx, storagesql.CountCoverageParams{
-			PieceCid: cid, RequiredProfile: profile, EligibleProviders: w.eligible, EligiblePayees: w.eligiblePayees,
+			PieceCid: cid, RequiredProfile: profile, EligibleProviders: eligible.providers, EligiblePayees: eligible.payees,
 			MinRetention: timestamp(now.Add(readyMargin)),
 		})
 		if err != nil {
@@ -57,16 +58,18 @@ func (w *Worker) planPiece(ctx context.Context, tx pgx.Tx, cid []byte, profile s
 }
 
 func (w *Worker) planDeficit(ctx context.Context, q *storagesql.Queries, cid []byte, profile string, now time.Time, missing int64) error {
+	routes := w.bindings.routes
 	var added int64
 	if missing > 0 {
 		piece, err := piececid.ParseBinary(cid)
 		if err != nil {
 			return err
 		}
+		eligible := w.bindings.eligible
 		added, err = q.PlanPulls(ctx, storagesql.PlanPullsParams{
 			PieceCid: cid, RequiredProfile: profile, PieceText: piece.String(),
-			ProviderIds: w.providerIDs, RouteBases: w.routeBases,
-			EligibleProviders: w.eligible, EligiblePayees: w.eligiblePayees,
+			ProviderIds: routes.providers, RouteBases: routes.bases,
+			EligibleProviders: eligible.providers, EligiblePayees: eligible.payees,
 			MinRetention: timestamp(now.Add(readyMargin)), RecentFailure: timestamp(now.Add(-5 * planRetry)),
 			PlanUntil: timestamp(now.Add(pullPlanBudget)), Missing: int32(missing),
 		})
@@ -79,6 +82,6 @@ func (w *Worker) planDeficit(ctx context.Context, q *storagesql.Queries, cid []b
 	return q.PlanRefreshes(ctx, storagesql.PlanRefreshesParams{
 		PieceCid: cid, CheckedAt: timestamp(now), RefreshBy: timestamp(now.Add(refreshMargin)),
 		RetainUntil: timestamp(now.Add(refreshFor)), RefreshLimit: batchLimit,
-		RecoverExpired: added < missing, ProviderIds: w.providerIDs,
+		RecoverExpired: added < missing, ProviderIds: routes.providers,
 	})
 }

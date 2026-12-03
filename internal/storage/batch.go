@@ -22,8 +22,9 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 	var work bool
 	err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		q := storagesql.New(tx)
+		eligible := w.bindings.eligible
 		destination, err := q.DueBatchDestination(ctx, storagesql.DueBatchDestinationParams{
-			EligibleProviders: w.eligible, EligiblePayees: w.eligiblePayees, ReadyMarginMs: readyMargin.Milliseconds(),
+			EligibleProviders: eligible.providers, EligiblePayees: eligible.payees, ReadyMarginMs: readyMargin.Milliseconds(),
 			ProtectionTarget: protectionTarget,
 			BatchLimit:       batchLimit, MaxPending: maxPendingBatches,
 		})

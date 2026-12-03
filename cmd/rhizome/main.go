@@ -20,7 +20,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres/pgcodec"
-	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/proving"
 
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
@@ -173,16 +172,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	var eligibleProviders, eligiblePayees []string
-	for _, p := range protectionCfg.Providers {
-		if protectionCfg.Assessment.EligibleReplica(provider.ID(p.ID)) {
-			eligibleProviders = append(eligibleProviders, p.ID)
-			eligiblePayees = append(eligiblePayees, p.Payee)
-		}
-	}
-	clientCfg.EligibleDestinations = func(ctx context.Context, profile string) (int, error) {
-		return storageDB.EligibleDestinations(ctx, profile, eligibleProviders, eligiblePayees)
-	}
+	clientCfg.EligibleDestinations = protection.EligibleDestinations
 	for _, client := range cfg.clients {
 		clientSigner := signer.Bind(signerScope(client))
 		chain, err := evm.Dial(startup, client.rpcURL, client.chain, clientSigner)

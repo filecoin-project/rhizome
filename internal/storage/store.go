@@ -251,9 +251,10 @@ func (w *Worker) WitnessSources(ctx context.Context, pieceCID string) ([]string,
 	if err != nil {
 		return nil, err
 	}
+	routes := w.bindings.routes
 	return w.store.q.WitnessRoutes(ctx, storagesql.WitnessRoutesParams{
 		PieceCid: piece.Bytes, PieceText: piece.String(),
-		ProviderIds: w.providerIDs, RouteBases: w.routeBases, RouteLimit: witnessSourceLimit,
+		ProviderIds: routes.providers, RouteBases: routes.bases, RouteLimit: witnessSourceLimit,
 	})
 }
 

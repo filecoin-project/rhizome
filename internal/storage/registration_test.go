@@ -43,9 +43,14 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		}
 		return id
 	}
+	assessment := testAssessment("A", "B")
+	reader := &Worker{store: other, bindings: projectProviderSQLBindings(map[string]Provider{
+		"A": {ID: "A", Payee: address("5")},
+		"B": {ID: "B", Payee: address("6")},
+	}, assessment)}
 	count := func(want int) {
 		t.Helper()
-		got, err := other.EligibleDestinations(ctx, r.Profile, []string{"A", "B"}, []string{address("5"), address("6")})
+		got, err := reader.EligibleDestinations(ctx, r.Profile)
 		if err != nil || got != want {
 			t.Fatalf("eligible providers = %d, %v; want %d", got, err, want)
 		}
@@ -66,7 +71,11 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	sibling.Creation.TxHash, sibling.Creation.DataSetID, sibling.Creation.ClientDataSetID = hash("3"), 9, uint256.Int{}
 	second := mustRegister(db, sibling)
 	count(1)
-	if got, err := other.EligibleDestinations(ctx, r.Profile, []string{"A"}, []string{address("6")}); err != nil || got != 0 {
+	mismatched := &Worker{store: other, bindings: projectProviderSQLBindings(map[string]Provider{
+		"A": {ID: "A", Payee: address("6")},
+		"B": {ID: "B", Payee: address("5")},
+	}, assessment)}
+	if got, err := mismatched.EligibleDestinations(ctx, r.Profile); err != nil || got != 0 {
 		t.Fatalf("mismatched configured payee counted as eligible: %d, %v", got, err)
 	}
 	if err := other.SetDatasetEligible(ctx, id, false); err != nil {

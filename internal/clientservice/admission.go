@@ -319,6 +319,7 @@ func (s *Store) statusByHash(ctx context.Context, deployment Deployment, hash st
 	if err != nil {
 		return AdmissionStatus{}, notFound(err)
 	}
+	assert.That(ctx, request.Signed != nil, "admission found by attempt hash has an original signed attempt", "admission_id", row.ID)
 	status := AdmissionStatus{Client: row.Client, Hash: request.Signed.Hash, Create: row.IsCreate,
 		PieceCount: int(row.EntryCount), DatasetID: row.DatasetID}
 	if request.Outcome.Stopped || request.Outcome.Canceled {
