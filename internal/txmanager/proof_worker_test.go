@@ -280,9 +280,9 @@ type proofTransportFixture struct {
 	replace func([]byte, []byte, uint64) evm.Signed
 }
 
-func (c *proofTransportFixture) SignReplacement(_ context.Context, original, data []byte, gas uint64) (evm.Signed, error) {
+func (c *proofTransportFixture) SignReplacement(_ context.Context, original evm.Signed, data []byte, gas uint64) (evm.Signed, error) {
 	c.step("replace")
-	return c.replace(original, data, gas), nil
+	return c.replace(original.Raw, data, gas), nil
 }
 
 type proofPolicyFixture struct {

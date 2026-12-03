@@ -475,14 +475,14 @@ func (c *takeoverChain) Sign(_ context.Context, nonce uint64, data []byte, value
 	return c.sign(nonce, data, value, gas), nil
 }
 
-func (c *takeoverChain) SignReplacement(context.Context, []byte, []byte, uint64) (evm.Signed, error) {
+func (c *takeoverChain) SignReplacement(context.Context, evm.Signed, []byte, uint64) (evm.Signed, error) {
 	c.t.Fatal("unexpected replacement signing")
 	return evm.Signed{}, nil
 }
 
-func (c *takeoverChain) Broadcast(ctx context.Context, raw []byte) error {
+func (c *takeoverChain) Broadcast(ctx context.Context, attempt evm.Signed) error {
 	c.step("broadcast")
-	return c.broadcast(ctx, raw)
+	return c.broadcast(ctx, attempt.Raw)
 }
 
 func (c *takeoverChain) Receipt(ctx context.Context, hash common.Hash, data []byte, value uint256.Int) (*evm.Inclusion, error) {

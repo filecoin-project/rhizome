@@ -28,8 +28,8 @@ type transactionChain interface {
 	RecheckReceiptBlock(ctx context.Context, blockNumber uint64, blockHash common.Hash) (canonical, finalized bool, err error)
 	SenderNonce(ctx context.Context) (uint64, error)
 	Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (evm.Signed, error)
-	SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (evm.Signed, error)
-	Broadcast(ctx context.Context, raw []byte) error
+	SignReplacement(ctx context.Context, original evm.Signed, calldata []byte, gas uint64) (evm.Signed, error)
+	Broadcast(ctx context.Context, attempt evm.Signed) error
 	Receipt(ctx context.Context, hash common.Hash, calldata []byte, value uint256.Int) (*evm.Inclusion, error)
 	CheckAppend(context.Context, evm.AppendBinding) (bool, error)
 	CheckAppendInclusion(context.Context, evm.AppendBinding, *evm.Inclusion) (bool, error)
@@ -168,7 +168,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		if err := a.db.issue(ctx, claim, true); err != nil {
 			return err
 		}
-		return a.broadcast(ctx, claim, claim.replacement.Raw)
+		return a.broadcast(ctx, claim, *claim.replacement)
 	}
 
 	if claim.proof {
@@ -219,17 +219,21 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		if err := a.db.issueFirst(ctx, claim, signed); err != nil {
 			return err
 		}
-		return a.broadcast(ctx, claim, signed.Raw)
+		return a.broadcast(ctx, claim, signed)
 	}
 	if err := a.db.issue(ctx, claim, false); err != nil {
 		return err
 	}
-	return a.broadcast(ctx, claim, claim.Signed.Raw)
+	return a.broadcast(ctx, claim, *claim.Signed)
 }
 
-func (a *Worker) broadcast(ctx context.Context, claim Claim, raw []byte) error {
+func (s SignedTx) evmAttempt() evm.Signed {
+	return evm.Signed{Hash: common.HexToHash(s.Hash), Raw: s.Raw}
+}
+
+func (a *Worker) broadcast(ctx context.Context, claim Claim, attempt SignedTx) error {
 	broadcastCtx, done := a.obs.StartStep(ctx, "broadcast_transaction")
-	err := a.chain.Broadcast(broadcastCtx, raw)
+	err := a.chain.Broadcast(broadcastCtx, attempt.evmAttempt())
 	done(err)
 	if err != nil {
 		return err
@@ -242,14 +246,15 @@ func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
 	if err != nil {
 		return err
 	}
-	signed, err := a.chain.SignReplacement(ctx, claim.Signed.Raw, data, gas)
+	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), data, gas)
 	if err != nil {
 		return err
 	}
-	if err := a.db.issueCancellation(ctx, claim, SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}); err != nil {
+	attempt := SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}
+	if err := a.db.issueCancellation(ctx, claim, attempt); err != nil {
 		return err
 	}
-	return a.broadcast(ctx, claim, signed.Raw)
+	return a.broadcast(ctx, claim, attempt)
 }
 
 func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
@@ -261,14 +266,15 @@ func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
 	if err != nil {
 		return err
 	}
-	signed, err := a.chain.SignReplacement(ctx, claim.Signed.Raw, evm.AppendCancellationData(dataset), gas)
+	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), evm.AppendCancellationData(dataset), gas)
 	if err != nil {
 		return err
 	}
-	if err := a.db.issueCancellation(ctx, claim, SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}); err != nil {
+	attempt := SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}
+	if err := a.db.issueCancellation(ctx, claim, attempt); err != nil {
 		return err
 	}
-	return a.broadcast(ctx, claim, signed.Raw)
+	return a.broadcast(ctx, claim, attempt)
 }
 
 func (a *Worker) sign(ctx context.Context, claim Claim) (_ SignedTx, err error) {

@@ -157,11 +157,9 @@ func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value
 
 // SignReplacement builds a replacement in the same sender lane. The caller
 // owns the decision to replace the original, and persists both attempt hashes.
-func (a *Adapter) SignReplacement(ctx context.Context, original []byte, calldata []byte, gas uint64) (Signed, error) {
+func (a *Adapter) SignReplacement(ctx context.Context, original Signed, calldata []byte, gas uint64) (Signed, error) {
 	var tx types.Transaction
-	if err := tx.UnmarshalBinary(original); err != nil {
-		return Signed{}, fmt.Errorf("decode original transaction: %w", err)
-	}
+	decodeSignedAttempt(ctx, original, &tx)
 	if err := a.checkTransaction(&tx, tx.Data(), tx.Value()); err != nil {
 		return Signed{}, err
 	}
@@ -252,13 +250,19 @@ func (a *Adapter) checkSender(tx *types.Transaction) error {
 	return nil
 }
 
+// The signer adapter produced both fields before Txmanager retained them.
+// Check the pair before its bytes can be sent or supply a replacement nonce.
+func decodeSignedAttempt(ctx context.Context, attempt Signed, tx *types.Transaction) {
+	err := tx.UnmarshalBinary(attempt.Raw)
+	assert.That(ctx, err == nil && tx.Hash() == attempt.Hash,
+		"retained signed transaction bytes encode their recorded hash", "tx_hash", attempt.Hash)
+}
+
 // Broadcast sends saved signed bytes unchanged. It does not infer inclusion
 // from a duplicate, a transport failure, or another sender nonce being mined.
-func (a *Adapter) Broadcast(ctx context.Context, raw []byte) error {
+func (a *Adapter) Broadcast(ctx context.Context, attempt Signed) error {
 	var tx types.Transaction
-	if err := tx.UnmarshalBinary(raw); err != nil {
-		return fmt.Errorf("decode saved transaction: %w", err)
-	}
+	decodeSignedAttempt(ctx, attempt, &tx)
 	if tx.Type() != types.DynamicFeeTxType || !a.matchesChainID(tx.ChainId()) || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier {
 		return errors.New("unexpected saved transaction route")
 	}
@@ -266,14 +270,14 @@ func (a *Adapter) Broadcast(ctx context.Context, raw []byte) error {
 		return err
 	}
 	var hash common.Hash
-	if err := a.client.Client().CallContext(ctx, &hash, "eth_sendRawTransaction", hexutil.Bytes(raw)); err != nil {
+	if err := a.client.Client().CallContext(ctx, &hash, "eth_sendRawTransaction", hexutil.Bytes(attempt.Raw)); err != nil {
 		var rpcErr rpc.Error
-		if errors.As(err, &rpcErr) && (err.Error() == "already known" || err.Error() == "transaction "+strings.ToLower(tx.Hash().Hex())+" is already known") {
+		if errors.As(err, &rpcErr) && (err.Error() == "already known" || err.Error() == "transaction "+strings.ToLower(attempt.Hash.Hex())+" is already known") {
 			return nil
 		}
 		return fmt.Errorf("broadcast saved transaction: %w", err)
 	}
-	if hash != tx.Hash() {
+	if hash != attempt.Hash {
 		return errors.New("broadcast RPC returned an unexpected transaction hash")
 	}
 	return nil

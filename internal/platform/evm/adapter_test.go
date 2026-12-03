@@ -441,7 +441,7 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if len(stub.broadcasted) != 0 {
 		t.Fatal("sign escaped before durable broadcast")
 	}
-	if err := a.Broadcast(ctx, signed.Raw); err != nil || !bytes.Equal(stub.broadcasted, signed.Raw) {
+	if err := a.Broadcast(ctx, signed); err != nil || !bytes.Equal(stub.broadcasted, signed.Raw) {
 		t.Fatalf("broadcast did not send the saved bytes: %v", err)
 	}
 	var tx types.Transaction
@@ -450,6 +450,18 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	}
 	if tx.Value().Cmp(fullValue) != 0 {
 		t.Fatalf("signed value = %s; want %s", tx.Value(), fullValue)
+	}
+	cancelData := AppendCancellationData(44)
+	replacement, err := a.SignReplacement(ctx, signed, cancelData, 1600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canceled types.Transaction
+	if err := canceled.UnmarshalBinary(replacement.Raw); err != nil {
+		t.Fatal(err)
+	}
+	if canceled.Nonce() != tx.Nonce() || canceled.Value().Sign() != 0 || !bytes.Equal(canceled.Data(), cancelData) {
+		t.Fatalf("replacement did not use the original nonce and exact cancellation call")
 	}
 	stub.loadMined(t, signed, stub.block)
 	set := common.BigToHash(big.NewInt(44))

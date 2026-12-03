@@ -71,10 +71,12 @@ func (l *Locked) Reserve(ctx context.Context, owner pgtype.UUID, chainNext uint6
 // already advanced the floor and must not clear the current holder.
 func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce uint64) error {
 	if l.owner != owner {
+		assert.That(ctx, nonce < l.floor, "a receipt for a non-holder names an already-consumed sender nonce",
+			"operation_id", owner, "nonce", nonce, "nonce_floor", l.floor)
 		return nil
 	}
-	assert.That(ctx, nonce < math.MaxUint64, "consumed sender nonce leaves room for the next nonce floor",
-		"operation_id", owner, "nonce", nonce)
+	assert.That(ctx, nonce >= l.floor && nonce < math.MaxUint64, "the current reservation can advance the sender nonce floor",
+		"operation_id", owner, "nonce", nonce, "nonce_floor", l.floor)
 	err := l.queries.ConsumeLane(ctx, sender.ConsumeLaneParams{ChainID: l.chainID, Sender: l.sender, Nonce: nonce})
 	if err == nil {
 		l.owner = pgtype.UUID{}
@@ -86,9 +88,8 @@ func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce uint64) e
 // Release retires an owner that definitely did not escape without advancing
 // the floor. No other request's reservation may be released.
 func (l *Locked) Release(ctx context.Context, owner pgtype.UUID) error {
-	if l.owner != owner {
-		return nil
-	}
+	assert.That(ctx, l.owner == owner, "a never-issued assignment still holds its sender lane",
+		"operation_id", owner, "holder_id", l.owner)
 	err := l.queries.ReleaseLane(ctx, sender.ReleaseLaneParams{ChainID: l.chainID, Sender: l.sender})
 	if err == nil {
 		l.owner = pgtype.UUID{}
