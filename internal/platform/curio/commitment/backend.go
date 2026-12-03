@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
@@ -154,9 +155,7 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 		return Operation{}, fmt.Errorf("sign backend add authorization: %w", err)
 	}
 	extra, err := contractevents.FWSSAdd.Pack(nonceBig, [][]string(nil), [][]string(nil), sig)
-	if err != nil {
-		return Operation{}, err
-	}
+	assert.That(ctx, err == nil, "FWSS backend add authorization must pack with the checked-in ABI", "dataset_id", dataset.DataSetID, "piece_count", len(pieceCIDs))
 	calldata := contractevents.PDP.PackAddPieces(uintBig(dataset.DataSetID), common.Address{}, cids, extra)
 	if len(calldata) > maxCalldata {
 		return Operation{}, errors.New("backend add exceeds the Filecoin message limit")

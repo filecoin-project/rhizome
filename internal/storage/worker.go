@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -32,9 +33,11 @@ const (
 
 // Operations executes exact provider effects and observes their attributed
 // outcomes. Pull and Refresh may replay the same stable identity and exact
-// request. Prepare verifies the destination and signs without issuing. Submit
-// sends the persisted request unchanged at most once. Observe uses the saved
-// provider status handle, not the chain. Unknown does not prove loss.
+// request. Prepare verifies the destination and signs without issuing; on
+// success it returns a nonempty exact request. Submit sends that persisted
+// request unchanged at most once and on success returns a valid status hash.
+// Observe uses the saved provider status handle, not the chain. Unknown does
+// not prove loss.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
 	Refresh(context.Context, RefreshRequest) (RefreshResult, error)
@@ -269,6 +272,8 @@ func (w *Worker) advanceClaim(drainCtx context.Context, claim ioClaim) {
 		err = w.advanceRefresh(ctx, claim)
 	case "backend":
 		err = w.advanceBackend(ctx, claim)
+	default:
+		assert.That(ctx, false, "claimed storage I/O kind has a worker handler", "operation_id", claim.id)
 	}
 	cancel()
 	if err == nil || errors.Is(err, errLostClaim) || drainCtx.Err() != nil {

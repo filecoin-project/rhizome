@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -185,6 +186,9 @@ func (s *Store) Accept(ctx context.Context, a Acceptance) (Admission, error) {
 			AddNonce: a.AddNonce.Nonce, CreateNonce: createNonce, Binding: a.Binding,
 		}
 		admissionID, err = q.CreateAdmission(ctx, insert)
+		// bindDataset inserted the matching create row or locked the append row in this transaction.
+		assert.That(ctx, !errors.Is(err, pgx.ErrNoRows), "bound dataset satisfies the admission insert predicates",
+			"dataset_ref", datasetRef.String())
 		if err != nil {
 			return err
 		}

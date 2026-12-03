@@ -3,9 +3,9 @@ package txmanager
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -71,23 +71,22 @@ func (s *Store) ResolveCreation(ctx context.Context, id pgtype.UUID, view evm.Vi
 	return inclusion, nil
 }
 
-func readAppendCreation(row *transactions.ReadRequestRow) (*AppendCreation, error) {
+func readAppendCreation(ctx context.Context, row *transactions.ReadRequestRow) *AppendCreation {
 	if row.CallerModule != CallerClient || row.ExpectedDatasetID == nil {
-		return nil, nil
+		return nil
 	}
-	if !row.AppendCreationRequestID.Valid || row.AppendCreationBlock == nil ||
-		!row.AppendCreationHash.Valid || !row.AppendDatasetBound {
-		return nil, fmt.Errorf("%w: append request %s lacks its original creation or dataset binding", ErrInvalid, row.ID.String())
-	}
+	assert.That(ctx, row.AppendCreationRequestID.Valid && row.AppendCreationBlock != nil && row.AppendCreationHash.Valid,
+		"retained append has its original creation request and block", "operation_id", row.ID)
+	assert.That(ctx, row.AppendDatasetBound, "retained append is bound to its client dataset", "operation_id", row.ID)
 	return &AppendCreation{RequestID: row.AppendCreationRequestID,
-		Block: evm.View{BlockHash: common.HexToHash(row.AppendCreationHash.String), BlockNumber: *row.AppendCreationBlock}}, nil
+		Block: evm.View{BlockHash: common.HexToHash(row.AppendCreationHash.String), BlockNumber: *row.AppendCreationBlock}}
 }
 
-func appendBinding(row *transactions.ReadRequestRow) (*evm.AppendBinding, error) {
-	creation, err := readAppendCreation(row)
-	if err != nil || creation == nil {
-		return nil, err
+func appendBinding(ctx context.Context, row *transactions.ReadRequestRow) *evm.AppendBinding {
+	creation := readAppendCreation(ctx, row)
+	if creation == nil {
+		return nil
 	}
 	return &evm.AppendBinding{DatasetID: *row.ExpectedDatasetID, ClientDatasetID: row.AppendClientDatasetID,
-		Payer: common.HexToAddress(row.AppendPayer), Payee: common.HexToAddress(row.AppendPayee), Creation: creation.Block}, nil
+		Payer: common.HexToAddress(row.AppendPayer), Payee: common.HexToAddress(row.AppendPayee), Creation: creation.Block}
 }

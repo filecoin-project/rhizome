@@ -6,6 +6,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
@@ -56,8 +57,10 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	if err != nil {
 		return work, err
 	}
-	if work.confirmed && (int(row.AssignmentCount) != len(work.keys) || len(work.keys) == 0) {
-		return work, errors.New("backend assignment disagrees with its frozen batch")
+	if work.confirmed {
+		assert.That(ctx, len(work.keys) > 0, "confirmed backend batch has frozen entries", "batch_id", id)
+		assert.That(ctx, int(row.AssignmentCount) == len(work.keys), "backend assignment count matches frozen entries",
+			"batch_id", id, "assignment_count", row.AssignmentCount, "entry_count", len(work.keys))
 	}
 	return work, nil
 }
@@ -161,16 +164,15 @@ func (w *Worker) auditBackend(ctx context.Context, c ioClaim, work backendWork) 
 			}
 			return finishIO(ctx, tx, c, watchStatus)
 		})
-	case AuditMismatch:
-		return w.publishBackend(ctx, c, work, Observation{}, true)
 	case AuditDatasetLost:
 		if err := w.store.MarkDatasetLost(ctx, work.dataset); err != nil {
 			return err
 		}
-		return w.publishBackend(ctx, c, work, Observation{}, true)
 	default:
-		return errors.New("invalid backend batch audit result")
+		assert.That(ctx, result == AuditMismatch, "successful backend batch audit returns a recognized result",
+			"batch_id", c.id, "audit_result", result)
 	}
+	return w.publishBackend(ctx, c, work, Observation{}, true)
 }
 
 func completeBackendAudit(ctx context.Context, q *storagesql.Queries, id string, after time.Time) (bool, error) {
@@ -243,9 +245,7 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 	if err != nil {
 		return err
 	}
-	if len(request) == 0 {
-		return errors.New("provider preparation returned no exact request")
-	}
+	assert.That(ctx, len(request) > 0, "successful backend preparation returns an exact request", "batch_id", c.id)
 	var canSubmit bool
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
@@ -264,9 +264,7 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 	if err != nil {
 		return err
 	}
-	if !validHash(hash) {
-		return errors.New("backend submission returned no valid status hash")
-	}
+	assert.That(ctx, validHash(hash), "successful backend submission returns a valid status hash", "batch_id", c.id)
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
 		if err := storagesql.New(tx).SaveBackendStatus(ctx, storagesql.SaveBackendStatusParams{ID: c.id, StatusHash: hash}); err != nil {
 			return err

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
@@ -126,10 +127,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		c.fwss, c.proof, c.issued = call.Fwss, call.CallerModule == CallerProving, call.Issued
 		c.Call = readCall(call)
 		c.branch = call.Branch
-		c.appendBinding, err = appendBinding(&call)
-		if err != nil {
-			return err
-		}
+		c.appendBinding = appendBinding(ctx, &call)
 
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
@@ -258,12 +256,11 @@ func (s *Store) issue(ctx context.Context, c Claim, cancellation bool) error {
 
 func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx) error {
 	hash, err := hexWord(signed.Hash, 64)
-	if err != nil {
-		return err
-	}
-	if len(signed.Raw) == 0 || c.Signed == nil || hash == c.Signed.Hash {
-		return ErrInvalid
-	}
+	assert.That(ctx, err == nil, "signed cancellation hash is a valid hex word", "operation_id", c.ID)
+	assert.That(ctx, len(signed.Raw) > 0 && c.Signed != nil, "cancellation has signed bytes and a retained original attempt",
+		"operation_id", c.ID)
+	assert.That(ctx, hash != c.Signed.Hash, "signed cancellation hash differs from the original attempt",
+		"operation_id", c.ID)
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
 		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.SenderNonce == nil || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
@@ -457,9 +454,7 @@ func (s *Store) wake(ctx context.Context, w lockedWork) error {
 	if s.wakes.Dataset != nil {
 		return s.wakes.Dataset(ctx, w.tx, w.WakeKey)
 	}
-	if w.CallerModule == CallerProving {
-		return fmt.Errorf("%w: missing proof dataset wake", ErrInvalid)
-	}
+	assert.That(ctx, w.CallerModule != CallerProving, "proof dataset wake callback is configured", "operation_id", w.id)
 	return nil
 }
 

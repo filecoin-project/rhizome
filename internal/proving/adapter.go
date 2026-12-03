@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
@@ -290,9 +291,8 @@ func (a *Adapter) preflight(ctx context.Context, kind Kind, e expected, view evm
 // result is positive evidence of obsolescence, not an RPC or simulation error.
 func (a *Adapter) Check(ctx context.Context, action *Action, incarnation clientservice.DatasetIncarnation) (bool, error) {
 	e, call := action.state, action.Call()
-	if call.GasLimit == 0 || call.GasLimit > maxFEVMGas {
-		return false, errors.New("invalid persisted proving gas limit")
-	}
+	assert.That(ctx, call.GasLimit > 0 && call.GasLimit <= maxFEVMGas, "retained proving gas limit is within FEVM bounds",
+		"dataset_id", e.Dataset, "gas_limit", call.GasLimit)
 	view, err := a.latest(ctx)
 	if err != nil {
 		return false, err

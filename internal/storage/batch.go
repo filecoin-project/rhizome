@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -96,13 +97,18 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storagesql.DueBatchDestinationRow, dataset string, creation *Inclusion, ready []storagesql.RecheckBatchCandidatesRow) error {
 	pieces := make([]string, len(ready))
 	sources := make([]string, len(ready))
+	roots := make(map[[32]byte]struct{}, len(ready))
 	for i, candidate := range ready {
 		piece, err := piececid.ParseBinary(candidate.PieceCid)
 		if err != nil {
 			return err
 		}
+		roots[piece.Root()] = struct{}{}
 		pieces[i], sources[i] = piece.String(), candidate.ID
 	}
+	// Planning selects distinct roots; the recheck can only narrow that selection.
+	assert.That(ctx, len(roots) == len(ready), "backend batch candidates have unique commitment roots",
+		"dataset_id", dataset, "candidate_count", len(ready), "root_count", len(roots))
 	id, err := newID(ctx, tx)
 	if err != nil {
 		return err

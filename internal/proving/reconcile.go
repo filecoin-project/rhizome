@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -61,10 +62,12 @@ func (w *Worker) restoreProof(ctx context.Context, id pgtype.UUID, call txmanage
 		return nil, clientservice.DatasetIncarnation{}, err
 	}
 	action, err := RestoreAction(op.Expected, Call{Data: call.Data, Value: call.Value, GasLimit: call.GasLimit})
-	if err == nil && action.Dataset() != op.Incarnation.VerifierDatasetID {
-		return nil, clientservice.DatasetIncarnation{}, errors.New("proof action does not match the retained verifier dataset")
+	if err != nil {
+		return action, op.Incarnation, err
 	}
-	return action, op.Incarnation, err
+	assert.That(ctx, action.Dataset() == op.Incarnation.VerifierDatasetID, "restored proof action targets the retained verifier dataset",
+		"action_dataset_id", action.Dataset(), "retained_dataset_id", op.Incarnation.VerifierDatasetID)
+	return action, op.Incarnation, nil
 }
 
 func (w *Worker) CheckProof(ctx context.Context, id pgtype.UUID, call txmanager.Call) (bool, error) {

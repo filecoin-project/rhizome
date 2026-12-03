@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
@@ -139,10 +140,11 @@ func (a *Worker) advanceClaim(drainCtx context.Context, claim Claim) {
 
 func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	call := &claim.Call
-	if call.ChainID != a.scope.chainID.Int64 || call.Sender != a.scope.sender || call.Target != a.scope.target ||
-		claim.fwss != a.scope.fwss || (claim.proof && a.proof == nil) {
-		return errors.New("durable transaction does not match configured execution scope")
-	}
+	assert.That(ctx, call.ChainID == a.scope.chainID.Int64 && call.Sender == a.scope.sender &&
+		call.Target == a.scope.target && claim.fwss == a.scope.fwss,
+		"claimed transaction matches the configured execution scope", "operation_id", claim.ID)
+	assert.That(ctx, !claim.proof || a.proof != nil, "claimed proof transaction has a configured proof policy",
+		"operation_id", claim.ID)
 
 	if claim.Receipt != nil {
 		canonical, finalized, err := a.chain.RecheckReceiptBlock(ctx, claim.Receipt.BlockNumber, common.HexToHash(claim.Receipt.BlockHash))

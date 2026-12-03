@@ -221,12 +221,8 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
-	creation, err := readAppendCreation(&row)
-	if err != nil {
-		return Request{}, err
-	}
 	req := Request{CallerModule: row.CallerModule, ID: row.ID, Outcome: readOutcome(row),
-		Call: readCall(row), AppendCreation: creation}
+		Call: readCall(row), AppendCreation: readAppendCreation(ctx, &row)}
 	if row.SignedHash.Valid {
 		req.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
 	}

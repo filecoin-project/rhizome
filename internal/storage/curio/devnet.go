@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/signer"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
@@ -143,14 +144,12 @@ func (p *DevnetOperations) pullAuthorization(ctx context.Context, id [16]byte, p
 		return nil, err
 	}
 	createData, err := contractevents.FWSSCreate.Pack(p.payer, clientID, []string(nil), []string(nil), create)
-	if err != nil {
-		return nil, err
-	}
+	assert.That(ctx, err == nil, "FWSS devnet pull create authorization must pack with the checked-in ABI")
 	addData, err := contractevents.FWSSAdd.Pack(nonce, [][]string(nil), [][]string(nil), add)
-	if err != nil {
-		return nil, err
-	}
-	return contractevents.PDPCreateAndAdd.Pack(createData, addData)
+	assert.That(ctx, err == nil, "FWSS devnet pull add authorization must pack with the checked-in ABI")
+	extra, err := contractevents.PDPCreateAndAdd.Pack(createData, addData)
+	assert.That(ctx, err == nil, "PDP devnet pull create-and-add authorization must pack with the checked-in ABI")
+	return extra, nil
 }
 
 func (p *DevnetOperations) Refresh(ctx context.Context, request storage.RefreshRequest) (storage.RefreshResult, error) {

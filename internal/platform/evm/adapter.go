@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/fwsshash"
@@ -105,9 +106,7 @@ const maxFEVMGas = 10_000_000_000
 // EstimateGasLimit simulates the exact verifier call at the same canonical view
 // used to verify authorization and returns the RPC's gas estimate.
 func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value uint256.Int, view View) (uint64, error) {
-	if view.BlockHash == (common.Hash{}) {
-		return 0, errors.New("missing preflight block hash")
-	}
+	assert.That(ctx, view.BlockHash != (common.Hash{}), "gas estimate requires a nonzero preflight block hash")
 
 	call := callArgs{From: a.cfg.Sender, To: a.cfg.Verifier, Value: (*hexutil.Big)(value.Big()), Data: calldata}
 	block := rpc.BlockNumberOrHashWithHash(view.BlockHash, true)
