@@ -182,7 +182,12 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 		if err != nil {
 			return err
 		}
-		return q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: nonce})
+		count, err := q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: nonce})
+		if err != nil {
+			return err
+		}
+		assert.That(ctx, count == 1, "nonce reservation updates its locked request", "operation_id", c.ID, "affected_rows", count)
+		return nil
 	})
 	return nonce, err
 }
@@ -228,8 +233,12 @@ func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue 
 			if !same {
 				return ErrConflict
 			}
-		} else if err := q.SaveSigned(ctx, transactions.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw}); err != nil {
-			return err
+		} else {
+			count, err := q.SaveSigned(ctx, transactions.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+			if err != nil {
+				return err
+			}
+			assert.That(ctx, count == 1, "first signed attempt is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
 		}
 		if issue {
 			return q.MarkAttemptIssued(ctx, transactions.MarkAttemptIssuedParams{ID: w.id, AttemptNumber: 1})
@@ -271,7 +280,12 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
 			return err
 		}
-		return q.SaveCancellation(ctx, transactions.SaveCancellationParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+		count, err := q.SaveCancellation(ctx, transactions.SaveCancellationParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+		if err != nil {
+			return err
+		}
+		assert.That(ctx, count == 1, "signed cancellation is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
+		return nil
 	})
 }
 

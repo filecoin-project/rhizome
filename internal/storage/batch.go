@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -83,6 +84,18 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 		if err != nil || len(ready) == 0 {
 			return err
 		}
+		// Readiness may shrink while we wait for locks. It must not
+		// introduce another source or piece for which we took no lock.
+		locked := 0
+		for _, candidate := range ready {
+			for locked < len(candidates) && candidates[locked].ID != candidate.ID {
+				locked++
+			}
+			assert.That(ctx, locked < len(candidates) && bytes.Equal(candidates[locked].PieceCid, candidate.PieceCid),
+				"rechecked batch is an ordered subset of the locked sources and pieces",
+				"source_id", candidate.ID, "dataset_id", dataset.ID)
+			locked++
+		}
 		if len(ready) < batchLimit && !slices.ContainsFunc(ready, func(candidate storagesql.RecheckBatchCandidatesRow) bool { return candidate.Due }) {
 			return nil
 		}
@@ -136,12 +149,20 @@ func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storage
 	}); err != nil {
 		return err
 	}
-	count, err := q.FreezeBatchEntries(ctx, storagesql.FreezeBatchEntriesParams{BatchID: id, SourceIds: sources})
+	frozen, err := q.FreezeBatchEntries(ctx, storagesql.FreezeBatchEntriesParams{BatchID: id, SourceIds: sources})
 	if err != nil {
 		return err
 	}
-	assert.That(ctx, count == int64(len(sources)), "frozen batch contains every locked source",
-		"batch_id", id, "entry_count", count, "source_count", len(sources))
+	assert.That(ctx, len(frozen) == len(ready), "frozen batch contains every locked source",
+		"batch_id", id, "entry_count", len(frozen), "source_count", len(ready))
+	// RETURNING order is immaterial: Curio's assignment order is encoded
+	// by entry_index and must match the order used to claim the FWSS nonce.
+	for _, entry := range frozen {
+		i := int(entry.EntryIndex)
+		assert.That(ctx, i >= 0 && i < len(ready) && entry.SourceID == ready[i].ID && bytes.Equal(entry.PieceCid, ready[i].PieceCid),
+			"frozen batch preserves the source and piece of each authorization slot",
+			"batch_id", id, "entry_index", i, "source_id", entry.SourceID)
+	}
 	if err := q.SelectDataset(ctx, dataset); err != nil {
 		return err
 	}

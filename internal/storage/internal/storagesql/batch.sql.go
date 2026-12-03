@@ -150,11 +150,12 @@ func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error 
 	return err
 }
 
-const freezeBatchEntries = `-- name: FreezeBatchEntries :execrows
+const freezeBatchEntries = `-- name: FreezeBatchEntries :many
 INSERT INTO storage_batch_entries (batch_id, entry_index, source_id, piece_cid)
 SELECT $1::text::uuid, candidate.entry_index - 1, s.id, s.piece_cid
 FROM unnest($2::text[]) WITH ORDINALITY AS candidate(source, entry_index)
 JOIN storage_staged_sources s ON s.id = candidate.source::uuid
+RETURNING entry_index, source_id::text AS source_id, piece_cid
 `
 
 type FreezeBatchEntriesParams struct {
@@ -162,12 +163,30 @@ type FreezeBatchEntriesParams struct {
 	SourceIds []string
 }
 
-func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntriesParams) (int64, error) {
-	result, err := q.db.Exec(ctx, freezeBatchEntries, arg.BatchID, arg.SourceIds)
+type FreezeBatchEntriesRow struct {
+	EntryIndex int32
+	SourceID   string
+	PieceCid   []byte
+}
+
+func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntriesParams) ([]FreezeBatchEntriesRow, error) {
+	rows, err := q.db.Query(ctx, freezeBatchEntries, arg.BatchID, arg.SourceIds)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []FreezeBatchEntriesRow
+	for rows.Next() {
+		var i FreezeBatchEntriesRow
+		if err := rows.Scan(&i.EntryIndex, &i.SourceID, &i.PieceCid); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockBatchCandidateSources = `-- name: LockBatchCandidateSources :exec

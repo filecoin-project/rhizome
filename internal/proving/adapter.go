@@ -276,7 +276,7 @@ func (a *Adapter) Plan(ctx context.Context, incarnation clientservice.DatasetInc
 		return nil, err
 	}
 
-	challenge, deadline, err := s.chooseTransition(finality, a.cfg.InclusionLead)
+	challenge, deadline, err := s.chooseTransition(ctx, finality, a.cfg.InclusionLead)
 	if err != nil || challenge == 0 {
 		return nil, err
 	}

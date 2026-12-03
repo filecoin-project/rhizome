@@ -51,7 +51,7 @@ func (q *Queries) ApplyReceipt(ctx context.Context, arg ApplyReceiptParams) (int
 	return result.RowsAffected(), nil
 }
 
-const assignSenderNonce = `-- name: AssignSenderNonce :exec
+const assignSenderNonce = `-- name: AssignSenderNonce :execrows
 UPDATE tx_requests SET sender_nonce = $1::numeric WHERE id = $2
 `
 
@@ -60,9 +60,12 @@ type AssignSenderNonceParams struct {
 	ID    pgtype.UUID
 }
 
-func (q *Queries) AssignSenderNonce(ctx context.Context, arg AssignSenderNonceParams) error {
-	_, err := q.db.Exec(ctx, assignSenderNonce, arg.Nonce, arg.ID)
-	return err
+func (q *Queries) AssignSenderNonce(ctx context.Context, arg AssignSenderNonceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, assignSenderNonce, arg.Nonce, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const claimDue = `-- name: ClaimDue :one
@@ -448,7 +451,7 @@ func (q *Queries) RequestSender(ctx context.Context, id pgtype.UUID) (RequestSen
 	return i, err
 }
 
-const saveCancellation = `-- name: SaveCancellation :exec
+const saveCancellation = `-- name: SaveCancellation :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
 SELECT id, 2, chain_id, $1::text, $2::bytea, true
 FROM tx_requests WHERE id = $3
@@ -460,12 +463,15 @@ type SaveCancellationParams struct {
 	ID   pgtype.UUID
 }
 
-func (q *Queries) SaveCancellation(ctx context.Context, arg SaveCancellationParams) error {
-	_, err := q.db.Exec(ctx, saveCancellation, arg.Hash, arg.Raw, arg.ID)
-	return err
+func (q *Queries) SaveCancellation(ctx context.Context, arg SaveCancellationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveCancellation, arg.Hash, arg.Raw, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const saveSigned = `-- name: SaveSigned :exec
+const saveSigned = `-- name: SaveSigned :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
 SELECT id, 1, chain_id, $1::text, $2::bytea FROM tx_requests WHERE id = $3
 `
@@ -476,9 +482,12 @@ type SaveSignedParams struct {
 	ID   pgtype.UUID
 }
 
-func (q *Queries) SaveSigned(ctx context.Context, arg SaveSignedParams) error {
-	_, err := q.db.Exec(ctx, saveSigned, arg.Hash, arg.Raw, arg.ID)
-	return err
+func (q *Queries) SaveSigned(ctx context.Context, arg SaveSignedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveSigned, arg.Hash, arg.Raw, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const signedMatches = `-- name: SignedMatches :one

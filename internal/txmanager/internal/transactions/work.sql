@@ -53,21 +53,21 @@ SELECT claim_at, statement_timestamp()::timestamptz AS now FROM tx_requests
 WHERE receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
 ORDER BY claim_at LIMIT 1;
 
--- name: AssignSenderNonce :exec
+-- name: AssignSenderNonce :execrows
 UPDATE tx_requests SET sender_nonce = sqlc.arg(nonce)::numeric WHERE id = sqlc.arg(id);
 
 -- name: SignedMatches :one
 SELECT (signed_hash = sqlc.arg(hash)::text AND signed_bytes = sqlc.arg(raw)::bytea)::boolean AS matches
 FROM tx_attempts WHERE request_id = sqlc.arg(id) AND attempt_number = 1;
 
--- name: SaveSigned :exec
+-- name: SaveSigned :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
 SELECT id, 1, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea FROM tx_requests WHERE id = sqlc.arg(id);
 
 -- name: CurrentBasis :one
 SELECT branch FROM chain_networks WHERE chain_id = sqlc.arg(chain_id)::bigint;
 
--- name: SaveCancellation :exec
+-- name: SaveCancellation :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
 SELECT id, 2, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea, true
 FROM tx_requests WHERE id = sqlc.arg(id);

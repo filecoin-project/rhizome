@@ -64,8 +64,9 @@ INSERT INTO storage_batches (id, dataset_id, nonce, plan_until)
 VALUES (sqlc.arg(id)::text::uuid, sqlc.arg(dataset_id)::text::uuid, sqlc.arg(nonce)::numeric,
     clock_timestamp() + sqlc.arg(plan_budget_ms)::bigint * interval '1 millisecond');
 
--- name: FreezeBatchEntries :execrows
+-- name: FreezeBatchEntries :many
 INSERT INTO storage_batch_entries (batch_id, entry_index, source_id, piece_cid)
 SELECT sqlc.arg(batch_id)::text::uuid, candidate.entry_index - 1, s.id, s.piece_cid
 FROM unnest(sqlc.arg(source_ids)::text[]) WITH ORDINALITY AS candidate(source, entry_index)
-JOIN storage_staged_sources s ON s.id = candidate.source::uuid;
+JOIN storage_staged_sources s ON s.id = candidate.source::uuid
+RETURNING entry_index, source_id::text AS source_id, piece_cid;

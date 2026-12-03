@@ -188,7 +188,16 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 	}
 	out := make([]contractevents.IPDPTypesProof, len(bindings))
 	for i, b := range bindings {
-		p := groups[b.group].proofs[b.leaf]
+		t := targets[i]
+		assert.That(ctx, b.group >= 0 && b.group < len(groups), "proof slot selects a collected witness group",
+			"slot", i, "piece_id", t.Piece)
+		g := &groups[b.group]
+		// Provider responses were verified in group order. Verify the inverse
+		// mapping before copying them into the verifier's original slots.
+		assert.That(ctx, g.id == t.Piece && b.leaf >= 0 && b.leaf < len(g.proofs) && g.leaves[b.leaf] == t.Leaf,
+			"proof slot selects the verified witness for its exact piece and leaf",
+			"slot", i, "piece_id", t.Piece, "leaf", t.Leaf)
+		p := g.proofs[b.leaf]
 		out[i] = contractevents.IPDPTypesProof{Leaf: p.Leaf, Proof: p.Siblings}
 	}
 	return out, nil

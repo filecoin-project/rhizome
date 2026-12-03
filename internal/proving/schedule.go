@@ -1,8 +1,11 @@
 package proving
 
 import (
+	"context"
 	"errors"
 	"math"
+
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 )
 
 // PDPVerifier.MAX_FINALITY = INACTIVITY_WINDOW / 2, including on fvm-anvil.
@@ -75,7 +78,7 @@ func (s schedule) deadlineAt(epoch uint64) uint64 {
 	return add(epoch, s.Period-1-(epoch-s.Deadline-1)%s.Period)
 }
 
-func (s datasetState) chooseTransition(finality, lead uint64) (challenge, deadline uint64, err error) {
+func (s datasetState) chooseTransition(ctx context.Context, finality, lead uint64) (challenge, deadline uint64, err error) {
 	head := s.view.BlockNumber
 	latest := add(head, lead)
 	if s.end != 0 && latest > s.end {
@@ -121,10 +124,16 @@ func (s datasetState) chooseTransition(finality, lead uint64) (challenge, deadli
 		}
 		return 0, 0, nil
 	}
+	deadline = base
 	if first {
-		return lower, 0, nil
+		deadline = 0
 	}
-	return lower, base, nil
+	// A plan selected with a positive inclusion lead must pass the send
+	// gate on the exact view that produced it. A later view may reject it.
+	valid, checkErr := s.checkTransition(expected{NextChallenge: lower, NextDeadline: deadline}, finality)
+	assert.That(ctx, valid && checkErr == nil, "chosen proving transition passes the send gate on its planning view",
+		"head", head, "challenge", lower, "next_deadline", deadline)
+	return lower, deadline, nil
 }
 
 func (s datasetState) checkTransition(e expected, finality uint64) (bool, error) {

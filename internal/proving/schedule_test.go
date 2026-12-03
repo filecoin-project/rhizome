@@ -22,7 +22,7 @@ func TestChooseTransitionUsesInclusionAndListenerAlignment(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := datasetState{view: evm.View{BlockNumber: tc.head}, schedule: schedule{Activation: tc.activation, Deadline: tc.old, Period: 120, Window: 60}}
-			challenge, next, err := s.chooseTransition(5, 1)
+			challenge, next, err := s.chooseTransition(t.Context(), 5, 1)
 			if err != nil || challenge != tc.challenge || next != tc.next {
 				t.Fatalf("challenge/deadline = %d/%d, %v; want %d/%d", challenge, next, err, tc.challenge, tc.next)
 			}
