@@ -111,7 +111,7 @@ Curio rejects duplicate subpieces in one HTTP addition. MSP submits the client-f
 
 ### Interest application
 
-Apply demand changes under the [piece-locked transaction contract](storage-model.md#interest-application-and-reconciliation). Ordinary confirmation leaves protection unchanged. An applied definitive failure suppresses demand only for that admission; if that failure is orphaned, restore demand under the same locks. Deletion releases only the original entry after the applicable evidence for its exact membership meets the [release gate](storage-model.md#client-piece-deletion).
+Ordinary confirmation leaves protection unchanged. An applicable failure suppresses new demand only for that admission. If a reorg invalidates the failure, demand is visible again from the current outcome and Storage rediscovers it on a [scheduled pass](storage-model.md#interest-application-and-reconciliation). Releasing an exact live membership follows the separate [deletion contract](storage-model.md#client-piece-deletion).
 
 ## Replay behavior
 
@@ -239,7 +239,7 @@ For direct uploads, MSP checks the signed PieceCID at the selected provider, not
 
 ### Mandatory confirmation: retrieval HEAD
 
-Before durable admission, MSP performs HEAD on the selected Upload SP's configured full `/piece/<expected-v2-CID>` retrieval URL. Require HTTP 200 and a valid `Content-Length` that exactly matches the raw size encoded in the signed expected PieceCID. The response must come from the selected SP's direct source endpoint and confirm current access rather than reuse stale cached headers.
+Before durable admission, MSP performs HEAD on the selected Upload SP's direct retrieval URL, currently `/public/<expected-v2-CID>` under the configured provider origin. Require HTTP 200 and a valid `Content-Length` that exactly matches the raw size encoded in the signed expected PieceCID. The response must come from the selected SP's direct source endpoint and confirm current access rather than reuse stale cached headers.
 
 Bound end-to-end time and response-header size, send `Accept-Encoding: identity`, require compatible content encoding, and read only the headers. Timeout, an unattributed response, or a failed response check leaves the source unconfirmed. Use HEAD as the source check; neither reference lookup nor upload/indexing evidence substitutes for it, and there is no implicit fallback to GET or a reference-creating POST.
 

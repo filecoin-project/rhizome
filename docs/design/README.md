@@ -19,7 +19,7 @@ Keep each contract in one canonical document and link to it from consumers. Add 
 
 The standalone [direct tus upload proposal](../proposals/tus-upload-proposal.md) is intended for sharing. Use the [execution and integration contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) for the current system design.
 
-The [greenfield domain and data model review](greenfield-domain-and-data-model.md) records the rationale and relational sketch. Use the owning documents above for the agreed contracts; the installed proof of concept may differ.
+The [greenfield domain and data model review](greenfield-domain-and-data-model.md) records the rationale and relational sketch. Use the owning documents above for the agreed contracts and the [operations guide](../operations.md) for the installed baseline.
 
 ## Remaining work
 
@@ -44,13 +44,13 @@ For each integration decision, record the counterpart, affected workflow, exact 
 
 **Review gate:** every initial workflow has a supported execution and recovery path; unavailable capabilities remain explicit dependencies.
 
-### 3. Make the admission slice implementable
+### 3. Verify admission and recovery
 
 The [admission records](storage-model.md#admission-persistence) and [transaction/API contracts](storage-workflows.md#local-transactions-and-module-apis) cover atomic acceptance and demand, FWSS nonce claims, ordered entries and recoverable execution. Exercise either ordering of client/backend commitments, reverts and forks, cancellation, lost responses and owner loss. Include lost tus Creation and final PATCH responses, completion after grant expiry, refresh/GC races, pull recovery and a first proof using staged data. Reject backend registration below the configured creation depth.
 
 Exercise [deployment routing and replay](execution-and-integrations.md#deployment-routing-verification) and verify that processes sharing a database [agree on its backend binding](storage-model.md#reuse-compatibility).
 
-**Review gate:** another engineer can implement the slice and recover it at every boundary; uncertain integration behavior has executable evidence.
+**Review gate:** the admission slice recovers at every boundary; uncertain integration behavior has executable evidence.
 
 ### 4. Complete storage maintenance and retrieval
 
@@ -64,7 +64,7 @@ Client deletion is required for release; complete its [membership-scoped retenti
 
 Exercise the [proving deployment gates](proving-and-assessment.md#budgets-and-verification-gates) against target deployments. Verify that separate provider assessment and possession monitoring can trigger repair; do not add a per-commitment proof or possession gate.
 
-Exercise the [rail settlement reconciler](funding-and-lifecycle.md#incoming-rail-settlement), then select settlement cadence and payer/asset-scoped funding monitoring. Specify adjustable grace/holds, operator-approved termination with rechecks, and initial run-off behavior. Keep payment shortfall separate from provider failure or deletion.
+Implement the [rail settlement reconciler](funding-and-lifecycle.md#incoming-rail-settlement) and exercise its settlement and recovery scenarios. Select settlement cadence and payer/asset-scoped funding monitoring. Specify adjustable grace/holds, operator-approved termination with rechecks, and initial run-off behavior. Keep payment shortfall separate from provider failure or deletion.
 
 **Review gate:** near-deadline owner loss, partial settlement, and funding recovery during pending termination have unambiguous outcomes.
 

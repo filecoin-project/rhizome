@@ -1,6 +1,6 @@
 # Rhizome architecture
 
-This document describes the MSP service's responsibilities, how its modules cooperate, and what the initial service delivers. See the [storage model](design/storage-model.md), [storage workflows](design/storage-workflows.md), [execution and integrations](design/execution-and-integrations.md), and [funding and lifecycle](design/funding-and-lifecycle.md) for the workflow contracts. The [design index](design/README.md) tracks remaining work and verification gates.
+This document describes the target MSP service's responsibilities, module boundaries, and initial release design. It does not describe the installed service's feature set. See the [storage model](design/storage-model.md), [storage workflows](design/storage-workflows.md), [execution and integrations](design/execution-and-integrations.md), and [funding and lifecycle](design/funding-and-lifecycle.md) for workflow contracts. The [design index](design/README.md) tracks remaining work and verification gates.
 
 ## Product objective
 
@@ -96,9 +96,9 @@ After acceptance, start additional transfers eagerly and proceed with client-fac
 
 Curio must provide [retention protection](design/execution-and-integrations.md#parking-refresh-and-retention) by PieceCID for a direct-upload source and by exact staging reference for a pull. Establish enough remaining retention before acceptance, then refresh source and destination staging as needed during fulfillment and recovery.
 
-Confirm parking with a HEAD to the selected Upload SP's piece URL. Require HTTP 200 and a Content-Length equal to the expected raw size. The check transfers no body, verifies neither content nor future availability, and creates no reference or lease.
+The [parked-source checks](design/execution-and-integrations.md#parked-source-evidence) require direct retrieval HEAD, retention, and witness readiness. HEAD verifies reachability and advertised length, not custody or future availability.
 
-Client-facing and backend AddPieces complete independently. The SDK waits on the returned transaction hash for client-facing inclusion. Storage management trusts [correlated terminal Curio success](design/execution-and-integrations.md#curio-backend-commitments) as evidence of storage and witness availability. Independent [monitoring](#monitoring) verifies those claims; routine fulfillment does not verify every commitment again.
+Client-facing and backend AddPieces complete independently. The SDK waits on the returned transaction hash for client-facing inclusion. Storage management counts [correlated terminal Curio success](design/execution-and-integrations.md#curio-backend-commitments) without a separate possession gate. Each confirmed batch gets a background FWSS nonce audit for its assignment; independent [monitoring](#monitoring) checks possession.
 
 Admission can commit before a transaction hash is available. Wait for the hash outside the acceptance transaction. A disconnect ends that wait; the [hash response and replay contract](design/execution-and-integrations.md#transaction-hash-response-contract) preserves the accepted operation and its status identity.
 
@@ -162,9 +162,9 @@ Scheduling a client-facing removal leaves the piece provable. The [deleting inte
 
 The [removal design](design/storage-model.md#client-piece-deletion) is required for release but remains separate from the admission and initial protection records.
 
-## Client termination and the funding buffer
+## Client termination and run-off
 
-Termination requires operator approval initially and leaves approximately 30 days of buffered funds for existing commitments. Run-off policy determines the duration of proving and protection as MSP continues service or rolls off storage. Retain shared placements for active clients. See the [lifecycle design](design/funding-and-lifecycle.md) for the preceding funding policy.
+Initial termination requires operator approval. The [lifecycle design](design/funding-and-lifecycle.md) leaves funding and run-off policy open, including how long proving and protection continue. Shared placements must remain available for active clients.
 
 ## Monitoring
 
@@ -218,7 +218,7 @@ Persist stable intent before an external effect and retain the evidence the oper
 
 Storage execution records cover placement work, eager transfers, batches with ordered signed payload and client nonce, and exact removal operations. A placement belongs to at most one frozen batch. Preserve the frozen payload once its authorization may have escaped; an alternative authorization requires a new placement, though it may reuse parked bytes. Apply outcomes to the exact memberships they name.
 
-Transaction management coordinates sending-account nonces and retains exact signed bytes and hashes for direct submissions. It also owns [FWSS nonce claims](design/storage-model.md#acceptance-records) by chain, payer, and client nonce; the chain pins the FWSS contract. Curio retains the frozen backend authorization and separately controls its sending-account nonce.
+Transaction management coordinates sending-account nonces and retains exact signed bytes and hashes for direct submissions. It also owns [FWSS nonce claims](design/storage-model.md#acceptance-records) by chain, payer, and client nonce; the chain pins the FWSS contract. Storage management retains the frozen backend authorization and issue evidence. Curio controls its own sending-account nonce.
 
 
 ## Transaction submission and completion
@@ -279,7 +279,7 @@ Admission makes the [planning key](design/storage-model.md#planning-consistency-
 
 ### Agreed external surfaces
 
-Provide a PDP-compatible retrieval redirect and location-resolution API with preferred and alternative direct-download locations. Storage management owns the durable client-piece-to-representation/placement mapping that live retrieval queries.
+The release design calls for a PDP-compatible retrieval redirect and location-resolution API with preferred and alternative direct-download locations. Storage management owns the durable client-piece-to-representation/placement mapping. The [maintenance and retrieval design](design/README.md#4-complete-storage-maintenance-and-retrieval) tracks the remaining location-selection work.
 
 The later public catalogue publishes versioned snapshots of that mapping independently of MSP. Each advertised version must be complete enough for a consumer to reconstruct the current mapping without the MSP database or internal event history. Placement changes trigger asynchronous publication. Publish a replacement before intentionally retiring the last published usable representation; publishing is not the backend commitment confirmation step.
 

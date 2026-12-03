@@ -2,6 +2,8 @@
 
 MSP proves its client-facing datasets. Backend SPs prove their own datasets independently and supply piece witnesses to MSP. This design covers the PostgreSQL work records, proof execution, and witness request assessment.
 
+The current [development prover](../development.md#run-the-local-integration-smoke-test) derives witnesses from whole public test pieces up to 64 KiB. The Curio witness integration, bounded concurrent collection, and deadline budgets below are release design, not verified production behavior.
+
 ## Ownership and inputs
 
 | Owner | Contract |

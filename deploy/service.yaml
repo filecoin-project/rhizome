@@ -1,8 +1,8 @@
 # Admission-to-protection slice. Use a namespace with NetworkPolicy enforcement.
 # Set the same image digest in migrate.yaml. Install the baseline and register
-# backend destinations before rolling out this Deployment (see README.md).
+# backend destinations before rolling out this Deployment (see docs/operations.md).
 # Provision ConfigMap rhizome-config and Secrets rhizome-runtime and rhizome-grant
-# in the workload namespace. See README.md for their keys and configuration.
+# in the workload namespace. See docs/operations.md#kubernetes for keys and configuration.
 # When changing ConfigMap or Secret values, restart the Deployment to reload them.
 # For a schema-only check without a cluster:
 # go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict deploy/migrate.yaml deploy/service.yaml

@@ -178,7 +178,8 @@ Discover accepted work through its durable transaction request and planning key.
 | Required contract preflight or parked-source evidence cannot be established | Do not accept or issue the client transaction |
 | Admission commits, then the process dies or the response is lost | Recover dataset, admission, entries and transaction request; placement planning is already due |
 | A new admission races removal of a shared placement | Serialize acceptance and removal under the same CID/profile key; recheck Client demand before first issue |
-| A reorg restores demand or revises an exact deletion | Revisit restored demand on its scheduled key. Revalidate any deletion separately; a superseded binding cannot release a new membership. |
+| A reorg invalidates an admission failure | Demand is visible from the current outcome; the scheduled planner rediscovers it. |
+| A reorg invalidates deletion evidence or its confidence | Restore full demand and wake the planning key atomically under the [deletion contract](storage-model.md#client-piece-deletion). A superseded binding cannot release a new membership. |
 | Receipt publication is interrupted or data is read during a fork | The correlated result and proof wake commit together; readers never see stale assignments as current. |
 | Transfer response is lost, or owner dies after issuing work | Reconcile the stable operation; retain unknown outcome and fence stale local writes |
 | A parking refresh response is lost or the owner dies | Recover against the same source key and requested deadline; do not assume the refresh took effect |

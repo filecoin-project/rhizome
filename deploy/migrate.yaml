@@ -6,7 +6,7 @@
 # not DDL.
 # Use kubectl in the workload namespace; create a new Job rather than applying
 # over a completed Job. After success, register backend destinations as
-# documented in README.md before rolling out deploy/service.yaml.
+# documented in docs/operations.md#register-backend-destinations before rolling out deploy/service.yaml.
 # Validate with: kubectl create --dry-run=server -f deploy/migrate.yaml
 # job=$(kubectl create -f deploy/migrate.yaml -o name) &&
 #   kubectl wait --for=condition=complete --timeout=4m "$job"
