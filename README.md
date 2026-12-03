@@ -15,6 +15,8 @@ See the [product goals](docs/product-goals.md) for admission rules, release scop
 
 Rhizome is in early development, not ready for production. The current service and local harness exercise admission, initial protection, and small-piece proving. The production Curio upload, retention, pull, and witness integrations are not validated by the Skiff smoke test. Client deletion and incoming settlement are not implemented end to end. See the [design index](docs/design/README.md#remaining-work) for the remaining release gates.
 
+I (Kubuxu) am personally not yet happy with quality of the system in here, but publishing as an outline for the others. If you have ideas on how to improve it, bring it to my attention.
+
 ## Get started
 
 - [Develop and test](docs/development.md) — run the local integration smoke test, Go checks, and binding generation.
