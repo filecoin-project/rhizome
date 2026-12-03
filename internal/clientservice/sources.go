@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/protocol/pdphttp"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
@@ -39,6 +40,8 @@ func (a *service) pieceSource(retrievalURL string) (*pdphttp.PieceSource, error)
 }
 
 func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string) ([]Entry, error) {
+	assert.That(ctx, len(pieces) == len(ids), "verified pieces and upload IDs have matching counts",
+		"piece_count", len(pieces), "upload_id_count", len(ids))
 	if a.cfg.LookupUpload == nil || a.cfg.MinimumRetention <= 0 {
 		return nil, errSourceUnconfirmed
 	}

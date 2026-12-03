@@ -132,7 +132,9 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
 		}
+		assert.That(ctx, !c.issued || c.Signed != nil, "issued claim has its original signed attempt", "operation_id", c.ID)
 		if call.ReplacementHash.Valid {
+			assert.That(ctx, c.proof || c.appendBinding != nil, "replacement belongs to a proof or bound append", "operation_id", c.ID)
 			c.replacement = &SignedTx{Hash: call.ReplacementHash.String, Raw: call.ReplacementBytes}
 		}
 		if call.BlockHash.Valid {

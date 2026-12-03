@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
@@ -163,7 +164,8 @@ func collect(ctx context.Context, source Source, targets []target, pieces map[ui
 	}
 	for i := range groups {
 		g := &groups[i]
-		piece := pieces[g.id]
+		piece, ok := pieces[g.id]
+		assert.That(ctx, ok, "witness group has a parsed challenge piece", "piece_id", g.id)
 		resp, err := source(ctx, g.id, piece, g.leaves)
 		if err != nil {
 			return nil, fmt.Errorf("resolve witnesses for piece %d: %w", g.id, err)

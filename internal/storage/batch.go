@@ -95,6 +95,8 @@ func (w *Worker) freezeOne(ctx context.Context) (bool, error) {
 }
 
 func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storagesql.DueBatchDestinationRow, dataset string, creation *Inclusion, ready []storagesql.RecheckBatchCandidatesRow) error {
+	assert.That(ctx, len(ready) > 0 && len(ready) <= batchLimit, "backend batch size is within its planning bounds",
+		"dataset_id", dataset, "candidate_count", len(ready))
 	pieces := make([]string, len(ready))
 	sources := make([]string, len(ready))
 	roots := make(map[[32]byte]struct{}, len(ready))
