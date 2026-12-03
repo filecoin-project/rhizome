@@ -150,7 +150,7 @@ func (q *Queries) FreezeBatch(ctx context.Context, arg FreezeBatchParams) error 
 	return err
 }
 
-const freezeBatchEntries = `-- name: FreezeBatchEntries :exec
+const freezeBatchEntries = `-- name: FreezeBatchEntries :execrows
 INSERT INTO storage_batch_entries (batch_id, entry_index, source_id, piece_cid)
 SELECT $1::text::uuid, candidate.entry_index - 1, s.id, s.piece_cid
 FROM unnest($2::text[]) WITH ORDINALITY AS candidate(source, entry_index)
@@ -162,9 +162,12 @@ type FreezeBatchEntriesParams struct {
 	SourceIds []string
 }
 
-func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntriesParams) error {
-	_, err := q.db.Exec(ctx, freezeBatchEntries, arg.BatchID, arg.SourceIds)
-	return err
+func (q *Queries) FreezeBatchEntries(ctx context.Context, arg FreezeBatchEntriesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, freezeBatchEntries, arg.BatchID, arg.SourceIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const lockBatchCandidateSources = `-- name: LockBatchCandidateSources :exec

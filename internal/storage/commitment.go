@@ -53,14 +53,21 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 			BlockNumber: row.CreationBlockNumber, DataSetID: row.DatasetID, ClientDataSetID: row.ClientDatasetID,
 			Success: true, Finalized: true},
 	}
-	work.keys, err = s.q.BatchPieceCIDs(ctx, id)
+	entries, err := s.q.BatchEntries(ctx, id)
 	if err != nil {
 		return work, err
 	}
+	assert.That(ctx, len(entries) > 0 && len(entries) <= batchLimit, "retained backend batch size is within its planning bounds",
+		"batch_id", id, "entry_count", len(entries))
 	if work.confirmed {
-		assert.That(ctx, len(work.keys) > 0, "confirmed backend batch has frozen entries", "batch_id", id)
-		assert.That(ctx, int(row.AssignmentCount) == len(work.keys), "backend assignment count matches frozen entries",
-			"batch_id", id, "assignment_count", row.AssignmentCount, "entry_count", len(work.keys))
+		assert.That(ctx, int(row.AssignmentCount) == len(entries), "backend assignment count matches frozen entries",
+			"batch_id", id, "assignment_count", row.AssignmentCount, "entry_count", len(entries))
+	}
+	work.keys = make([][]byte, len(entries))
+	for i, entry := range entries {
+		assert.That(ctx, int(entry.EntryIndex) == i, "frozen backend batch entry indexes are contiguous from zero",
+			"batch_id", id, "entry_index", entry.EntryIndex, "expected_index", i)
+		work.keys[i] = entry.PieceCid
 	}
 	return work, nil
 }

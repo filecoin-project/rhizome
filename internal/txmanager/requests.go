@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
@@ -221,7 +223,7 @@ func (s *Store) GetRequest(ctx context.Context, id pgtype.UUID) (Request, error)
 	if err != nil {
 		return Request{}, err
 	}
-	req := Request{CallerModule: row.CallerModule, ID: row.ID, Outcome: readOutcome(row),
+	req := Request{CallerModule: row.CallerModule, ID: row.ID, Outcome: readOutcome(ctx, row),
 		Call: readCall(row), AppendCreation: readAppendCreation(ctx, &row)}
 	if row.SignedHash.Valid {
 		req.Signed = &SignedTx{Hash: row.SignedHash.String, Raw: row.SignedBytes}
@@ -242,7 +244,12 @@ func readCall(row transactions.ReadRequestRow) Call {
 		GasLimit: row.GasLimit, Data: row.Calldata}
 }
 
-func readOutcome(row transactions.ReadRequestRow) Outcome {
+func readReceiptBlock(ctx context.Context, row *transactions.ReadRequestRow) receiptBlock {
+	assert.That(ctx, row.BlockNumber != nil, "retained receipt has a block number", "operation_id", row.ID)
+	return receiptBlock{BlockHash: row.BlockHash.String, BlockNumber: *row.BlockNumber}
+}
+
+func readOutcome(ctx context.Context, row transactions.ReadRequestRow) Outcome {
 	o := Outcome{Stopped: row.State == "stopped"}
 	if !row.BlockHash.Valid {
 		return o
@@ -253,12 +260,16 @@ func readOutcome(row transactions.ReadRequestRow) Outcome {
 	o.Canceled = row.State == "canceled"
 	var pieces []uint64
 	if row.ReceiptFirstPieceID != nil {
+		assert.That(ctx, row.ExpectedEntryCount > 0, "retained piece assignment has a positive entry count", "operation_id", row.ID)
+		assert.That(ctx, uint64(row.ExpectedEntryCount-1) <= math.MaxUint64-*row.ReceiptFirstPieceID,
+			"retained piece assignment fits in uint64", "operation_id", row.ID, "entry_count", row.ExpectedEntryCount)
 		pieces = make([]uint64, row.ExpectedEntryCount)
 		for i := range pieces {
 			pieces[i] = *row.ReceiptFirstPieceID + uint64(i)
 		}
 	}
-	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash, BlockHash: row.BlockHash.String, BlockNumber: *row.BlockNumber,
+	block := readReceiptBlock(ctx, &row)
+	o.Receipt = &Receipt{TxHash: row.ReceiptTxHash, BlockHash: block.BlockHash, BlockNumber: block.BlockNumber,
 		Success: row.State == "confirmed", DatasetID: row.DatasetID, PieceIDs: pieces}
 	return o
 }

@@ -135,9 +135,12 @@ func (w *Worker) freezeBatch(ctx context.Context, tx pgx.Tx, destination storage
 	}); err != nil {
 		return err
 	}
-	if err := q.FreezeBatchEntries(ctx, storagesql.FreezeBatchEntriesParams{BatchID: id, SourceIds: sources}); err != nil {
+	count, err := q.FreezeBatchEntries(ctx, storagesql.FreezeBatchEntriesParams{BatchID: id, SourceIds: sources})
+	if err != nil {
 		return err
 	}
+	assert.That(ctx, count == int64(len(sources)), "frozen batch contains every locked source",
+		"batch_id", id, "entry_count", count, "source_count", len(sources))
 	if err := q.SelectDataset(ctx, dataset); err != nil {
 		return err
 	}

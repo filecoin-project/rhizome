@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/sender"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -72,6 +73,8 @@ func (l *Locked) Consume(ctx context.Context, owner pgtype.UUID, nonce uint64) e
 	if l.owner != owner {
 		return nil
 	}
+	assert.That(ctx, nonce < math.MaxUint64, "consumed sender nonce leaves room for the next nonce floor",
+		"operation_id", owner, "nonce", nonce)
 	err := l.queries.ConsumeLane(ctx, sender.ConsumeLaneParams{ChainID: l.chainID, Sender: l.sender, Nonce: nonce})
 	if err == nil {
 		l.owner = pgtype.UUID{}

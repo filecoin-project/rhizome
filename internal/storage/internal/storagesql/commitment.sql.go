@@ -78,23 +78,29 @@ func (q *Queries) BatchCanIssue(ctx context.Context, batchID string) (bool, erro
 	return not_exists, err
 }
 
-const batchPieceCIDs = `-- name: BatchPieceCIDs :many
-SELECT piece_cid FROM storage_batch_entries WHERE batch_id = $1::text::uuid ORDER BY entry_index
+const batchEntries = `-- name: BatchEntries :many
+SELECT entry_index, piece_cid FROM storage_batch_entries
+WHERE batch_id = $1::text::uuid ORDER BY entry_index
 `
 
-func (q *Queries) BatchPieceCIDs(ctx context.Context, batchID string) ([][]byte, error) {
-	rows, err := q.db.Query(ctx, batchPieceCIDs, batchID)
+type BatchEntriesRow struct {
+	EntryIndex int32
+	PieceCid   []byte
+}
+
+func (q *Queries) BatchEntries(ctx context.Context, batchID string) ([]BatchEntriesRow, error) {
+	rows, err := q.db.Query(ctx, batchEntries, batchID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items [][]byte
+	var items []BatchEntriesRow
 	for rows.Next() {
-		var piece_cid []byte
-		if err := rows.Scan(&piece_cid); err != nil {
+		var i BatchEntriesRow
+		if err := rows.Scan(&i.EntryIndex, &i.PieceCid); err != nil {
 			return nil, err
 		}
-		items = append(items, piece_cid)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

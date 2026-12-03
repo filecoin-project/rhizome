@@ -12,8 +12,9 @@ SELECT d.provider_id, d.payee, b.nonce, b.prepared,
 FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
 WHERE b.id = sqlc.arg(id)::text::uuid;
 
--- name: BatchPieceCIDs :many
-SELECT piece_cid FROM storage_batch_entries WHERE batch_id = sqlc.arg(batch_id)::text::uuid ORDER BY entry_index;
+-- name: BatchEntries :many
+SELECT entry_index, piece_cid FROM storage_batch_entries
+WHERE batch_id = sqlc.arg(batch_id)::text::uuid ORDER BY entry_index;
 
 -- name: LockBatchTarget :one
 SELECT (d.lost_at IS NULL)::boolean AS applies, d.accepts_additions

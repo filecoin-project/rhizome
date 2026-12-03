@@ -138,7 +138,8 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 			c.replacement = &SignedTx{Hash: call.ReplacementHash.String, Raw: call.ReplacementBytes}
 		}
 		if call.BlockHash.Valid {
-			c.Receipt = &receiptBlock{BlockHash: call.BlockHash.String, BlockNumber: *call.BlockNumber}
+			block := readReceiptBlock(ctx, &call)
+			c.Receipt = &block
 		}
 		return nil
 	})
