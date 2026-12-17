@@ -145,7 +145,6 @@ CREATE TABLE tx_attempts (
     chain_id bigint NOT NULL,
     signed_hash text NOT NULL,
     signed_bytes bytea NOT NULL CHECK (octet_length(signed_bytes) > 0),
-    issued boolean NOT NULL DEFAULT false,
     PRIMARY KEY (request_id, attempt_number),
     UNIQUE (chain_id, signed_hash),
     FOREIGN KEY (request_id, chain_id) REFERENCES tx_requests (id, chain_id)

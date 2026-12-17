@@ -32,10 +32,8 @@ func TestPostgresOrderedMembershipAndRevalidation(t *testing.T) {
 	requireError(t, err, ErrNotFound)
 
 	writerWork, readerWork := writer.transactions, reader.transactions
-	claim := must(writerWork.ClaimDue(ctx, time.Minute))(t)
-	must(writerWork.ReserveNonce(ctx, claim, 4))(t)
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("c", 64), Raw: []byte{1}}
-	requireError(t, writerWork.SaveSigned(ctx, claim, signed), nil)
+	claim := issueAdmission(t, ctx, writer, admitted, 4, signed)
 	block := "0x" + strings.Repeat("d", 64)
 	requireError(t, writerWork.RecordReceipt(ctx, claim, txmanager.Receipt{
 		BlockHash: block, BlockNumber: 101, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{piece - 1, piece, piece + 1},
@@ -100,20 +98,18 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 		}
 		return claim
 	}
-	settle := func(nonce, cid, hash string, result txmanager.Receipt, delay time.Duration) Admission {
+	settle := func(senderNonce uint64, nonce, cid, hash string, result txmanager.Receipt, delay time.Duration) Admission {
 		t.Helper()
 		input := acceptance(upload, nonce, cid)
 		input.AppendCreation = &pin
 		a := must(writer.Accept(ctx, input))(t)
-		claim := claimFor(a)
-		must(tm.ReserveNonce(ctx, claim, 0))(t)
-		requireError(t, tm.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: "0x" + strings.Repeat(hash, 64), Raw: []byte{1}}), nil)
+		claim := issueAdmission(t, ctx, writer, a, senderNonce, txmanager.SignedTx{Hash: "0x" + strings.Repeat(hash, 64), Raw: []byte{1}})
 		requireError(t, tm.RecordReceipt(ctx, claim, result, delay), nil)
 		return a
 	}
 
-	a := settle("101", testPieceA, "a", receipt("1", 1), time.Hour)
-	b := settle("102", testPieceB, "b", receipt("2", 2), 0)
+	a := settle(1, "101", testPieceA, "a", receipt("1", 1), time.Hour)
+	b := settle(2, "102", testPieceB, "b", receipt("2", 2), 0)
 	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, b.DatasetRef))(t)
 	old := must(reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 2))(t)
 	if old.AdmissionID != b.ID {
@@ -142,7 +138,7 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 	}
 
 	// Contradictory locally applicable assignments are retryable, not arbitrary.
-	settle("103", testPieceA, "c", receipt("5", 1), time.Hour)
+	settle(3, "103", testPieceA, "c", receipt("5", 1), time.Hour)
 	_, err = reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 1)
 	requireError(t, err, ErrNotFound)
 }
@@ -160,12 +156,7 @@ func TestPostgresReplacementCreationReusesOnlyVerifierID(t *testing.T) {
 		BlockNumber: 2}, time.Hour), nil)
 
 	replacement := must(writer.Accept(ctx, withCreate(acceptance(upload, "72", testPieceB), uint256.FromUint64(55))))(t)
-	claim = must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	if claim.ID != replacement.ID {
-		t.Fatalf("claimed %s, expected replacement %s", claim.ID, replacement.ID)
-	}
-	must(writer.transactions.ReserveNonce(ctx, claim, 1))(t)
-	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: "0x" + strings.Repeat("5", 64), Raw: []byte{1}}), nil)
+	claim = issueAdmission(t, ctx, writer, replacement, 1, txmanager.SignedTx{Hash: "0x" + strings.Repeat("5", 64), Raw: []byte{1}})
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: "0x" + strings.Repeat("6", 64),
 		BlockNumber: 2, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{0}}, time.Hour), nil)
 	if replacement.DatasetRef == original.DatasetRef {
@@ -200,10 +191,8 @@ func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 		}
 		return claim
 	}
-	claim := claimFor(appended)
-	must(tm.ReserveNonce(ctx, claim, 1))(t)
 	hash := "0x" + strings.Repeat("a", 64)
-	requireError(t, tm.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	claim := issueAdmission(t, ctx, writer, appended, 1, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	appendResult := txmanager.Receipt{TxHash: hash, BlockHash: "0x" + strings.Repeat("b", 64),
 		BlockNumber: 8, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{1}}
 	requireError(t, tm.RecordReceipt(ctx, claim, appendResult, time.Hour), nil)

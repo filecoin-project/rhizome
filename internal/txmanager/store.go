@@ -26,7 +26,7 @@ var (
 	ErrNotFound  = errors.New("txmanager: no claimable transaction")
 	ErrConflict  = errors.New("txmanager: conflicting transaction evidence")
 	ErrLostClaim = errors.New("txmanager: work claim expired or superseded")
-	ErrStopped   = errors.New("txmanager: request stopped before signing")
+	ErrStopped   = errors.New("txmanager: request stopped before issue")
 	ErrInvalid   = errors.New("txmanager: invalid input or transition")
 )
 
@@ -74,7 +74,6 @@ type Claim struct {
 	Receipt       *receiptBlock
 	fwss          string
 	proof         bool
-	issued        bool
 	replacement   *SignedTx
 	requestID     pgtype.UUID
 	branch        int64
@@ -124,7 +123,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 			return err
 		}
 		c.ID = row.ID.String()
-		c.fwss, c.proof, c.issued = call.Fwss, call.CallerModule == CallerProving, call.Issued
+		c.fwss, c.proof = call.Fwss, call.CallerModule == CallerProving
 		c.Call = readCall(call)
 		c.branch = call.Branch
 		c.appendBinding = appendBinding(ctx, &call)
@@ -132,7 +131,6 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 		if call.SignedHash.Valid {
 			c.Signed = &SignedTx{Hash: call.SignedHash.String, Raw: call.SignedBytes}
 		}
-		assert.That(ctx, !c.issued || c.Signed != nil, "issued claim has its original signed attempt", "operation_id", c.ID)
 		if call.ReplacementHash.Valid {
 			assert.That(ctx, c.proof || c.appendBinding != nil, "replacement belongs to a proof or bound append", "operation_id", c.ID)
 			c.replacement = &SignedTx{Hash: call.ReplacementHash.String, Raw: call.ReplacementBytes}
@@ -192,17 +190,9 @@ func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (ui
 	return nonce, err
 }
 
-// SaveSigned persists the first signed bytes and hash before external submission.
-// It is idempotent for the same bytes and never overwrites them.
-func (s *Store) SaveSigned(ctx context.Context, c Claim, signed SignedTx) error {
-	return s.saveSigned(ctx, c, signed, false)
-}
-
+// issueFirst commits the exact bytes before broadcast. Once the attempt exists,
+// recovery must assume it may have escaped, even if the worker died before RPC.
 func (s *Store) issueFirst(ctx context.Context, c Claim, signed SignedTx) error {
-	return s.saveSigned(ctx, c, signed, true)
-}
-
-func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue bool) error {
 	hash, err := hexWord(signed.Hash, 64)
 	if err != nil {
 		return err
@@ -210,59 +200,33 @@ func (s *Store) saveSigned(ctx context.Context, c Claim, signed SignedTx, issue 
 	if len(signed.Raw) == 0 {
 		return fmt.Errorf("%w: empty signed transaction", ErrInvalid)
 	}
-
-	basis := noBranchLock
-	if issue {
-		basis = shareBranch
-	}
-	return s.withClaimLocks(ctx, c, issue, basis, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce == nil || w.ReceiptBlockHash.Valid || w.HasCancellation ||
-			(!issue && w.CallerModule == CallerProving) {
+	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
+		if w.SenderNonce == nil || w.ReceiptBlockHash.Valid || w.HasCancellation {
 			return ErrInvalid
-		}
-		if issue {
-			if err := checkSenderPrefix(ctx, q, c); err != nil {
-				return err
-			}
 		}
 		if w.Signed {
-			same, err := q.SignedMatches(ctx, transactions.SignedMatchesParams{ID: w.id, Hash: hash, Raw: signed.Raw})
-			if err != nil {
-				return err
-			}
-			if !same {
-				return ErrConflict
-			}
-		} else {
-			count, err := q.SaveSigned(ctx, transactions.SaveSignedParams{ID: w.id, Hash: hash, Raw: signed.Raw})
-			if err != nil {
-				return err
-			}
-			assert.That(ctx, count == 1, "first signed attempt is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
-		}
-		if issue {
-			return q.MarkAttemptIssued(ctx, transactions.MarkAttemptIssuedParams{ID: w.id, AttemptNumber: 1})
-		}
-		return nil
-	})
-}
-
-// issue fences each broadcast against ownership, the captured branch and any
-// older sender effects. The issued bit means it may have escaped, not that RPC
-// accepted it. Do not retain an executable fence across external calls.
-func (s *Store) issue(ctx context.Context, c Claim, cancellation bool) error {
-	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce == nil || !w.Signed || w.ReceiptBlockHash.Valid || w.HasCancellation != cancellation {
-			return ErrInvalid
+			return ErrConflict
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
 			return err
 		}
-		attempt := int32(1)
-		if cancellation {
-			attempt = 2
+		count, err := q.InsertOriginal(ctx, transactions.InsertOriginalParams{ID: w.id, Hash: hash, Raw: signed.Raw})
+		if err != nil {
+			return err
 		}
-		return q.MarkAttemptIssued(ctx, transactions.MarkAttemptIssuedParams{ID: w.id, AttemptNumber: attempt})
+		assert.That(ctx, count == 1, "first signed attempt is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
+		return nil
+	})
+}
+
+// A fork can reopen a lower nonce after reservation. Check before signing
+// or rebroadcasting; a new signature still needs its own commit-time fence.
+func (s *Store) fenceAssignedNonce(ctx context.Context, c Claim) error {
+	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
+		if w.SenderNonce == nil || w.ReceiptBlockHash.Valid || w.Signed != (c.Signed != nil) || w.HasCancellation != (c.replacement != nil) {
+			return ErrInvalid
+		}
+		return checkSenderPrefix(ctx, q, c)
 	})
 }
 
@@ -274,7 +238,7 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 	assert.That(ctx, hash != c.Signed.Hash, "signed cancellation hash differs from the original attempt",
 		"operation_id", c.ID)
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.SenderNonce == nil || !w.Issued || w.HasCancellation || w.ReceiptBlockHash.Valid {
+		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.SenderNonce == nil || !w.Signed || w.HasCancellation || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
@@ -291,7 +255,7 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 
 func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.Issued || w.ReceiptBlockHash.Valid {
+		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.Signed || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
 		// The lane permits no newer assignment until its holder is consumed or
@@ -324,13 +288,13 @@ func (s *Store) Renew(ctx context.Context, c Claim, lease time.Duration) error {
 		return fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
 
-	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
+	return s.withClaimLocks(ctx, c, false, noBranchLock, func(q *transactions.Queries, w lockedWork) error {
 		return q.Renew(ctx, transactions.RenewParams{ID: w.id, LeaseUs: lease.Microseconds()})
 	})
 }
 
 func (s *Store) Retry(ctx context.Context, c Claim, delay time.Duration) error {
-	return s.withClaim(ctx, c, false, func(q *transactions.Queries, w lockedWork) error {
+	return s.withClaimLocks(ctx, c, false, noBranchLock, func(q *transactions.Queries, w lockedWork) error {
 		return q.Finish(ctx, transactions.FinishParams{ID: w.id, DelayUs: delay.Microseconds()})
 	})
 }
@@ -370,7 +334,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			state = "confirmed"
 		}
 		if w.CallerModule == CallerProving || attempt == 2 {
-			if !w.Issued || receipt.DatasetID != nil || len(receipt.PieceIDs) != 0 {
+			if receipt.DatasetID != nil || len(receipt.PieceIDs) != 0 {
 				return fmt.Errorf("%w: receipt is not an outcome of an issued proof or cancellation", ErrInvalid)
 			}
 		} else if receipt.Success {
@@ -388,12 +352,6 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		var firstPiece *uint64
 		if len(receipt.PieceIDs) != 0 {
 			firstPiece = &receipt.PieceIDs[0]
-		}
-		if !w.Issued {
-			// A correlated canonical receipt is itself proof of issue.
-			if err := q.MarkAttemptIssued(ctx, transactions.MarkAttemptIssuedParams{ID: w.id, AttemptNumber: attempt}); err != nil {
-				return err
-			}
 		}
 		if err := w.lane.Consume(ctx, w.id, *w.SenderNonce); err != nil {
 			return err
@@ -473,10 +431,6 @@ func (s *Store) wake(ctx context.Context, w lockedWork) error {
 	}
 	assert.That(ctx, w.CallerModule != CallerProving, "proof dataset wake callback is configured", "operation_id", w.id)
 	return nil
-}
-
-func (s *Store) withClaim(ctx context.Context, c Claim, sender bool, apply func(*transactions.Queries, lockedWork) error) error {
-	return s.withClaimLocks(ctx, c, sender, noBranchLock, apply)
 }
 
 func (s *Store) withClaimLocks(ctx context.Context, c Claim, sender bool, basis branchLock, apply func(*transactions.Queries, lockedWork) error) error {

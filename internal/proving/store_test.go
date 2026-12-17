@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math/big"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
@@ -93,9 +95,9 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 		[]byte("new challenge"), true, call); err != nil {
 		t.Fatal(err)
 	}
-	claim, err := requests.ClaimDue(ctx, time.Minute)
-	if err != nil || !bytes.Equal(claim.Call.Data, call.Data) || claim.Call.Value != call.Value || claim.Call.GasLimit != call.GasLimit {
-		t.Fatalf("approved action did not retain the exact executable request: %+v, %v", claim, err)
+	claim, receipt := issueProofFixture(t, ctx, pools[1], requests, cfg, 41)
+	if !bytes.Equal(claim.Call.Data, call.Data) || claim.Call.Value != call.Value || claim.Call.GasLimit != call.GasLimit {
+		t.Fatalf("approved action did not retain the exact executable request: %+v", claim)
 	}
 	var actionID pgtype.UUID
 	if err := actionID.Scan(claim.ID); err != nil {
@@ -109,7 +111,6 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	// Publish a real receipt while a dataset worker is leased and another
 	// transaction holds the Client dataset lock. The publish must not need
 	// that lock, and the pending wake must survive the worker's finish.
-	receipt := issueProofFixture(t, ctx, pools[1], requests, claim, actionID, 41)
 	requireProofError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
 		return WakeDataset(ctx, tx, takeover.datasetID)
 	}))
@@ -162,11 +163,9 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	}
 	include := func(n uint64) (pgtype.UUID, txmanager.Receipt) {
 		t.Helper()
-		claim, err := requests.ClaimDue(ctx, time.Minute)
-		requireProofError(t, err)
+		claim, receipt := issueProofFixture(t, ctx, pool, requests, cfg, n)
 		var id pgtype.UUID
 		requireProofError(t, id.Scan(claim.ID))
-		receipt := issueProofFixture(t, ctx, pool, requests, claim, id, n)
 		requireProofError(t, requests.RecordReceipt(ctx, claim, receipt, time.Hour))
 		return id, receipt
 	}
@@ -429,18 +428,71 @@ type proofClientFixture struct {
 	receipt              txmanager.Receipt
 }
 
-// Reserve the nonce normally and seed the possibly-issued attempt without
-// running the external sender. All outcome publication uses Txmanager.
-func issueProofFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,
-	claim txmanager.Claim, id pgtype.UUID, block uint64) txmanager.Receipt {
+// Supply chain responses only. The transaction worker must persist and send
+// the attempt before the proof test publishes its outcome.
+type proofIssueChain struct {
+	*evm.Adapter
+	signed evm.Signed
+	nonce  uint64
+	cancel bool
+	sent   bool
+}
+
+func (c *proofIssueChain) SenderNonce(context.Context) (uint64, error) { return 1, nil }
+
+func (c *proofIssueChain) Sign(_ context.Context, nonce uint64, _ []byte, _ uint256.Int, _ uint64) (evm.Signed, error) {
+	c.nonce = nonce
+	return c.signed, nil
+}
+
+func (c *proofIssueChain) SignReplacement(context.Context, evm.Signed, []byte, uint64) (evm.Signed, error) {
+	return c.signed, nil
+}
+
+func (c *proofIssueChain) Broadcast(_ context.Context, attempt evm.Signed) error {
+	c.sent = attempt.Hash == c.signed.Hash && bytes.Equal(attempt.Raw, c.signed.Raw)
+	return nil
+}
+
+func (c *proofIssueChain) CheckProof(context.Context, pgtype.UUID, txmanager.Call) (bool, error) {
+	return !c.cancel, nil
+}
+
+func (c *proofIssueChain) ProofReceipt(context.Context, pgtype.UUID, txmanager.Call, common.Hash, bool) (*evm.Inclusion, error) {
+	return nil, nil
+}
+
+func (c *proofIssueChain) ProofCancellation(context.Context, pgtype.UUID, txmanager.Call) ([]byte, uint64, error) {
+	return []byte{3}, 100_000, nil
+}
+
+func (c *proofIssueChain) issue(t *testing.T, ctx context.Context, requests *txmanager.Store, cfg evm.Config) {
 	t.Helper()
-	_, err := requests.ReserveNonce(ctx, claim, 1)
+	obs, _, err := telemetry.New(ctx, slog.Default(), false)
 	requireProofError(t, err)
-	hash := common.BigToHash(uintArg(block)).Hex()
-	_, err = pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
-		VALUES ($1, 1, $2, $3, '\x01', true)`, id, claim.Call.ChainID, hash)
+	worker := txmanager.New(requests, c, cfg, obs, slog.Default(), c)
+	requireProofError(t, worker.ReconcileOne(ctx, ctx))
+	if !c.sent {
+		t.Fatalf("worker did not broadcast %s", c.signed.Hash)
+	}
+}
+
+func issueProofFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,
+	cfg evm.Config, block uint64) (txmanager.Claim, txmanager.Receipt) {
+	t.Helper()
+	hash := common.BigToHash(uintArg(block))
+	chain := &proofIssueChain{signed: evm.Signed{Hash: hash, Raw: hash[:]}}
+	chain.issue(t, ctx, requests, cfg)
+	request, err := requests.RequestByHash(ctx, cfg.ChainID, hash.Hex())
 	requireProofError(t, err)
-	return txmanager.Receipt{TxHash: hash, BlockHash: hash, BlockNumber: block, Success: true}
+	forceProofRequestDue(t, ctx, pool, request.ID)
+	claim, err := requests.ClaimDue(ctx, time.Minute)
+	requireProofError(t, err)
+	if claim.ID != request.ID.String() || claim.SenderNonce == nil || *claim.SenderNonce != chain.nonce ||
+		claim.Signed == nil || claim.Signed.Hash != hash.Hex() || !bytes.Equal(claim.Signed.Raw, chain.signed.Raw) {
+		t.Fatalf("lost issued attempt %s: %+v", hash, claim)
+	}
+	return claim, txmanager.Receipt{TxHash: hash.Hex(), BlockHash: hash.Hex(), BlockNumber: block, Success: true}
 }
 
 func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,
@@ -482,14 +534,10 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 		}
 		return requests.EnqueueClient(ctx, tx, f.requestID, f.datasetID, call, fwss, 1, nil, nil)
 	}))
-	claim, err := requests.ClaimDue(ctx, time.Minute)
-	requireProofError(t, err)
+	claim, _ := issueProofFixture(t, ctx, pool, requests, cfg, 31)
 	if claim.ID != f.requestID.String() {
 		t.Fatalf("claimed %s, expected creation %s", claim.ID, f.requestID)
 	}
-	_, err = requests.ReserveNonce(ctx, claim, 1)
-	requireProofError(t, err)
-	requireProofError(t, requests.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: common.BigToHash(uintArg(31)).Hex(), Raw: []byte{1}}))
 	f.receipt = txmanager.Receipt{BlockHash: common.BigToHash(uintArg(100)).Hex(), BlockNumber: 8,
 		Success: true, DatasetID: &verifierDatasetID, PieceIDs: []uint64{1}}
 	requireProofError(t, requests.RecordReceipt(ctx, claim, f.receipt, time.Hour))

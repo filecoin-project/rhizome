@@ -59,7 +59,7 @@ For example, Curio recognizes the [presence of `withIPFSIndexing`](https://githu
 | `proof_actions` (Proving) | PK action ID; Client dataset and exact creation, challenge or transition preconditions. Read unresolved or reopened actions through their transaction requests. |
 | `sender_lanes` (submission) | PK `(chain_id, sender)`; durable reservation and nonce floor. Use an exclusive configured sender per client chain initially. Bound the outstanding ordinary prefix; a reopened lower nonce blocks incompatible issue. |
 | `tx_requests` (submission) | Stable request ID; exact chain, sender, call, nonce, current outcome and leased schedule. The request owns the expected entry count and append target, and pins the original creation block and hash. On inclusion, store the resulting verifier dataset and first piece ID. |
-| `tx_attempts` (submission) | PK `(request_id, attempt_number)`, unique `(chain_id, signed_hash)`; exact signed bytes, purpose, possibly-issued marker. First hash stays the SDK status alias. Keep issued variants resolvable; a confirmed cancellation is not success of the original action. |
+| `tx_attempts` (submission) | PK `(request_id, attempt_number)`, unique `(chain_id, signed_hash)`; exact signed bytes for the original or cancellation. Treat every saved attempt as possibly broadcast. The first hash stays the SDK status alias. Reconcile both hashes after cancellation, but rebroadcast only the cancellation. Its confirmation does not mean the original action succeeded. |
 
 The [outcome contract](execution-and-integrations.md#transaction-outcome-publication) owns applicability. Historical bindings belong to the exact operations that depend on them, not an outcome mirror.
 

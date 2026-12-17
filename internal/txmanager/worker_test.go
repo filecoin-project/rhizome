@@ -182,58 +182,103 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 		}
 	}
 
-	drainA, stopA := context.WithCancel(ctx)
-	defer stopA()
-	var mined *evm.Inclusion
-	var generationA int64
-	chain := &takeoverChain{
-		t: t, want: []string{"sender nonce", "sign", "broadcast"}, nonce: nonce,
-		sign: func(assigned uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
-			assertCall("sign", data, value)
-			if assigned != nonce || gas != input.Call.GasLimit {
-				t.Fatalf("sign nonce=%d gas=%d, want nonce=%d gas=%d", assigned, gas, nonce, input.Call.GasLimit)
-			}
-			return signed
-		},
-		broadcast: func(ctx context.Context, raw []byte) error {
-			generationA = assertSaved(ctx)
-			if !bytes.Equal(raw, signed.Raw) {
-				t.Fatalf("broadcast bytes = %x, want %x", raw, signed.Raw)
-			}
-			mined = &inclusion
-			stopA() // The chain accepted the bytes, but A cannot reschedule the claim.
-			return errors.New("broadcast response lost")
-		},
-		receipt: func(ctx context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
-			assertCall("takeover receipt", data, value)
-			if hash != signed.Hash || mined == nil {
-				t.Fatalf("takeover receipt lookup for %s (chain recorded inclusion=%t), want %s", hash, mined != nil, signed.Hash)
-			}
-			if generationB := assertSaved(ctx); generationB <= generationA {
-				t.Fatalf("takeover generation = %d, want newer than %d", generationB, generationA)
-			}
-			return mined
-		},
+	expire := func() {
+		t.Helper()
+		expired := must(pools[1].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
+			WHERE id = $1::text::uuid AND lease_until IS NOT NULL`, admission.ID))(t)
+		if expired.RowsAffected() != 1 {
+			t.Fatalf("worker did not leave its lease on admission %s", admission.ID)
+		}
 	}
-
+	chain := &takeoverChain{t: t, nonce: nonce}
 	a := txmanager.New(workOne, chain, scope, obs, logger, nil)
 	b := txmanager.New(workTwo, chain, scope, obs, logger, nil)
-	if err := a.ReconcileOne(ctx, drainA); err != nil {
-		t.Fatalf("worker A reconcile: %v", err)
-	}
-	chain.requireDone()
-
-	expired := must(pools[0].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
-		WHERE id = $1::text::uuid AND generation = $2 AND lease_until IS NOT NULL`, admission.ID, generationA))(t)
-	if expired.RowsAffected() != 1 {
-		t.Fatalf("worker A did not leave its lease on admission %s (generation %d)", admission.ID, generationA)
+	pass := func(worker *txmanager.Worker, drain context.Context, calls ...string) {
+		t.Helper()
+		chain.want = calls
+		requireError(t, worker.ReconcileOne(ctx, drain), nil)
+		chain.requireDone()
 	}
 
-	chain.want = []string{"receipt"}
-	if err := b.ReconcileOne(ctx, ctx); err != nil {
-		t.Fatalf("worker B reconcile: %v", err)
+	// B takes over the live reservation while A is still signing. A's
+	// signature must neither acquire the response alias nor reach the wire.
+	var takeover txmanager.Claim
+	chain.sign = func(assigned uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
+		if assigned != nonce {
+			t.Fatalf("initial signer used nonce %d, want %d", assigned, nonce)
+		}
+		expire()
+		takeover = must(workTwo.ClaimDue(ctx, time.Minute))(t)
+		return evm.Signed{Hash: common.HexToHash("0xdead"), Raw: []byte{0xde, 0xad}}
 	}
-	chain.requireDone()
+	pass(a, ctx, "sender nonce", "sign")
+	if takeover.ID != admission.ID || takeover.SenderNonce == nil || *takeover.SenderNonce != nonce ||
+		takeover.Signed != nil || must(two.FirstHash(ctx, admission.ID))(t) != "" {
+		t.Fatalf("stale signer changed the reservation or published an attempt: %+v", takeover)
+	}
+	requireError(t, workTwo.Retry(ctx, takeover, 0), nil)
+
+	// A fresh worker signs without observing another nonce. Stop at the
+	// transport boundary: the attempt is committed, but no RPC was delivered.
+	chain.sign = func(assigned uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
+		assertCall("sign", data, value)
+		if assigned != nonce || gas != input.Call.GasLimit {
+			t.Fatalf("sign nonce=%d gas=%d, want nonce=%d gas=%d", assigned, gas, nonce, input.Call.GasLimit)
+		}
+		return signed
+	}
+	var generation int64
+	beforeRPC, stop := context.WithCancel(ctx)
+	defer stop()
+	chain.broadcast = func(sendCtx context.Context, raw []byte) error {
+		generation = assertSaved(sendCtx)
+		if !bytes.Equal(raw, signed.Raw) {
+			t.Fatalf("first attempt = %x, want %x", raw, signed.Raw)
+		}
+		stop()
+		return sendCtx.Err()
+	}
+	pass(a, beforeRPC, "sign", "broadcast")
+	expire()
+
+	// A receipt miss cannot authorize a resend after another owner takes over.
+	chain.receipt = func(_ context.Context, hash common.Hash, _ []byte, _ uint256.Int) *evm.Inclusion {
+		if hash != signed.Hash {
+			t.Fatalf("receipt lookup for %s, want %s", hash, signed.Hash)
+		}
+		expire()
+		takeover = must(workTwo.ClaimDue(ctx, time.Minute))(t)
+		return nil
+	}
+	pass(a, ctx, "receipt")
+	requireError(t, workTwo.Retry(ctx, takeover, 0), nil)
+
+	var mined *evm.Inclusion
+	chain.receipt = func(ctx context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
+		assertCall("takeover receipt", data, value)
+		if hash != signed.Hash {
+			t.Fatalf("takeover receipt lookup for %s, want %s", hash, signed.Hash)
+		}
+		next := assertSaved(ctx)
+		if next <= generation {
+			t.Fatalf("takeover generation = %d, want newer than %d", next, generation)
+		}
+		generation = next
+		return mined
+	}
+	drain, loseResponse := context.WithCancel(ctx)
+	defer loseResponse()
+	chain.broadcast = func(_ context.Context, raw []byte) error {
+		if !bytes.Equal(raw, signed.Raw) {
+			t.Fatalf("rebroadcast bytes = %x, want %x", raw, signed.Raw)
+		}
+		mined = &inclusion
+		loseResponse()
+		return errors.New("broadcast response lost")
+	}
+	pass(b, drain, "receipt", "broadcast")
+	expire()
+	pass(a, ctx, "receipt")
 
 	status := must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 	wantIDs := inclusion.PieceIDs
@@ -383,7 +428,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		t.Fatalf("unexpected next request or nonce: %s, %d", next.ID, assigned)
 	}
 	laterSigned := txmanager.SignedTx{Hash: common.HexToHash("0x82").Hex(), Raw: []byte{0xab}}
-	requireError(t, initialWork.SaveSigned(ctx, next, laterSigned), nil)
+	next = issueReserved(t, ctx, pools[0], initialWork, next, nonce+1, laterSigned)
 	laterBlock := common.HexToHash("0x102")
 	requireError(t, initialWork.RecordReceipt(ctx, next, txmanager.Receipt{TxHash: laterSigned.Hash,
 		BlockHash: laterBlock.Hex(), BlockNumber: 102}, 0), nil)
@@ -519,7 +564,7 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	transactions := newTxStore(pool)
 	admissions := admissionsForTest(pool, transactions)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, admissions, transactions, uploads, 21)
+	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21)
 	input := target.acceptance(uploads, 81)
 	saved := must(admissions.Accept(ctx, input))(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -596,7 +641,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	requests := newTxStore(pool)
 	admissions := admissionsForTest(pool, requests)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, admissions, requests, uploads, 21)
+	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21)
 	input := target.acceptance(uploads, 91)
 	old := must(admissions.Accept(ctx, input))(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -606,6 +651,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	original := evm.Signed{Hash: common.HexToHash("0x1111"), Raw: []byte{1}}
 	cancellation := evm.Signed{Hash: common.HexToHash("0x2222"), Raw: []byte{2}}
 	routeValid, cancellationMined := false, false
+	var takeover txmanager.Claim
 	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 42}}
 	chain.checkAppend = func(evm.AppendBinding) bool { return routeValid }
 	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
@@ -636,18 +682,6 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 		}
 		return cancellation
 	}
-	chain.receipt = func(_ context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
-		if hash == original.Hash {
-			return nil
-		}
-		if hash != cancellation.Hash || !bytes.Equal(data, evm.AppendCancellationData(*input.DatasetID)) || value != (uint256.Int{}) {
-			t.Fatal("receipt did not poll either retained transaction")
-		}
-		if !cancellationMined {
-			return nil
-		}
-		return &evm.Inclusion{BlockNumber: 10, BlockHash: common.HexToHash("0x9"), Success: true}
-	}
 	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
 	pass := func(want ...string) {
 		t.Helper()
@@ -661,6 +695,24 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	accepted := must(admissions.Accept(ctx, target.acceptance(uploads, 92)))(t)
 	routeValid = true
 	pass("append route", "sender nonce", "sign", "append route", "broadcast")
+	chain.receipt = func(_ context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
+		if hash == original.Hash {
+			return nil
+		}
+		if hash != cancellation.Hash || !bytes.Equal(data, evm.AppendCancellationData(*input.DatasetID)) || value != (uint256.Int{}) {
+			t.Fatal("receipt did not poll either retained transaction")
+		}
+		if !cancellationMined {
+			if takeover.ID == "" {
+				_, err := pool.Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
+					WHERE id = $1::text::uuid`, accepted.ID)
+				requireError(t, err, nil)
+				takeover = must(requests.ClaimDue(ctx, time.Minute))(t)
+			}
+			return nil
+		}
+		return &evm.Inclusion{BlockNumber: 10, BlockHash: common.HexToHash("0x9"), Success: true}
+	}
 
 	due := func() {
 		t.Helper()
@@ -671,6 +723,14 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	routeValid = false
 	due()
 	pass("receipt", "append route", "append cancellation", "replace", "broadcast")
+
+	// Lose ownership during the second lookup. Only the next worker can
+	// resend, and it must check both attempts before sending the cancellation.
+	due()
+	pass("receipt", "receipt")
+	requireError(t, requests.Retry(ctx, takeover, 0), nil)
+	worker = txmanager.New(requests, chain, cfg, obs, logger, nil)
+	pass("receipt", "receipt", "broadcast")
 	cancellationMined = true
 	due()
 	pass("receipt", "receipt")

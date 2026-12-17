@@ -123,6 +123,9 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 			return errors.New("broadcast response lost")
 		},
 	}, replace: func(raw, data []byte, gas uint64) evm.Signed {
+		if !slices.Equal(fixture.lookups, []common.Hash{original.Hash}) {
+			t.Fatalf("signed cancellation before reconciling the original: %v", fixture.lookups)
+		}
 		if !bytes.Equal(raw, original.Raw) || !bytes.Equal(data, []byte{5, 6, 7, 8}) || gas != 105_000 {
 			t.Fatalf("replacement did not use the saved transaction and inert call: %x %x %d", raw, data, gas)
 		}
@@ -159,6 +162,14 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	due()
 	pass(takeover, ctx, "replace", "broadcast")
 
+	fixture.lookups = nil
+	due()
+	pass(owner, ctx, "broadcast")
+	if !slices.Equal(fixture.lookups, []common.Hash{original.Hash, cancel.Hash}) {
+		t.Fatalf("rebroadcast without reconciling both saved attempts: %v", fixture.lookups)
+	}
+
+	fixture.originalErr = errors.New("cannot interpret original receipt")
 	fixture.mined = cancel.Hash
 	fixture.block = common.HexToHash("0x11")
 	fixture.lookups = nil
@@ -190,6 +201,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	if r := must(first.GetRequest(ctx, id))(t); r.Outcome.Canceled || r.Outcome.Receipt != nil {
 		t.Fatalf("orphaned cancellation remains current: %+v", r.Outcome)
 	}
+	fixture.originalErr = nil
 	fixture.mined, fixture.block, fixture.lookups = original.Hash, common.HexToHash("0x22"), nil
 	pass(takeover, ctx)
 	if !slices.Equal(fixture.lookups, []common.Hash{original.Hash}) {
@@ -292,6 +304,7 @@ type proofPolicyFixture struct {
 	valid        bool
 	mined, block common.Hash
 	lookups      []common.Hash
+	originalErr  error
 }
 
 func (p *proofPolicyFixture) assertAction(id pgtype.UUID, call txmanager.Call) {
@@ -313,6 +326,9 @@ func (p *proofPolicyFixture) ProofReceipt(_ context.Context, id pgtype.UUID, cal
 		p.t.Fatalf("incorrect receipt interpretation for attempt %s (replacement=%v)", hash, replacement)
 	}
 	p.lookups = append(p.lookups, hash)
+	if !replacement && p.originalErr != nil {
+		return nil, p.originalErr
+	}
 	if hash != p.mined {
 		return nil, nil
 	}
