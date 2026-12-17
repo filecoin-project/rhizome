@@ -7,10 +7,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
-	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/uint256"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -27,39 +25,41 @@ type AppendPrecondition struct {
 	Payer, Payee    common.Address
 }
 
-// ErrCreationUnpublished means the managed creation has no usable publication for this append.
-var ErrCreationUnpublished = errors.New("managed dataset creation not ready; retry the original request")
+// ErrCreationNotFound means the exact dataset creation is no longer applicable.
+var ErrCreationNotFound = errors.New("txmanager: dataset creation not found")
 
-type creationChain interface {
-	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
+type PublishedCreation struct {
+	Pin             AppendCreation
+	ClientDatasetID uint256.Int
+	RequiredProfile string
 }
 
-// ResolveCreation checks the known managed request's published outcome against
-// the pinned view. A nil inclusion without an error is a verified failure.
-func (s *Store) ResolveCreation(ctx context.Context, id pgtype.UUID, view evm.View, chain creationChain) (*evm.Inclusion, error) {
-	row, err := s.q.TrackedCreationOutcome(ctx, id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrCreationUnpublished
-	}
+// PublishedAppendCreation finds a unique applicable creation by its assigned
+// ID. Applicability in PostgreSQL does not prove ancestry to the pinned view.
+func (s *Store) PublishedAppendCreation(ctx context.Context, scope ExecutionScope, client, payer, payee string, datasetID uint64) (PublishedCreation, error) {
+	row, err := publishedAppendCreation(ctx, s.q, scope, client, payer, payee, datasetID)
 	if err != nil {
-		return nil, err
+		return PublishedCreation{}, err
 	}
-	included := evm.View{BlockHash: common.HexToHash(row.BlockHash), BlockNumber: row.BlockNumber}
-	applicable, err := chain.IsAncestor(ctx, view, included)
-	if errors.Is(err, chainevidence.ErrViewNotCanonical) {
-		return nil, ErrCreationUnpublished
-	}
+	return PublishedCreation{
+		Pin: AppendCreation{RequestID: row.CreationRequestID,
+			Block: evm.View{BlockHash: common.HexToHash(row.CreationHash), BlockNumber: row.CreationBlock}},
+		ClientDatasetID: row.ClientDatasetID, RequiredProfile: row.RequiredProfile,
+	}, nil
+}
+
+func publishedAppendCreation(ctx context.Context, q *transactions.Queries, scope ExecutionScope, client, payer, payee string, datasetID uint64) (transactions.PublishedAppendCreationRow, error) {
+	rows, err := q.PublishedAppendCreation(ctx, transactions.PublishedAppendCreationParams{
+		ChainID: scope.ChainID, Fwss: scope.FWSS, Client: client, Payer: payer, Payee: payee,
+		Sender: scope.Sender, Target: scope.Target, DatasetID: datasetID,
+	})
 	if err != nil {
-		return nil, err
+		return transactions.PublishedAppendCreationRow{}, err
 	}
-	if !applicable {
-		return nil, ErrCreationUnpublished
+	if len(rows) != 1 {
+		return transactions.PublishedAppendCreationRow{}, ErrCreationNotFound
 	}
-	if !row.Success {
-		return nil, nil
-	}
-	return &evm.Inclusion{BlockHash: included.BlockHash, BlockNumber: included.BlockNumber,
-		Success: true, DataSetID: row.DatasetID}, nil
+	return rows[0], nil
 }
 
 func readAppendCreation(ctx context.Context, row *transactions.ReadRequestRow) *AppendCreation {

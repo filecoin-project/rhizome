@@ -1,13 +1,10 @@
--- name: ClientAdmissionBound :one
-SELECT EXISTS (
-    SELECT 1
-    FROM client_admissions a
-    JOIN chain_networks n ON n.chain_id = a.chain_id
-    WHERE a.id = sqlc.arg(id)
-        AND a.chain_id = sqlc.arg(chain_id)::bigint AND n.fwss = sqlc.arg(fwss)::text
-        AND a.client_dataset_ref = sqlc.arg(wake_key)
-        AND (a.create_nonce IS NULL) = sqlc.arg(is_append)::boolean
-)::boolean;
+-- name: BoundAdmissionClient :one
+SELECT a.client FROM client_admissions a
+JOIN chain_networks n ON n.chain_id = a.chain_id
+WHERE a.id = sqlc.arg(id)
+  AND a.chain_id = sqlc.arg(chain_id)::bigint AND n.fwss = sqlc.arg(fwss)::text
+  AND a.client_dataset_ref = sqlc.arg(wake_key)
+  AND (a.create_nonce IS NULL) = sqlc.arg(is_append)::boolean;
 
 -- name: ProofActionBound :one
 SELECT EXISTS (

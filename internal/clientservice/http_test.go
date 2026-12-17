@@ -351,6 +351,11 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		ChainID: cfg.ChainID, Verifier: cfg.Verifier, FWSS: cfg.FWSS,
 	})
 	wire := &appendAdmissionRPC{cfg: cfg}
+	defer func() {
+		if got := wire.calls.Load(); got != 0 {
+			t.Errorf("HTTP admission called %d identity getters", got)
+		}
+	}()
 	server := rpc.NewServer()
 	t.Cleanup(server.Stop)
 	requireError(t, server.RegisterName("eth", wire), nil)
@@ -410,7 +415,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	upload, other := newUpload(selectedID), newUpload("other-provider")
 	witnessReady, providerFound := true, false
 	var retentionLimit time.Time
-	var refreshes int
+	var lookups, refreshes int
 	funding := Unknown
 	enoughDestinations := true
 	var capacityErr error
@@ -429,6 +434,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		cfg: Config{
 			Chain: cfg, Client: cfg.Sender, BasePath: "/msp", MinimumRetention: time.Hour,
 			LookupUpload: func(id provider.ID) (UploadProvider, bool) {
+				lookups++
 				return UploadProvider{ID: selectedID, RetrievalURL: retrievalPrefix,
 					Refresh: refresh}, providerFound && id == provider.ID(selectedID)
 			},
@@ -467,16 +473,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		if w.Code != status || strings.TrimSpace(w.Body.String()) != want.Error() || w.Header().Get("Location") != "" {
 			t.Fatalf("rejected request = %d %q location %q; want %d %q and no location", w.Code, w.Body, w.Header().Get("Location"), status, want)
 		}
-		var marker, retry string
-		if want == txmanager.ErrCreationUnpublished {
-			marker, retry = "creation-unpublished", "1"
-			headers := strings.Split(w.Header().Get("Access-Control-Expose-Headers"), ", ")
-			if !slices.Contains(headers, "Retry-After") || !slices.Contains(headers, "Rhizome-Error") {
-				t.Fatalf("browser cannot read creation deferral headers: %v", w.Header())
-			}
-		}
-		if w.Header().Get("Rhizome-Error") != marker || w.Header().Get("Retry-After") != retry {
-			t.Fatalf("rejected response headers = %v; want Rhizome-Error %q and Retry-After %q", w.Header(), marker, retry)
+		if w.Header().Get("Rhizome-Error") != "" || w.Header().Get("Retry-After") != "" {
+			t.Fatalf("rejection advertised a special retry: %v", w.Header())
 		}
 	}
 	invalidSignature := func(data []byte) []byte {
@@ -484,11 +482,22 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		invalid[len(invalid)-32] ^= 0x80 // Change the signature without changing the ABI envelope.
 		return invalid
 	}
-	rejected(post(requestCtx, "42", upload.ID, data), http.StatusBadRequest, errAuthorization)
-	requireAcceptanceWrites(t, ctx, reader, 0, 0, 0)
-	if got := heads.Load(); got != 0 {
-		t.Fatalf("external append made %d source requests before rejection", got)
+	requireEarlyRejection := func(dataset string, payload []byte, status int, want error) {
+		t.Helper()
+		reads, beforeLookup, beforeHEAD, beforeRefresh := wire.receiptReads.Load(), lookups, heads.Load(), refreshes
+		rejected(post(ctx, dataset, upload.ID, payload), status, want)
+		if wire.receiptReads.Load() != reads || lookups != beforeLookup || heads.Load() != beforeHEAD || refreshes != beforeRefresh {
+			t.Fatal("rejected request discovered receipts or checked staged sources")
+		}
 	}
+	requireMissing := func(dataset string, payload []byte) {
+		t.Helper()
+		requireEarlyRejection(dataset, payload, http.StatusNotFound, ErrNotFound)
+	}
+	wire.headUnavailable.Store(true)
+	requireMissing("42", data)
+	wire.headUnavailable.Store(false)
+	requireAcceptanceWrites(t, ctx, reader, 0, 0, 0)
 
 	// The signed attempt and canonical receipt exist before either HTTP
 	// owner can use the creation. Only a worker can publish the outcome.
@@ -526,20 +535,10 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 	requireCreateStatus("pending")
-	requireLookupFailure := func(dataset string, payload []byte, want error) {
-		t.Helper()
-		reads, beforeHEAD, beforeRefresh := wire.receiptReads.Load(), heads.Load(), refreshes
-		rejected(post(ctx, dataset, upload.ID, payload), http.StatusServiceUnavailable, want)
-		if wire.receiptReads.Load() != reads || heads.Load() != beforeHEAD || refreshes != beforeRefresh {
-			t.Fatal("rejected publication lookup discovered receipts or contacted a staged source")
-		}
-	}
-	requireDeferred := func(dataset string, payload []byte) {
-		t.Helper()
-		requireLookupFailure(dataset, payload, txmanager.ErrCreationUnpublished)
-	}
-	requireDeferred("42", data)
-	rejected(post(ctx, "42", upload.ID, invalidSignature(data)), http.StatusBadRequest, errAuthorization)
+	createCollision := packAdd(clientID.Int64(), 2, piece)
+	requireMissing("42", createCollision)
+	requireMissing("42", data)
+	requireMissing("42", invalidSignature(data))
 	requireAcceptanceWrites(t, ctx, reader, 1, 1, 2)
 	var attempts int
 	var staged, planned bool
@@ -560,8 +559,18 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, writerWork.RecordReceipt(ctx, creationClaim, txmanager.Receipt{TxHash: signed.Hash().Hex(),
 		BlockHash: anchor.BlockHash.Hex(), BlockNumber: anchor.BlockNumber,
 		Success: true, DatasetID: new(datasetID), PieceIDs: []uint64{0}}, time.Hour), txmanager.ErrLostClaim)
-	// HTTP admission must use publication even without a receipt RPC result.
+	// The confirmed append must work without receipt RPC results or any
+	// of the three identity getters.
 	wire.receipt = nil
+	requireEarlyRejection("42", invalidSignature(data), http.StatusBadRequest, errAuthorization)
+
+	liveHandler := h
+	otherRoute := &service{cfg: core.cfg, db: reader, obs: obs}
+	otherRoute.cfg.Chain.Payee = common.HexToAddress("0x9876")
+	otherRoute.chain = must(evm.New(otherRoute.cfg.Chain, ethclient.NewClient(client), new(evm.LocalSigner)))(t)
+	h = must(deploymentHandler(otherRoute))(t)
+	requireMissing("42", data)
+	h = liveHandler
 
 	// Storage shares this payer's nonce space, but has no retained client
 	// authorization. Check the incoming signature before disclosing a collision.
@@ -572,16 +581,22 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 			Role: "add",
 		}})
 	}), nil)
+	wire.afterEstimate = func() error {
+		t.Error("nonce collision ran simulation")
+		return admissionDeletedRevert{}
+	}
 	collision := packAdd(4, 2, piece)
-	rejected(post(ctx, "42", upload.ID, collision), http.StatusConflict, errNonceConflict)
-	rejected(post(ctx, "42", upload.ID, invalidSignature(collision)), http.StatusBadRequest, errAuthorization)
+	requireEarlyRejection("42", collision, http.StatusConflict, errNonceConflict)
+	requireEarlyRejection("42", invalidSignature(collision), http.StatusBadRequest, errAuthorization)
+	for _, payload := range [][]byte{collision, data} {
+		requireMissing("43", payload)
+		requireMissing("43", invalidSignature(payload))
+	}
 
-	createCollision := packAdd(clientID.Int64(), 2, piece)
-	rejected(post(ctx, "42", upload.ID, invalidSignature(createCollision)), http.StatusBadRequest, errAuthorization)
-	// A valid signature against the retained Client route can establish a
-	// create-role collision without a live head.
+	requireEarlyRejection("42", invalidSignature(createCollision), http.StatusBadRequest, errAuthorization)
+	requireEarlyRejection("42", createCollision, http.StatusConflict, errNonceConflict)
+	wire.afterEstimate = nil
 	wire.headUnavailable.Store(true)
-	rejected(post(ctx, "42", upload.ID, createCollision), http.StatusConflict, errNonceConflict)
 	// An unavailable head must not reveal to an unauthenticated create
 	// request whether its add nonce is owned by Storage or is unclaimed.
 	claimed := must(contractevents.PDPCreateAndAdd.Pack(createData, collision))(t)
@@ -627,9 +642,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	readFork := func() (*chainevidence.Block, error) { return &fork, nil }
 	readUnavailable := func() (*chainevidence.Block, error) { return nil, errors.New("block read unavailable") }
 	wire.readHeight = readFork
-	requireDeferred("42", data)
+	requireMissing("42", data)
 	wire.readHeight = readUnavailable
-	requireLookupFailure("42", data, errUnavailable)
+	requireEarlyRejection("42", data, http.StatusServiceUnavailable, errUnavailable)
 	wire.readHeight = nil
 
 	gasUnavailable := errors.New("gas estimator unavailable")
@@ -640,22 +655,32 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		status    int
 		want      error
 	}{
-		{"gas failed on orphan", gasUnavailable, readFork, http.StatusServiceUnavailable, txmanager.ErrCreationUnpublished},
 		{"gas failed on canonical head", gasUnavailable, nil, http.StatusServiceUnavailable, errUnavailable},
 		{"simulation rejected on canonical head", admissionGasRevert{}, nil, http.StatusUnprocessableEntity, errSimulation},
+		{"deleted dataset on canonical head", admissionDeletedRevert{}, nil, http.StatusNotFound, ErrNotFound},
+		{"deleted dataset on orphaned head", admissionDeletedRevert{}, readFork, http.StatusNotFound, ErrNotFound},
 		{"cannot check failed simulation view", admissionGasRevert{}, readUnavailable, http.StatusServiceUnavailable, errUnavailable},
-		{"view orphaned after gas estimate", nil, readFork, http.StatusServiceUnavailable, txmanager.ErrCreationUnpublished},
-		{"final view unavailable", nil, readUnavailable, http.StatusServiceUnavailable, errUnavailable},
+		{"view orphaned after successful estimate", nil, readFork, http.StatusNotFound, ErrNotFound},
 	} {
 		t.Log(tc.name)
 		wire.afterEstimate = func() error {
 			wire.readHeight = tc.readAfter
 			return tc.gasErr
 		}
-		rejected(post(ctx, "42", upload.ID, data), tc.status, tc.want)
+		requireEarlyRejection("42", data, tc.status, tc.want)
 		wire.afterEstimate, wire.readHeight = nil, nil
 		requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 	}
+
+	// A later fork, after the source refresh, must still block the local write.
+	readEvidence := core.cfg.BackendEvidence
+	core.cfg.BackendEvidence = func() BackendEvidence {
+		wire.readHeight = readFork
+		return BackendEvidence{}
+	}
+	rejected(post(ctx, "42", upload.ID, data), http.StatusNotFound, ErrNotFound)
+	core.cfg.BackendEvidence, wire.readHeight = readEvidence, nil
+	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 
 	// The second instance passes its initial replay lookup, then the first
 	// commits while the second is still checking funding.
@@ -693,6 +718,18 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 			t.Fatalf("repeated piece has %d protected and %d attributed entries; want 2 of each", protected, attributed)
 		}
 	}
+	assertAcceptanceCounts := func(entries, activeDemand int) {
+		t.Helper()
+		var gotAdmissions, gotEntries, gotDemand, gotClaims, gotRequests int
+		requireError(t, pools[1].QueryRow(ctx, `SELECT (SELECT count(*) FROM client_admissions),
+			(SELECT count(*) FROM client_entries), (SELECT count(*) FROM client_protection_demand),
+			(SELECT count(*) FROM tx_fwss_nonce_claims), (SELECT count(*) FROM tx_requests)`).Scan(
+			&gotAdmissions, &gotEntries, &gotDemand, &gotClaims, &gotRequests), nil)
+		if gotAdmissions != 2 || gotEntries != entries || gotDemand != activeDemand || gotClaims != 4 || gotRequests != 2 {
+			t.Fatalf("admission/entry/demand/claim/request rows = %d/%d/%d/%d/%d; want 2/%d/%d/4/2",
+				gotAdmissions, gotEntries, gotDemand, gotClaims, gotRequests, entries, activeDemand)
+		}
+	}
 	assertInterests()
 	var observed, retained time.Time
 	var sourceURL string
@@ -722,8 +759,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatal("accepted replay reran the backend evidence gate")
 		return BackendEvidence{}
 	}
-	liveHandler := h
-	replayHandler := must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: replayChain{chain}}))(t)
+	replayHandler := must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: chain}))(t)
 	preflight := func(dataset uint64, want evm.View) {
 		t.Helper()
 		req := appendRequest
@@ -734,31 +770,34 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 				want, intent.Append, id, err)
 		}
 	}
-	preflight(datasetID, anchor)
 	issueAdmission(t, ctx, reader, saved.ID, AdmissionData{FWSS: deployment.FWSS, Call: request.Call,
 		DatasetID: saved.DatasetID, AppendCreation: request.AppendCreation}, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+
+	requireMissing("43", data)
+	requireMissing("43", invalidSignature(data))
+	changed := postPair(ctx, "42", testPieceB, "replacement", "replacement", packAdd(2, 2, initial))
+	rejected(changed, http.StatusConflict, errNonceConflict)
+	requireEarlyRejection("42", invalidSignature(data), http.StatusBadRequest, errAuthorization)
 
 	// A re-inclusion at the same numeric ID is not a usable publication
 	// before the observer notices the fork, even while the old row applies.
 	remine := evm.View{BlockHash: common.HexToHash("0x4321"), BlockNumber: anchor.BlockNumber}
 	wire.setCreation(t, signed, datasetID, initial, remine.BlockHash)
 	fresh := packAdd(6, 2, piece)
-	requireDeferred("42", fresh)
+	requireMissing("42", fresh)
+	requireMissing("42", invalidSignature(data))
 	published := must(worker.GetRequest(ctx, createdID))(t).Outcome.Receipt
 	if published == nil || published.BlockHash != anchor.BlockHash.Hex() {
 		t.Fatalf("read-only append preflight changed the worker's published creation: %+v", published)
 	}
-	stillSaved := savedRequest(t, ctx, reader, saved.ID)
-	if !sameOptional(stillSaved.AppendCreation, &pin) {
-		t.Fatalf("resolving a re-included creation retargeted the accepted append: %+v", stillSaved.AppendCreation)
-	}
 	h = replayHandler
+	wire.headUnavailable.Store(true)
 	w = post(ctx, "42", upload.ID, data)
 	if want := prefix + "/pdp/data-sets/42/pieces/added/" + hash; w.Code != http.StatusCreated || w.Header().Get("Location") != want {
 		t.Fatalf("replay response = %d location %q body %q; want 201 location %q", w.Code, w.Header().Get("Location"), w.Body, want)
 	}
 	assertInterests()
-	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
+	assertAcceptanceCounts(3, 3)
 
 	for _, status := range []struct {
 		path string
@@ -777,13 +816,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 
-	rejected(post(ctx, "43", "replacement", data), http.StatusConflict, errNonceConflict)
-	changed := postPair(ctx, "42", testPieceB, "replacement", "replacement", packAdd(2, 2, initial))
-	rejected(changed, http.StatusConflict, errNonceConflict)
-	rejected(post(ctx, "42", "replacement", invalidSignature(data)), http.StatusBadRequest, errAuthorization)
-	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
-
 	h = liveHandler
+	wire.headUnavailable.Store(false)
 	clearOrphan := func() {
 		t.Helper()
 		_, err := pools[1].Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1`, createdID)
@@ -792,7 +826,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		requireCreateStatus("pending")
 	}
 	clearOrphan()
-	requireDeferred("42", fresh)
+	requireMissing("42", fresh)
 	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
 	preflight(datasetID, remine)
 
@@ -801,38 +835,31 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	// nor replay follows the reused number.
 	renumbered := evm.View{BlockHash: common.HexToHash("0x5678"), BlockNumber: anchor.BlockNumber}
 	wire.setCreation(t, signed, datasetID+1, initial, renumbered.BlockHash)
-	requireDeferred("43", fresh)
+	requireMissing("43", fresh)
 	clearOrphan()
 	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
 	preflight(datasetID+1, renumbered)
-	rejected(post(ctx, "42", upload.ID, fresh), http.StatusBadRequest, errAuthorization)
-	// A valid signature for the other live dataset still has no managed creation.
-	reused := packAddFor(big.NewInt(99), 6, 2, piece)
-	rejected(post(ctx, "42", upload.ID, reused), http.StatusBadRequest, errAuthorization)
-	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
+	requireMissing("42", fresh)
+	requireMissing("42", packAddFor(big.NewInt(99), 6, 2, piece))
 
-	// A verified negative is permanent for fresh admission on this view;
-	// an unpublished observation of that negative is not.
+	// Neither a pending receipt nor a published revert can authorize an append.
 	wire.setCreation(t, signed, datasetID+1, initial, common.HexToHash("0x9876"))
 	wire.receipt["status"], wire.receipt["logs"] = "0x0", []any{}
 	clearOrphan()
-	requireDeferred("43", fresh)
+	requireMissing("43", fresh)
 	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
 	requireCreateStatus("failed")
-	rejected(post(ctx, "43", upload.ID, fresh), http.StatusBadRequest, errAuthorization)
-	wire.setCreation(t, signed, datasetID+1, initial, common.HexToHash("0x8765"))
-	requireDeferred("43", fresh)
+	requireMissing("43", fresh)
 	h = replayHandler
+	wire.headUnavailable.Store(true)
 	if replay := post(ctx, "42", "replacement", data); replay.Code != http.StatusCreated || replay.Header().Get("Location") != w.Header().Get("Location") {
 		t.Fatalf("renumbering changed saved response: %d %v", replay.Code, replay.Header())
 	}
 	if stillSaved := savedRequest(t, ctx, reader, saved.ID); !sameOptional(stillSaved.AppendCreation, &pin) {
 		t.Fatalf("re-inclusion changed the accepted append's creation: %+v", stillSaved.AppendCreation)
 	}
-	freshKey := core.nonceKey(uint256.FromUint64(6))
-	if _, err := reader.findByNonce(ctx, freshKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("fresh append left a nonce owner: %v", err)
-	}
+	// The reverted creation retains its entry but no longer contributes active demand.
+	assertAcceptanceCounts(3, 2)
 }
 
 type appendAdmissionRPC struct {
@@ -843,14 +870,13 @@ type appendAdmissionRPC struct {
 	afterEstimate   func() error
 	receipt         map[string]any
 	receiptReads    atomic.Int32
-	datasetID       uint64
+	calls           atomic.Int32
 }
 
 func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, datasetID uint64, p piececid.Piece, hash common.Hash) {
 	t.Helper()
 	number := hexutil.Uint64(8)
 	s.head = &chainevidence.Block{Hash: hash, Number: &number, Transactions: []common.Hash{tx.Hash()}}
-	s.datasetID = datasetID
 	jsonFields := func(v any) map[string]any {
 		raw := must(json.Marshal(v))(t)
 		var m map[string]any
@@ -905,38 +931,9 @@ func (s *appendAdmissionRPC) GetTransactionReceipt(id common.Hash) map[string]an
 	return nil
 }
 
-func (s *appendAdmissionRPC) Call(call chainevidence.ReadCall, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if at.BlockHash == nil || *at.BlockHash != s.head.Hash || !at.RequireCanonical || call.From != s.cfg.Sender {
-		return nil, errors.New("append call is not pinned")
-	}
-	if len(call.Data) != 4+32 {
-		return nil, errors.New("unexpected append call")
-	}
-	pdp, fwss := contractevents.PDPABI, contractevents.FWSSABI
-	set, clientID := new(big.Int).SetBytes(call.Data[4:]), big.NewInt(12345)
-	switch {
-	case !set.IsUint64():
-		return nil, errors.New("invalid verifier dataset ID")
-	case set.Uint64() == s.datasetID:
-	case set.Uint64() == 42:
-		clientID.SetUint64(99)
-	default:
-		return nil, errors.New("unexpected verifier dataset ID")
-	}
-	switch {
-	case call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetListener(set)):
-		return pdp.Methods["getDataSetListener"].Outputs.Pack(s.cfg.FWSS)
-	case call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetStorageProvider(set)):
-		return pdp.Methods["getDataSetStorageProvider"].Outputs.Pack(s.cfg.Sender, common.Address{})
-	case call.To == s.cfg.FWSS && bytes.Equal(call.Data, contractevents.FWSS.PackGetDataSet(set)):
-		z := new(big.Int)
-		return fwss.Methods["getDataSet"].Outputs.Pack(contractevents.DataSetInfoView{
-			PdpRailId: big.NewInt(1), CacheMissRailId: z, CdnRailId: z, Payer: s.cfg.Sender, Payee: s.cfg.Payee,
-			ServiceProvider: s.cfg.Sender, CommissionBps: z, ClientDataSetId: clientID,
-			PdpEndEpoch: z, ProviderId: z, PendingOneTimePayments: z, LifecycleReserveBalance: z, DataSetId: set,
-		})
-	}
-	return nil, errors.New("unexpected append call")
+func (s *appendAdmissionRPC) Call(chainevidence.ReadCall, rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	s.calls.Add(1)
+	return nil, errors.New("identity getters disabled")
 }
 
 func (s *appendAdmissionRPC) EstimateGas(_ chainevidence.ReadCall, at rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
@@ -956,10 +953,11 @@ type admissionGasRevert struct{}
 func (admissionGasRevert) Error() string  { return "execution reverted" }
 func (admissionGasRevert) ErrorCode() int { return 3 }
 
-type replayChain struct{ *evm.Adapter }
+type admissionDeletedRevert struct{ admissionGasRevert }
 
-func (replayChain) VerifyAuthorizationAgainstChain(context.Context, evm.Request, evm.CreationLookup) (evm.Authorization, error) {
-	return evm.Authorization{}, errors.New("replay attempted chain preflight")
+func (admissionDeletedRevert) ErrorData() any {
+	selector := contractevents.PDPVerifierDataSetNotLiveErrorID()
+	return hexutil.Encode(selector[:4])
 }
 
 type disconnectStore struct {

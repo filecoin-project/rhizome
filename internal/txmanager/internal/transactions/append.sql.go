@@ -12,81 +12,70 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const trackedCreationMatches = `-- name: TrackedCreationMatches :one
-SELECT EXISTS (
-    SELECT 1 FROM tx_request_evidence a
-    JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id) AND c.create_nonce IS NOT NULL
-    JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
-    WHERE a.id = $1::uuid AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
-      AND a.chain_id = $2::bigint AND a.fwss = $3::text
-      AND a.wake_key = $4::uuid AND d.id = a.wake_key
-      AND a.sender = $5::text AND a.target = $6::text
-      AND d.client_dataset_id = $7::"numeric"
-      AND d.payer = $8::text AND d.payee = $9::text
-      AND a.state = 'confirmed' AND a.receipt_applies
-      AND a.receipt_block_number = $10::uint64
-      AND a.receipt_block_hash = $11::text
-      AND a.receipt_dataset_id = $12::uint64
-)::boolean
+const publishedAppendCreation = `-- name: PublishedAppendCreation :many
+SELECT d.id AS dataset_ref, c.creation_request_id, c.creation_block::numeric AS creation_block,
+       c.creation_hash::text AS creation_hash, d.client_dataset_id, d.required_profile
+FROM client_dataset_creations c
+JOIN client_datasets d ON (d.id, d.chain_id) = (c.id, c.chain_id)
+WHERE c.chain_id = $1::bigint AND c.dataset_id = $2::uint64
+  AND c.sender = $3::text AND c.target = $4::text
+  AND d.payer = $5::text AND d.payee = $6::text
+  AND c.fwss = $7::text AND c.client = $8::text
+LIMIT 2
 `
 
-type TrackedCreationMatchesParams struct {
-	ID              pgtype.UUID
-	ChainID         int64
-	Fwss            string
-	WakeKey         pgtype.UUID
-	Sender          string
-	Target          string
-	ClientDatasetID uint256.Int
-	Payer           string
-	Payee           string
-	BlockNumber     uint64
-	BlockHash       string
-	DatasetID       uint64
+type PublishedAppendCreationParams struct {
+	ChainID   int64
+	DatasetID uint64
+	Sender    string
+	Target    string
+	Payer     string
+	Payee     string
+	Fwss      string
+	Client    string
 }
 
-func (q *Queries) TrackedCreationMatches(ctx context.Context, arg TrackedCreationMatchesParams) (bool, error) {
-	row := q.db.QueryRow(ctx, trackedCreationMatches,
-		arg.ID,
+type PublishedAppendCreationRow struct {
+	DatasetRef        pgtype.UUID
+	CreationRequestID pgtype.UUID
+	CreationBlock     uint64
+	CreationHash      string
+	ClientDatasetID   uint256.Int
+	RequiredProfile   string
+}
+
+func (q *Queries) PublishedAppendCreation(ctx context.Context, arg PublishedAppendCreationParams) ([]PublishedAppendCreationRow, error) {
+	rows, err := q.db.Query(ctx, publishedAppendCreation,
 		arg.ChainID,
-		arg.Fwss,
-		arg.WakeKey,
+		arg.DatasetID,
 		arg.Sender,
 		arg.Target,
-		arg.ClientDatasetID,
 		arg.Payer,
 		arg.Payee,
-		arg.BlockNumber,
-		arg.BlockHash,
-		arg.DatasetID,
+		arg.Fwss,
+		arg.Client,
 	)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const trackedCreationOutcome = `-- name: TrackedCreationOutcome :one
-SELECT coalesce(a.receipt_block_hash, '')::text AS block_hash, coalesce(a.receipt_block_number, 0)::uint64 AS block_number,
-       (a.state = 'confirmed')::boolean AS success, a.receipt_dataset_id AS dataset_id
-FROM tx_request_evidence a
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_applies
-`
-
-type TrackedCreationOutcomeRow struct {
-	BlockHash   string
-	BlockNumber uint64
-	Success     bool
-	DatasetID   *uint64
-}
-
-func (q *Queries) TrackedCreationOutcome(ctx context.Context, id pgtype.UUID) (TrackedCreationOutcomeRow, error) {
-	row := q.db.QueryRow(ctx, trackedCreationOutcome, id)
-	var i TrackedCreationOutcomeRow
-	err := row.Scan(
-		&i.BlockHash,
-		&i.BlockNumber,
-		&i.Success,
-		&i.DatasetID,
-	)
-	return i, err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PublishedAppendCreationRow
+	for rows.Next() {
+		var i PublishedAppendCreationRow
+		if err := rows.Scan(
+			&i.DatasetRef,
+			&i.CreationRequestID,
+			&i.CreationBlock,
+			&i.CreationHash,
+			&i.ClientDatasetID,
+			&i.RequiredProfile,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

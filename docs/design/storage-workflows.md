@@ -80,7 +80,7 @@ An accepted replay bypasses new-admission gates. A fresh nonce is a new admissio
 
 In one short PostgreSQL transaction, Client service:
 
-1. Reserves the stable local dataset identity for create-and-add, or validates the existing [Rhizome-created dataset binding](execution-and-integrations.md#deployment-scoped-client-api) for an append. Records the validated request, exact authorization/call, and stable ordered entries that establish initial demand.
+1. Reserves the stable local dataset identity for create-and-add, or rechecks the database branch basis and exact [managed creation binding](execution-and-integrations.md#fresh-append-identity) for an append. Records the validated request, exact authorization/call, and stable ordered entries that establish initial demand.
 2. Locks the affected planning keys and exact sources, publishes and rechecks current source guarantees through Storage, and marks the keys due without planning.
 3. Claims the FWSS nonces and enqueues the client-facing transaction with its caller application wake key.
 
@@ -132,8 +132,8 @@ Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-ord
 
 ### Acceptance and concurrent replay
 
-1. Look up the nonce claim to recover the route and client dataset ID needed to verify the signature. Authenticate before disclosing a collision or returning a saved hash. Recover an equivalent accepted request before admission checks using the [replay contract](execution-and-integrations.md#replay-behavior).
-2. For a new request, run mandatory contract preflight, validate the dataset binding and supported profile, and bind each signed PieceCID to the provider selected in its upload record. A fresh append requires [published creation evidence](execution-and-integrations.md#deployment-scoped-client-api). Apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
+1. Check the nonce claim for an exact accepted replay. Authenticate before returning its saved hash or disclosing any collision under the [replay contract](execution-and-integrations.md#replay-behavior).
+2. For a new request, validate the dataset binding and supported profile, run mandatory contract preflight, and bind each signed PieceCID to the provider selected in its upload record. Follow the [published creation contract](execution-and-integrations.md#fresh-append-identity) for fresh appends. Apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
 3. In one transaction, reserve the provisional dataset if creating, insert the admission and ordered entries, verify current source guarantees, and make the planning keys due. Claim nonces and enqueue the exact call with the dataset wake key. Retain each entry's upload attribution.
 4. On uniqueness conflict, roll back the complete transaction. In a fresh snapshot, recover the winning operation only if its [bound request and ordered entries match](execution-and-integrations.md#logical-request-key).
 5. After commit, wait for persisted signed bytes/hash and submission work, then return `201` with the original hash in `Location`. Workers discover accepted work independently of the HTTP connection.

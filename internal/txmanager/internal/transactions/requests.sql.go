@@ -12,6 +12,36 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const boundAdmissionClient = `-- name: BoundAdmissionClient :one
+SELECT a.client FROM client_admissions a
+JOIN chain_networks n ON n.chain_id = a.chain_id
+WHERE a.id = $1
+  AND a.chain_id = $2::bigint AND n.fwss = $3::text
+  AND a.client_dataset_ref = $4
+  AND (a.create_nonce IS NULL) = $5::boolean
+`
+
+type BoundAdmissionClientParams struct {
+	ID       pgtype.UUID
+	ChainID  int64
+	Fwss     string
+	WakeKey  pgtype.UUID
+	IsAppend bool
+}
+
+func (q *Queries) BoundAdmissionClient(ctx context.Context, arg BoundAdmissionClientParams) (string, error) {
+	row := q.db.QueryRow(ctx, boundAdmissionClient,
+		arg.ID,
+		arg.ChainID,
+		arg.Fwss,
+		arg.WakeKey,
+		arg.IsAppend,
+	)
+	var client string
+	err := row.Scan(&client)
+	return client, err
+}
+
 const claimFWSS = `-- name: ClaimFWSS :execrows
 INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role)
 VALUES ($1::bigint, $2, $3::"numeric",
@@ -41,39 +71,6 @@ func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, er
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const clientAdmissionBound = `-- name: ClientAdmissionBound :one
-SELECT EXISTS (
-    SELECT 1
-    FROM client_admissions a
-    JOIN chain_networks n ON n.chain_id = a.chain_id
-    WHERE a.id = $1
-        AND a.chain_id = $2::bigint AND n.fwss = $3::text
-        AND a.client_dataset_ref = $4
-        AND (a.create_nonce IS NULL) = $5::boolean
-)::boolean
-`
-
-type ClientAdmissionBoundParams struct {
-	ID       pgtype.UUID
-	ChainID  int64
-	Fwss     string
-	WakeKey  pgtype.UUID
-	IsAppend bool
-}
-
-func (q *Queries) ClientAdmissionBound(ctx context.Context, arg ClientAdmissionBoundParams) (bool, error) {
-	row := q.db.QueryRow(ctx, clientAdmissionBound,
-		arg.ID,
-		arg.ChainID,
-		arg.Fwss,
-		arg.WakeKey,
-		arg.IsAppend,
-	)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
 }
 
 const enqueue = `-- name: Enqueue :execrows

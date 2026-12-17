@@ -132,6 +132,8 @@ CREATE INDEX due_unsettled ON tx_requests (claim_at)
     WHERE claim_at IS NOT NULL AND receipt_block_hash IS NULL;
 CREATE INDEX tx_receipt_revalidation ON tx_requests (chain_id, validated_branch)
     WHERE receipt_block_hash IS NOT NULL AND NOT receipt_finalized AND lease_until IS NULL;
+CREATE INDEX tx_client_creation_assigned_id ON tx_requests (chain_id, receipt_dataset_id, sender, target)
+    WHERE caller_module = 'client' AND state = 'confirmed' AND expected_dataset_id IS NULL;
 CREATE INDEX tx_proof_unresolved ON tx_requests (wake_key, (CASE WHEN receipt_block_hash IS NULL THEN 0 ELSE validated_branch END))
     WHERE caller_module = 'proving' AND state <> 'stopped' AND NOT receipt_finalized;
 
@@ -182,7 +184,8 @@ SELECT t.id AS admission_id, t.chain_id, t.receipt_dataset_id AS dataset_id,
        t.receipt_block_hash AS block_hash, t.receipt_block_number AS block_number,
        attempt.signed_hash AS transaction_hash, t.receipt_first_piece_id AS first_piece_id,
        numrange(t.receipt_first_piece_id, t.receipt_first_piece_id + t.expected_entry_count, '[)') AS piece_range,
-       t.append_creation_request_id, t.append_creation_block, t.append_creation_hash
+       t.append_creation_request_id, t.append_creation_block, t.append_creation_hash,
+       t.expected_dataset_id, t.wake_key, t.fwss, t.sender, t.target
 FROM tx_request_evidence t
 JOIN tx_attempts attempt ON attempt.request_id = t.id AND attempt.attempt_number = 1
 WHERE t.caller_module = 'client' AND t.state = 'confirmed' AND t.receipt_applies;
@@ -190,9 +193,9 @@ WHERE t.caller_module = 'client' AND t.state = 'confirmed' AND t.receipt_applies
 CREATE VIEW client_dataset_creations AS
 SELECT a.client_dataset_ref AS id, i.chain_id, i.dataset_id, i.block_number AS creation_block,
        i.block_hash AS creation_hash, i.transaction_hash AS creation_tx,
-       a.id AS creation_request_id
+       a.id AS creation_request_id, a.client, i.fwss, i.sender, i.target
 FROM client_admissions a JOIN client_applicable_inclusions i ON i.admission_id = a.id
-WHERE a.create_nonce IS NOT NULL;
+WHERE a.create_nonce IS NOT NULL AND i.expected_dataset_id IS NULL AND i.wake_key = a.client_dataset_ref;
 
 CREATE TABLE proof_dataset_work (
     dataset_id uuid PRIMARY KEY,

@@ -170,7 +170,7 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission
 			return err
 		}
 		if input.observedBasis != nil && *input.observedBasis != basis {
-			return txmanager.ErrCreationUnpublished
+			return txmanager.ErrCreationNotFound
 		}
 		q := s.q.WithTx(tx)
 		ref, err := bindDataset(ctx, q, a)
@@ -225,13 +225,24 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission
 		return nil
 	})
 	if errors.Is(err, ErrConflict) {
-		// A uniqueness conflict rolled back all attempted claims and entries. Read
-		// the winner in a new snapshot, treating a create-only collision as conflict.
+		// Resolve exact replay first; it does not depend on the current publication.
 		saved, lookupErr := s.lookupAcceptance(ctx, a, entries.PieceCids)
-		if errors.Is(lookupErr, ErrNotFound) {
-			return AcceptedAdmission{}, ErrConflict
+		if !errors.Is(lookupErr, ErrNotFound) && !errors.Is(lookupErr, ErrConflict) {
+			return saved, lookupErr
 		}
-		return saved, lookupErr
+		if a.AppendCreation != nil {
+			// A nonce winner can stop acceptance before enqueue checks the route.
+			// Recheck the original pin without repeating preflight.
+			scope := txmanager.ExecutionScope{ChainID: a.Call.ChainID, FWSS: a.FWSS, Sender: a.Call.Sender, Target: a.Call.Target}
+			creation, err := s.transactions.PublishedAppendCreation(ctx, scope, a.Client, a.AddNonce.Payer, a.Payee, *a.DatasetID)
+			if err != nil {
+				return AcceptedAdmission{}, err
+			}
+			if creation.Pin != *a.AppendCreation || creation.ClientDatasetID != a.ClientDatasetID {
+				return AcceptedAdmission{}, txmanager.ErrCreationNotFound
+			}
+		}
+		return AcceptedAdmission{}, ErrConflict
 	}
 	if err != nil {
 		return AcceptedAdmission{}, err

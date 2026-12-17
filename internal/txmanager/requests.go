@@ -3,6 +3,7 @@ package txmanager
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -45,6 +46,7 @@ func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
 }
 
 // EnqueueClient stores the exact call under the new admission's ID in the acceptance transaction.
+// For an append, the transaction must hold the shared lock from LockBasis.
 func (s *Store) EnqueueClient(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call,
 	fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) error {
 	return s.enqueue(ctx, tx, id, CallerClient, wake, call, fwss, entryCount, datasetID, appendPin)
@@ -62,15 +64,17 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	if (appendPin != nil) != (caller == CallerClient && datasetID != nil) {
 		return fmt.Errorf("%w: Client append requires its original creation", ErrInvalid)
 	}
+	var client string
 	if caller == CallerClient {
-		bound, err := q.ClientAdmissionBound(ctx, transactions.ClientAdmissionBoundParams{
+		var err error
+		client, err = q.BoundAdmissionClient(ctx, transactions.BoundAdmissionClientParams{
 			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, IsAppend: appendPin != nil,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: client transaction requires its exact admission and dataset", ErrInvalid)
+		}
 		if err != nil {
 			return err
-		}
-		if !bound {
-			return fmt.Errorf("%w: client transaction requires its exact admission and dataset", ErrInvalid)
 		}
 	}
 	if caller == CallerProving {
@@ -93,16 +97,16 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	if appendPin != nil {
 		creation := &appendPin.Creation
 		hash := creation.Block.BlockHash.Hex()
-		matches, err := q.TrackedCreationMatches(ctx, transactions.TrackedCreationMatchesParams{
-			ID: creation.RequestID, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, Sender: call.Sender, Target: call.Target,
-			ClientDatasetID: appendPin.ClientDatasetID, Payer: strings.ToLower(appendPin.Payer.Hex()), Payee: strings.ToLower(appendPin.Payee.Hex()),
-			BlockNumber: creation.Block.BlockNumber, BlockHash: hash, DatasetID: *datasetID,
-		})
+		// The shared basis lock fences branch changes. This read orders the
+		// append against publications on the same branch.
+		row, err := publishedAppendCreation(ctx, q, ExecutionScope{ChainID: call.ChainID, FWSS: fwss, Sender: call.Sender, Target: call.Target},
+			client, strings.ToLower(appendPin.Payer.Hex()), strings.ToLower(appendPin.Payee.Hex()), *datasetID)
 		if err != nil {
 			return err
 		}
-		if !matches {
-			return ErrCreationUnpublished
+		if row.DatasetRef != wake || row.ClientDatasetID != appendPin.ClientDatasetID ||
+			row.CreationRequestID != creation.RequestID || row.CreationBlock != creation.Block.BlockNumber || row.CreationHash != hash {
+			return ErrCreationNotFound
 		}
 		args.AppendCreationRequestID = creation.RequestID
 		args.AppendCreationBlock = &creation.Block.BlockNumber
