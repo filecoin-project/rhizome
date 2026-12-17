@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -43,16 +44,18 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		}
 		return id
 	}
-	assessment := testAssessment("A", "B")
-	reader := &Worker{store: other, bindings: projectProviderSQLBindings(map[string]Provider{
+	providers := map[string]Provider{
 		"A": {ID: "A", Payee: address("5")},
 		"B": {ID: "B", Payee: address("6")},
-	}, assessment)}
-	count := func(want int) {
+		"C": {ID: "C", Payee: address("7")},
+	}
+	assessment := testAssessment("A", "B", "C")
+	reader := &Worker{store: other, bindings: projectProviderSQLBindings(providers, assessment)}
+	requireCapacity := func(w *Worker, profile string, want bool) {
 		t.Helper()
-		got, err := reader.EligibleDestinations(ctx, r.Profile)
+		got, err := w.HasEnoughEligibleDestinations(ctx, profile)
 		if err != nil || got != want {
-			t.Fatalf("eligible providers = %d, %v; want %d", got, err, want)
+			t.Fatalf("enough eligible destinations for %q = %t, %v; want %t", profile, got, err, want)
 		}
 	}
 	id := mustRegister(db, r)
@@ -70,14 +73,31 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	sibling := r
 	sibling.Creation.TxHash, sibling.Creation.DataSetID, sibling.Creation.ClientDataSetID = hash("3"), 9, uint256.Int{}
 	second := mustRegister(db, sibling)
-	count(1)
+	b := r
+	b.ProviderID, b.Payee = "B", address("6")
+	b.Creation.TxHash, b.Creation.DataSetID, b.Creation.ClientDataSetID = hash("5"), 10, uint256.FromUint64(10)
+	mustRegister(db, b)
+	requireCapacity(reader, r.Profile, false) // Three registrations, only two providers.
+
+	c := r
+	c.ProviderID, c.Payee = "C", address("7")
+	c.Creation.TxHash, c.Creation.DataSetID, c.Creation.ClientDataSetID = hash("6"), 11, uint256.FromUint64(11)
+	thirdProvider := mustRegister(db, c)
+	requireCapacity(reader, r.Profile, true)
+	requireCapacity(reader, "different-profile", false)
 	mismatched := &Worker{store: other, bindings: projectProviderSQLBindings(map[string]Provider{
-		"A": {ID: "A", Payee: address("6")},
-		"B": {ID: "B", Payee: address("5")},
+		"A": providers["A"],
+		"B": {ID: "B", Payee: providers["C"].Payee},
+		"C": {ID: "C", Payee: providers["B"].Payee},
 	}, assessment)}
-	if got, err := mismatched.EligibleDestinations(ctx, r.Profile); err != nil || got != 0 {
-		t.Fatalf("mismatched configured payee counted as eligible: %d, %v", got, err)
+	requireCapacity(mismatched, r.Profile, false)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := reader.HasEnoughEligibleDestinations(canceled, r.Profile); !errors.Is(err, context.Canceled) {
+		t.Fatalf("failed eligibility read = %v; want context cancellation", err)
 	}
+
 	if err := other.SetDatasetEligible(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +105,9 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		t.Fatal(err)
 	}
 	mustRegister(db, r)
-	count(0)
+	requireCapacity(reader, r.Profile, false)
 
 	replacement := r
-	replacement.ProviderID, replacement.Payee = "B", address("6")
 	replacement.Creation.BlockHash = hash("4")
 	if _, err := other.RegisterDataset(ctx, replacement); err == nil {
 		t.Fatal("registered another incarnation while the numeric dataset ID was still live")
@@ -103,14 +122,33 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	if replacementID == id {
 		t.Fatal("replacement reused the lost incarnation")
 	}
-	count(1)
+	requireCapacity(reader, r.Profile, true)
 	if _, err := other.pool.Exec(ctx, `UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant'
 		WHERE id = $1::text::uuid`, replacementID); err != nil {
 		t.Fatal(err)
 	}
-	count(0)
+	requireCapacity(reader, r.Profile, false)
+	if err := db.SetDatasetEligible(ctx, second, true); err != nil {
+		t.Fatal(err)
+	}
+	requireCapacity(reader, r.Profile, true)
+	if err := db.MarkDatasetLost(ctx, thirdProvider); err != nil {
+		t.Fatal(err)
+	}
+	requireCapacity(reader, r.Profile, false)
 	replacement.Branch++
 	if _, err := db.RegisterDataset(ctx, replacement); err == nil {
 		t.Fatal("registered against a different reconciliation basis")
+	}
+}
+
+func TestConfiguredDestinationShortfallDoesNotNeedDatabase(t *testing.T) {
+	w := &Worker{bindings: projectProviderSQLBindings(map[string]Provider{
+		"A": {ID: "A"},
+		"B": {ID: "B"},
+		"C": {ID: "C"},
+	}, testAssessment("A", "A", "B"))}
+	if enough, err := w.HasEnoughEligibleDestinations(context.Background(), placementprofile.Standard); err != nil || enough {
+		t.Fatalf("two eligible providers among three configured = %t, %v; want known shortfall", enough, err)
 	}
 }

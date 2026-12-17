@@ -149,11 +149,19 @@ func markDatasetLost(ctx context.Context, q *storagesql.Queries, id string, batc
 	return q.AbandonUnissuedRegistrationBatches(ctx, id)
 }
 
-// EligibleDestinations counts distinct configured providers accepting additions for profile.
-func (w *Worker) EligibleDestinations(ctx context.Context, profile string) (int, error) {
+// HasEnoughEligibleDestinations reports whether distinct configured providers
+// have enough compatible registrations for the protection target. It does not
+// assess health, funding, or possession.
+func (w *Worker) HasEnoughEligibleDestinations(ctx context.Context, profile string) (bool, error) {
 	eligible := w.bindings.eligible
+	if len(eligible.providers) < protectionTarget {
+		return false, nil
+	}
 	n, err := w.store.q.EligibleDestinations(ctx, storagesql.EligibleDestinationsParams{
 		Profile: profile, Providers: eligible.providers, Payees: eligible.payees,
 	})
-	return int(n), err
+	if err != nil {
+		return false, err
+	}
+	return n >= protectionTarget, nil
 }

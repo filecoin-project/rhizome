@@ -20,7 +20,7 @@ var (
 	errNonceConflict = errors.New("authorization nonce already belongs to another request")
 	errUnavailable   = errors.New("dependency unavailable; retry the original request")
 	errBackendFunds  = errors.New("known backend funding shortfall; retry later")
-	errBackendSPs    = errors.New("fewer than three eligible backend providers; retry later")
+	errBackendSPs    = errors.New("insufficient eligible backend providers; retry later")
 )
 
 type acceptedOperation struct {
@@ -101,21 +101,12 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 		return Acceptance{}, classifyChainError(err)
 	}
 
-	evidence, err := a.checkBackendEvidence()
+	evidence, err := a.checkBackendEvidence(ctx, intent.RequiredProfile)
 	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", a.deployment.FWSS,
 		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
 		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
 	if err != nil {
 		return Acceptance{}, err
-	}
-	if count := a.cfg.EligibleDestinations; count != nil {
-		eligible, err := count(ctx, intent.RequiredProfile)
-		if err != nil {
-			return Acceptance{}, errUnavailable
-		}
-		if eligible < 3 {
-			return Acceptance{}, errBackendSPs
-		}
 	}
 
 	accept := Acceptance{
@@ -155,13 +146,16 @@ func (a *service) nonceKey(nonce uint256.Int) NonceKey {
 	return NonceKey{ChainID: a.deployment.ChainID, Payer: a.payer.Hex(), Nonce: nonce}
 }
 
-func (a *service) checkBackendEvidence() (BackendEvidence, error) {
+func (a *service) checkBackendEvidence(ctx context.Context, profile string) (BackendEvidence, error) {
 	var evidence BackendEvidence
 	if a.cfg.BackendEvidence != nil {
 		evidence = a.cfg.BackendEvidence()
 	}
-	if a.cfg.Assessment != nil && a.cfg.Assessment.ConfiguredReplicaCount() < 3 {
-		evidence.Capacity = KnownShortfall
+	if evidence.Funding != KnownShortfall && evidence.Funding != Sufficient {
+		evidence.Funding = Unknown
+	}
+	if evidence.Capacity != KnownShortfall && evidence.Capacity != Sufficient {
+		evidence.Capacity = Unknown
 	}
 	if evidence.Funding == KnownShortfall {
 		return evidence, errBackendFunds
@@ -169,11 +163,15 @@ func (a *service) checkBackendEvidence() (BackendEvidence, error) {
 	if evidence.Capacity == KnownShortfall {
 		return evidence, errBackendSPs
 	}
-	if evidence.Funding != Sufficient {
-		evidence.Funding = Unknown
-	}
-	if evidence.Capacity != Sufficient {
-		evidence.Capacity = Unknown
+	if assess := a.cfg.HasEnoughEligibleDestinations; assess != nil {
+		enough, err := assess(ctx, profile)
+		if err != nil {
+			return evidence, errUnavailable
+		}
+		if !enough {
+			evidence.Capacity = KnownShortfall
+			return evidence, errBackendSPs
+		}
 	}
 	return evidence, nil
 }

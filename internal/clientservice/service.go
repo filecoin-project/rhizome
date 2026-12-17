@@ -42,7 +42,6 @@ type Config struct {
 	BasePath   string // Actual MSP ingress path, without the deployment suffix.
 	Assessment interface {
 		SelectUpload() (provider.ID, bool)
-		ConfiguredReplicaCount() int
 	}
 	LookupUpload     func(provider.ID) (UploadProvider, bool)
 	GrantSigner      *staging.Signer
@@ -51,8 +50,8 @@ type Config struct {
 	// BackendEvidence reads an already available, scoped view. Missing, stale
 	// and incomplete evidence is unknown. The callback must not probe or do RPC.
 	BackendEvidence func() BackendEvidence
-	// EligibleDestinations counts distinct eligible SPs for this verified profile.
-	EligibleDestinations func(context.Context, string) (int, error)
+	// HasEnoughEligibleDestinations checks Storage's destination requirement for the verified profile.
+	HasEnoughEligibleDestinations func(context.Context, string) (bool, error)
 }
 
 type UploadProvider struct {
