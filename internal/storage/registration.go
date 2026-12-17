@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
@@ -83,17 +84,69 @@ func (s *Store) SetDatasetEligible(ctx context.Context, id string, eligible bool
 // MarkDatasetLost records positive loss of the exact registration, not a
 // transient provider or RPC failure. It never rewrites issued identities.
 func (s *Store) MarkDatasetLost(ctx context.Context, id string) error {
-	return s.begin(ctx, func(tx pgx.Tx) error {
+	return s.beginDatasetLoss(ctx, func(tx pgx.Tx) error {
 		q := storagesql.New(tx)
-		n, err := q.MarkRegistrationLost(ctx, id)
+		batches, err := lockLossBatches(ctx, q, id, "")
 		if err != nil {
 			return err
 		}
-		if n == 0 {
-			return errors.New("backend dataset is not registered")
-		}
-		return q.AbandonUnissuedRegistrationBatches(ctx, id)
+		return markDatasetLost(ctx, q, id, batches)
 	})
+}
+
+var errLossBatchAdded = errors.New("another batch froze during dataset loss publication")
+
+// A concurrent freeze can add planning keys before we lock the registration.
+// Retry only the local publication, including its audit and ownership checks.
+func (s *Store) beginDatasetLoss(ctx context.Context, publish func(pgx.Tx) error) error {
+	for ctx.Err() == nil {
+		err := s.begin(ctx, publish)
+		if !errors.Is(err, errLossBatchAdded) {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func lockLossBatches(ctx context.Context, q *storagesql.Queries, id, reporter string) ([]string, error) {
+	params := storagesql.LockLossProtectionParams{DatasetID: id, Reporter: reporter}
+	protected, err := q.LockLossProtection(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := q.LockRegistration(ctx, id); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errors.New("backend dataset is not registered")
+		}
+		return nil, err
+	}
+	batches, err := q.LockLossBatches(ctx, storagesql.LockLossBatchesParams(params))
+	if err != nil {
+		return nil, err
+	}
+	if reporter != "" && !slices.Contains(batches, reporter) {
+		return nil, errLostClaim
+	}
+	// Both queries order by batch UUID. Issue or retirement can remove a
+	// batch while we wait; only an addition requires new planning locks.
+	for _, batch := range batches {
+		i := slices.Index(protected, batch)
+		if i < 0 {
+			return nil, errLossBatchAdded
+		}
+		protected = protected[i+1:]
+	}
+	return batches, nil
+}
+
+func markDatasetLost(ctx context.Context, q *storagesql.Queries, id string, batches []string) error {
+	if err := q.MarkRegistrationLost(ctx, id); err != nil {
+		return err
+	}
+	if err := q.LockLossIO(ctx, batches); err != nil {
+		return err
+	}
+	return q.AbandonUnissuedRegistrationBatches(ctx, id)
 }
 
 // EligibleDestinations counts distinct configured providers accepting additions for profile.

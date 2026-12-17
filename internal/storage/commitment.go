@@ -88,7 +88,7 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 		return w.finishBackend(ctx, c, -1)
 	}
 	if !work.confirmed && !work.abandoned && !work.checkedAt.Before(work.planUntil) {
-		return w.releaseBackend(ctx, c, work, true, true)
+		return w.releaseBackend(ctx, c, work, planExpired)
 	}
 	if work.issued && work.statusHash == "" {
 		// The authorization may have escaped, but there is no status resource
@@ -98,7 +98,7 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 	provider := w.providers[work.intent.ProviderID]
 	if provider.Operations == nil || provider.Payee != work.payee {
 		if !work.issued {
-			return w.releaseBackend(ctx, c, work, false, false)
+			return w.releaseBackend(ctx, c, work, backendUnavailable)
 		}
 		return errors.New("backend operation's original provider and payee are not configured")
 	}
@@ -172,9 +172,7 @@ func (w *Worker) auditBackend(ctx context.Context, c ioClaim, work backendWork) 
 			return finishIO(ctx, tx, c, watchStatus)
 		})
 	case AuditDatasetLost:
-		if err := w.store.MarkDatasetLost(ctx, work.dataset); err != nil {
-			return err
-		}
+		return w.publishDatasetLoss(ctx, c, work)
 	default:
 		assert.That(ctx, result == AuditMismatch, "successful backend batch audit returns a recognized result",
 			"batch_id", c.id, "audit_result", result)
@@ -191,12 +189,54 @@ func (w *Worker) finishBackend(ctx context.Context, c ioClaim, delay time.Durati
 	return w.store.begin(ctx, func(tx pgx.Tx) error { return finishIO(ctx, tx, c, delay) })
 }
 
-func (w *Worker) releaseBackend(ctx context.Context, c ioClaim, work backendWork, cooldown, track bool) error {
+func (w *Worker) publishDatasetLoss(ctx context.Context, c ioClaim, work backendWork) error {
+	return w.store.beginDatasetLoss(ctx, func(tx pgx.Tx) error {
+		q := storagesql.New(tx)
+		batches, err := lockLossBatches(ctx, q, work.dataset, c.id)
+		if err != nil {
+			return err
+		}
+		if work.confirmed {
+			current, err := completeBackendAudit(ctx, q, c.id, work.auditAfter)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return finishIO(ctx, tx, c, 0)
+			}
+			if err := q.ClearBackendEffect(ctx, c.id); err != nil {
+				return err
+			}
+		}
+		if err := wakeProtectionKeys(ctx, tx, work.keys, work.profile); err != nil {
+			return err
+		}
+		// Abandon the reporter separately so bulk cleanup cannot clear its
+		// lease or pending wake before the final fence.
+		if _, err := q.AbandonBackend(ctx, storagesql.AbandonBackendParams{ID: c.id}); err != nil {
+			return err
+		}
+		if err := markDatasetLost(ctx, q, work.dataset, batches); err != nil {
+			return err
+		}
+		return finishIO(ctx, tx, c, -1)
+	})
+}
+
+type backendRelease uint8
+
+const (
+	backendUnavailable backendRelease = iota
+	planExpired
+	addFailed
+)
+
+func (w *Worker) releaseBackend(ctx context.Context, c ioClaim, work backendWork, reason backendRelease) error {
 	return w.store.begin(ctx, func(tx pgx.Tx) error {
 		if err := lockProtection(ctx, tx, work.keys, work.profile); err != nil {
 			return err
 		}
-		return abandonBackend(ctx, tx, c, work, cooldown, track)
+		return abandonBackend(ctx, tx, c, work, reason)
 	})
 }
 
@@ -221,17 +261,17 @@ func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work ba
 		return false, errLostClaim
 	}
 	if !target.AcceptsAdditions || !w.isEligible(work.intent.ProviderID) {
-		return false, abandonBackend(ctx, tx, c, work, false, false)
+		return false, abandonBackend(ctx, tx, c, work, backendUnavailable)
 	}
 	if state.Expired {
-		return false, abandonBackend(ctx, tx, c, work, true, false)
+		return false, abandonBackend(ctx, tx, c, work, planExpired)
 	}
 	allReady, err := q.BatchCanIssue(ctx, c.id)
 	if err != nil {
 		return false, err
 	}
 	if !allReady {
-		return false, abandonBackend(ctx, tx, c, work, false, false)
+		return false, abandonBackend(ctx, tx, c, work, backendUnavailable)
 	}
 	return true, nil
 }
@@ -247,7 +287,7 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 	}
 	request, err := ops.Prepare(ctx, work.intent)
 	if errors.Is(err, ErrDatasetCreationLost) {
-		return w.store.MarkDatasetLost(ctx, work.dataset)
+		return w.publishDatasetLoss(ctx, c, work)
 	}
 	if err != nil {
 		return err
@@ -304,18 +344,19 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 				if err := q.ClearBackendEffect(ctx, c.id); err != nil {
 					return err
 				}
-				if err := q.WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
-					PieceCids: work.keys, RequiredProfile: work.profile,
-				}); err != nil {
+				if err := wakeProtectionKeys(ctx, tx, work.keys, work.profile); err != nil {
 					return err
 				}
 			}
 			// A status can retain earlier assignments after re-inclusion.
 			// Stop polling it and replan a fresh Add.
-			return abandonBackend(ctx, tx, c, work, target.Applies, false)
+			if !target.Applies {
+				return abandonBackend(ctx, tx, c, work, backendUnavailable)
+			}
+			return abandonBackend(ctx, tx, c, work, addFailed)
 		}
 		if observed.TxHash == "" {
-			return abandonBackend(ctx, tx, c, work, true, false)
+			return abandonBackend(ctx, tx, c, work, addFailed)
 		}
 		// The target row serializes all assignments for the active registration.
 		overlaps, err := q.OverlappingAssignment(ctx, storagesql.OverlappingAssignmentParams{
@@ -341,11 +382,11 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 
 // Release only the planning reservation. An escaped operation is immutable;
 // a known status resource can still prove a late result on those exact entries.
-func abandonBackend(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, cooldown, track bool) error {
-	track = track && work.statusHash != ""
+func abandonBackend(ctx context.Context, tx pgx.Tx, c ioClaim, work backendWork, reason backendRelease) error {
 	q := storagesql.New(tx)
 	shouldTrack, err := q.AbandonBackend(ctx, storagesql.AbandonBackendParams{
-		ID: c.id, Cooldown: cooldown, Track: track, LateMs: backendLateBudget.Milliseconds(),
+		ID: c.id, Cooldown: reason != backendUnavailable,
+		Track: reason == planExpired && work.statusHash != "", LateMs: backendLateBudget.Milliseconds(),
 	})
 	if err != nil {
 		return err

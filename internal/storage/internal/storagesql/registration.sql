@@ -17,7 +17,33 @@ SELECT id::text FROM storage_datasets WHERE provider_id = sqlc.arg(provider_id)
 UPDATE storage_datasets SET eligible = sqlc.arg(eligible)
 WHERE id = sqlc.arg(id)::text::uuid AND lost_at IS NULL;
 
--- name: MarkRegistrationLost :execrows
+-- name: LockLossProtection :many
+-- Only the reporter and unissued batches are mutated. Other placements stop
+-- counting through the registration and retain their own reconciliation work.
+SELECT locked.batch_id::text AS batch_id FROM (
+    SELECT b.id AS batch_id
+    FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+    JOIN storage_batch_entries e ON e.batch_id = b.id
+    JOIN piece_work p ON (p.piece_cid, p.required_profile) = (e.piece_cid, d.profile)
+    WHERE b.dataset_id = sqlc.arg(dataset_id)::text::uuid
+        AND (b.id = nullif(sqlc.arg(reporter)::text, '')::uuid OR (b.issued_at IS NULL AND b.abandoned_at IS NULL))
+    ORDER BY p.piece_cid, p.required_profile FOR UPDATE OF p
+) locked GROUP BY locked.batch_id ORDER BY locked.batch_id;
+
+-- name: LockRegistration :one
+SELECT id::text FROM storage_datasets WHERE id = sqlc.arg(id)::text::uuid FOR UPDATE;
+
+-- name: LockLossBatches :many
+SELECT id::text FROM storage_batches
+WHERE dataset_id = sqlc.arg(dataset_id)::text::uuid
+    AND (id = nullif(sqlc.arg(reporter)::text, '')::uuid OR (issued_at IS NULL AND abandoned_at IS NULL))
+ORDER BY storage_batches.id FOR UPDATE;
+
+-- name: LockLossIO :exec
+SELECT id FROM storage_io WHERE id IN (SELECT unnest(sqlc.arg(batch_ids)::text[])::uuid)
+ORDER BY id FOR UPDATE;
+
+-- name: MarkRegistrationLost :exec
 UPDATE storage_datasets SET eligible = false, lost_at = coalesce(lost_at, clock_timestamp()) WHERE id = sqlc.arg(id)::text::uuid;
 
 -- name: AbandonUnissuedRegistrationBatches :exec
