@@ -155,9 +155,8 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 			logger.Warn("trace flush failed", "reason", errorClass(err))
 		}
 	}()
-	transactions := txmanager.NewStore(pool, txmanager.Wakes{Dataset: proving.WakeDataset})
-	admissions := clientservice.NewStore(pool, transactions, storageDB).
-		WithProofWorkRegister(proving.RegisterDataset)
+	transactions := txmanager.NewStore(pool)
+	admissions := clientservice.NewStore(pool, transactions, storageDB)
 	workDB := proving.NewStore(pool)
 	required, err := admissions.RequiredDeployments(startup)
 	if err != nil {

@@ -135,11 +135,11 @@ WHERE a.id = $1 FOR NO KEY UPDATE OF s;
 
 -- name: LockClaim :one
 WITH locked AS MATERIALIZED (
-    SELECT id, caller_module, wake_key, sender_nonce, receipt_block_hash, validated_branch,
+    SELECT id, caller_module, wake_key, chain_id, sender_nonce, receipt_block_hash, validated_branch,
         expected_entry_count, expected_dataset_id, generation, lease_until
     FROM tx_requests WHERE id = sqlc.arg(id) FOR UPDATE
 )
-SELECT l.caller_module, l.wake_key, l.sender_nonce, (s.request_id IS NOT NULL)::boolean AS signed,
+SELECT l.caller_module, l.wake_key, l.chain_id, l.sender_nonce, (s.request_id IS NOT NULL)::boolean AS signed,
     (replacement.request_id IS NOT NULL)::boolean AS has_cancellation,
     l.receipt_block_hash, l.validated_branch, l.expected_entry_count, l.expected_dataset_id
 FROM locked l LEFT JOIN tx_attempts s ON s.request_id = l.id AND s.attempt_number = 1

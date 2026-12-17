@@ -215,14 +215,8 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission
 			precondition = &txmanager.AppendPrecondition{Creation: *a.AppendCreation, ClientDatasetID: a.ClientDatasetID,
 				Payer: common.HexToAddress(a.AddNonce.Payer), Payee: common.HexToAddress(a.Payee)}
 		}
-		if err := s.transactions.EnqueueClient(ctx, tx, admissionID, datasetRef,
-			a.Call, a.FWSS, int32(n), a.DatasetID, precondition); err != nil {
-			return err
-		}
-		if a.CreateNonce != nil && s.registerProofWork != nil {
-			return s.registerProofWork(ctx, tx, datasetRef, a.AddNonce.ChainID)
-		}
-		return nil
+		return s.transactions.EnqueueClient(ctx, tx, admissionID, datasetRef,
+			a.Call, a.FWSS, int32(n), a.DatasetID, precondition)
 	})
 	if errors.Is(err, ErrConflict) {
 		// Resolve exact replay first; it does not depend on the current publication.

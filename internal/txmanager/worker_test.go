@@ -27,7 +27,7 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	work := newTxStore(pools[0])
+	work := txmanager.NewStore(pools[0])
 	admissions := admissionsForTest(pools[0], work)
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	admission := must(admissions.Accept(ctx, input))(t)
@@ -50,7 +50,7 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	}
 	cfg := evm.Config{ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender),
 		Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress("0x" + strings.Repeat("b", 40))}
-	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	wrong := txmanager.New(txmanager.NewStore(pools[1]), chain, cfg, obs, logger, nil)
 	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
 	cfg.FWSS = common.HexToAddress(deployment.FWSS)
 	right := txmanager.New(work, chain, cfg, obs, logger, nil)
@@ -65,7 +65,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	acceptor := admissionsForTest(pools[0], newTxStore(pools[0]))
+	acceptor := admissionsForTest(pools[0], txmanager.NewStore(pools[0]))
 	input := acceptance(scopedUploads(t, ctx, acceptor), 81)
 	value, ok := uint256.FromBig(new(big.Int).Lsh(big.NewInt(1), 255))
 	if !ok {
@@ -98,7 +98,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	obs, logger := workerTelemetry(t, ctx)
 
 	// No request, operation ID, or wake is handed to the fresh worker.
-	work := newTxStore(pools[1])
+	work := txmanager.NewStore(pools[1])
 	worker := txmanager.New(work, chain, scope, obs, logger, nil)
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
@@ -113,7 +113,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
+	workOne, workTwo := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	input := acceptance(scopedUploads(t, ctx, one), 81)
 	input.Call.Value = uint256.FromUint64(7)
@@ -263,7 +263,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	initialWork := newTxStore(pools[0])
+	initialWork := txmanager.NewStore(pools[0])
 	reader := admissionsForTest(pools[0], initialWork)
 	uploads := scopedUploads(t, ctx, reader)
 	input := acceptance(uploads, 81)
@@ -316,7 +316,7 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 		},
 	}
 	initial := txmanager.New(initialWork, chain, scope, obs, logger, nil)
-	recovery := txmanager.New(newTxStore(pools[1]), chain, scope, obs, logger, nil)
+	recovery := txmanager.New(txmanager.NewStore(pools[1]), chain, scope, obs, logger, nil)
 	reconcile := func(worker *txmanager.Worker, calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -521,7 +521,7 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	pool := pools[0]
 	requireError(t, postgres.Migrate(ctx, pool), nil)
 	installDeployment(t, ctx, pool, deployment.FWSS)
-	transactions := newTxStore(pool)
+	transactions := txmanager.NewStore(pool)
 	admissions := admissionsForTest(pool, transactions)
 	uploads := scopedUploads(t, ctx, admissions)
 	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21, 0)
@@ -564,7 +564,7 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 			return false, nil
 		},
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, cfg, obs, logger, nil)
 	reconcile := func(want ...string) {
 		t.Helper()
 		chain.want = want
@@ -596,7 +596,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	pool := pools[0]
 	requireError(t, postgres.Migrate(ctx, pool), nil)
 	installDeployment(t, ctx, pool, deployment.FWSS)
-	requests := newTxStore(pool)
+	requests := txmanager.NewStore(pool)
 	admissions := admissionsForTest(pool, requests)
 	uploads := scopedUploads(t, ctx, admissions)
 	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21, 31)
@@ -642,7 +642,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 		}
 		return cancellation
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, cfg, obs, logger, nil)
 	pass := func(want ...string) {
 		t.Helper()
 		chain.want = want

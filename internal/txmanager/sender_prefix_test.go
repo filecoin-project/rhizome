@@ -19,7 +19,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	requests := newTxStore(pools[0])
+	requests := txmanager.NewStore(pools[0])
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	admissionSigned := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
@@ -45,7 +45,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 			return false
 		},
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
 	pass := func(calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -108,7 +108,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	requests := newTxStore(pools[0])
+	requests := txmanager.NewStore(pools[0])
 	lower, call := enqueueProof(t, ctx, pools[0], requests)
 	obs, logger := workerTelemetry(t, ctx)
 
@@ -136,7 +136,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 		}
 		return nil
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
 	wakeOnly := func(id string) {
 		t.Helper()
 		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = CASE WHEN id = $1::text::uuid

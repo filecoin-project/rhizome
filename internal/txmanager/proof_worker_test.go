@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -14,6 +15,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/proving"
+	"github.com/filecoin-project/rhizome/internal/proving/proofwork"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
@@ -38,7 +40,7 @@ func enqueueProof(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *
 			WHERE chain_id = $1 AND payer = 'test-payer' AND client_dataset_id = 21`, deployment.ChainID).Scan(&wake); err != nil {
 			return err
 		}
-		if err := proving.RegisterDataset(ctx, tx, wake, deployment.ChainID); err != nil {
+		if err := proofwork.WakeDataset(ctx, tx, wake, deployment.ChainID); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO proof_actions
@@ -58,7 +60,7 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	otherFWSS := "0x" + strings.Repeat("b", 40)
-	store := newTxStore(pools[0])
+	store := txmanager.NewStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	required := must(store.RequiredScopes(ctx))(t)
 	if len(required) != 1 || required[0] != (txmanager.ExecutionScope{
@@ -70,7 +72,7 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	chain := &takeoverChain{t: t}
 	cfg := proofConfig(call)
 	cfg.FWSS = common.HexToAddress(otherFWSS)
-	wrong := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger,
+	wrong := txmanager.New(txmanager.NewStore(pools[1]), chain, cfg, obs, logger,
 		&proofPolicyFixture{t: t, id: id, call: call})
 	requireError(t, wrong.ReconcileOne(ctx, ctx), txmanager.ErrNotFound)
 	cfg.FWSS = common.HexToAddress(deployment.FWSS)
@@ -88,7 +90,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	first, next := newTxStore(pools[0]), newTxStore(pools[1])
+	first, next := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	id, call := enqueueProof(t, ctx, pools[0], first)
 	cfg := proofConfig(call)
 	obs, logger := workerTelemetry(t, ctx)
@@ -214,8 +216,11 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	store := newTxStore(pools[0])
+	store := txmanager.NewStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
+	queue := proving.NewStore(pools[0])
+	lease := must(queue.Claim(ctx, call.ChainID, time.Minute))(t)
+	requireError(t, queue.Finish(ctx, lease, -time.Microsecond), nil)
 	obs, logger := workerTelemetry(t, ctx)
 	chain := &takeoverChain{t: t}
 	worker := txmanager.New(store, chain, proofConfig(call), obs, logger, &proofPolicyFixture{t: t, id: id, call: call})
@@ -225,20 +230,14 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	if !request.Outcome.Stopped || request.Outcome.Receipt != nil || request.Signed != nil {
 		t.Fatalf("obsolete unissued proof did not stop without an attempt: %+v", request)
 	}
-	var due bool
-	requireError(t, pools[0].QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM tx_requests r JOIN proof_dataset_work w ON w.dataset_id = r.wake_key
-		WHERE r.id = $1 AND w.due_at <= clock_timestamp())`, id).Scan(&due), nil)
-	if !due {
-		t.Fatal("terminal proof outcome did not make its caller due")
-	}
+	must(queue.Claim(ctx, call.ChainID, time.Minute))(t)
 }
 
 func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 1)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	store := newTxStore(pools[0])
+	store := txmanager.NewStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
 	obs, logger := workerTelemetry(t, ctx)
 	policy := &proofPolicyFixture{t: t, id: id, call: call, valid: true}

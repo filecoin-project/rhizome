@@ -215,29 +215,17 @@ func (q *Queries) LatestApplicableProofs(ctx context.Context, chainID int64) ([]
 	return items, nil
 }
 
-const registerDataset = `-- name: RegisterDataset :exec
+const wakeDataset = `-- name: WakeDataset :exec
 INSERT INTO proof_dataset_work (dataset_id, chain_id) VALUES ($1, $2)
-ON CONFLICT (dataset_id) DO NOTHING
+ON CONFLICT (dataset_id) DO UPDATE SET due_at = least(proof_dataset_work.due_at, excluded.due_at)
 `
 
-type RegisterDatasetParams struct {
+type WakeDatasetParams struct {
 	DatasetID pgtype.UUID
 	ChainID   int64
 }
 
-func (q *Queries) RegisterDataset(ctx context.Context, arg RegisterDatasetParams) error {
-	_, err := q.db.Exec(ctx, registerDataset, arg.DatasetID, arg.ChainID)
+func (q *Queries) WakeDataset(ctx context.Context, arg WakeDatasetParams) error {
+	_, err := q.db.Exec(ctx, wakeDataset, arg.DatasetID, arg.ChainID)
 	return err
-}
-
-const wakeDataset = `-- name: WakeDataset :execrows
-UPDATE proof_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE dataset_id = $1
-`
-
-func (q *Queries) WakeDataset(ctx context.Context, datasetID pgtype.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, wakeDataset, datasetID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
+	"github.com/filecoin-project/rhizome/internal/proving/proofwork"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
@@ -32,7 +33,7 @@ import (
 func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	first, next := NewStore(pools[0]), NewStore(pools[1])
-	requests := txmanager.NewStore(pools[1], txmanager.Wakes{Dataset: WakeDataset})
+	requests := txmanager.NewStore(pools[1])
 	admissions := clientservice.NewStore(pools[1], requests, storage.New(pools[1]))
 	value, ok := uint256.FromBig(new(big.Int).Lsh(big.NewInt(9), 128))
 	if !ok {
@@ -111,7 +112,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	// transaction holds the Client dataset lock. The publish must not need
 	// that lock, and the pending wake must survive the worker's finish.
 	requireProofError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
-		return WakeDataset(ctx, tx, takeover.datasetID)
+		return proofwork.WakeDataset(ctx, tx, takeover.datasetID, cfg.ChainID)
 	}))
 	active, err := first.Claim(ctx, cfg.ChainID, time.Minute)
 	if err != nil {
@@ -141,7 +142,7 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	cfg := evm.Config{ChainID: 314159, FWSS: common.HexToAddress("0x4"),
 		Verifier: common.HexToAddress("0x2"), Sender: common.HexToAddress("0x1")}
 	saved := NewStore(pool)
-	requests := txmanager.NewStore(pool, txmanager.Wakes{Dataset: WakeDataset})
+	requests := txmanager.NewStore(pool)
 	admissions := clientservice.NewStore(pool, requests, storage.New(pool))
 	client := newProofClientDataset(t, ctx, pool, requests, cfg, 72)
 	incarnation, err := admissions.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
@@ -230,7 +231,7 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	cfg := evm.Config{ChainID: 314159, FWSS: common.HexToAddress("0x4"),
 		Verifier: common.HexToAddress("0x2"), Sender: common.HexToAddress("0x1")}
 	saved := NewStore(pool)
-	requests := txmanager.NewStore(pool, txmanager.Wakes{Dataset: WakeDataset})
+	requests := txmanager.NewStore(pool)
 	stored := storage.New(pool)
 	worker := NewWorker(saved, clientservice.NewStore(pool, requests, stored), nil, requests, nil, cfg, nil, nil)
 	const dataset = uint64(72)
@@ -466,9 +467,6 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 		if err := tx.QueryRow(ctx, `INSERT INTO client_datasets (chain_id, payer, payee, client_dataset_id, required_profile)
 			VALUES ($1, $2, $2, 42, $3) RETURNING id, gen_random_uuid()`,
 			cfg.ChainID, call.Sender, placementprofile.Standard).Scan(&f.datasetID, &f.requestID); err != nil {
-			return err
-		}
-		if err := RegisterDataset(ctx, tx, f.datasetID, cfg.ChainID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO client_admissions (id, client_dataset_ref,

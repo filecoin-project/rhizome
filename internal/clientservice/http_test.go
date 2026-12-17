@@ -357,8 +357,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, err, nil)
 	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
-	wakes := txmanager.Wakes{}
-	writerWork, worker := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
+	writerWork, worker := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	admissions := NewStore(pools[0], writerWork, storage.New(pools[0]))
 	reader := NewStore(pools[1], worker, storage.New(pools[1]))
 	db := &disconnectStore{Store: admissions, disconnect: disconnect}

@@ -26,7 +26,7 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	cfg := evm.Config{ChainID: 314159, FWSS: common.HexToAddress("0x4"),
 		Verifier: common.HexToAddress("0x2"), Sender: common.HexToAddress("0x1")}
 	saved := NewStore(pool)
-	requests := txmanager.NewStore(pool, txmanager.Wakes{Dataset: WakeDataset})
+	requests := txmanager.NewStore(pool)
 	admissions := clientservice.NewStore(pool, requests, storage.New(pool))
 	worker := NewWorker(saved, admissions, nil, requests, nil, cfg, nil, nil)
 	client := newProofClientDataset(t, ctx, pool, requests, cfg, 72)
