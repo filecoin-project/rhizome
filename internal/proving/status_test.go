@@ -41,7 +41,7 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	claimRequest := func(id pgtype.UUID) txmanager.Claim {
 		t.Helper()
 		forceProofRequestDue(t, ctx, pool, id)
-		return txfixture.Claim(t, ctx, requests, id.String())
+		return txfixture.Claim(t, ctx, requests, cfg, id.String())
 	}
 	record := func(id pgtype.UUID, receipt txmanager.Receipt) {
 		t.Helper()

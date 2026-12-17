@@ -5,9 +5,9 @@ FROM tx_request_evidence a
 WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_applies;
 
 -- name: TrackedCreationAttempt :one
-SELECT s.signed_hash, a.calldata, a.value
+SELECT s.signed_hash, s.signed_bytes, a.sender_nonce, a.calldata, a.value
 FROM tx_requests a JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL;
+WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.sender_nonce IS NOT NULL;
 
 -- name: TrackedCreationSigned :one
 SELECT EXISTS (

@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
@@ -51,10 +51,10 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	serve, migrate := command == "serve", command == "migrate"
 	operator := command == "register-backend-dataset" || command == "set-backend-dataset-eligible" || command == "mark-backend-dataset-lost"
-	if !serve && !migrate && !operator || (serve || migrate) && len(args) != 0 {
+	if !serve && !migrate && !operator || !operator && len(args) != 0 {
 		return errors.New("usage: rhizome [serve|migrate|register-backend-dataset|set-backend-dataset-eligible|mark-backend-dataset-lost]")
 	}
-	cfg, err := loadConfigMode(serve, operator)
+	cfg, err := loadConfig(command)
 	if err != nil {
 		return err
 	}
@@ -67,6 +67,29 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
 	poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "2000"
 	poolCfg.AfterConnect = pgcodec.AfterConnect
+	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var chains map[int64]*ethclient.Client
+	if !operator {
+		backend, closeBackend, err := evm.Dial(startup, cfg.backend.RPCURL, cfg.backend.ChainID)
+		if err != nil {
+			return diagnostic("could not verify backend network identity", err)
+		}
+		defer closeBackend()
+		chains = map[int64]*ethclient.Client{cfg.backend.ChainID: backend}
+		for _, client := range cfg.clients {
+			id := client.chain.ChainID
+			if chains[id] != nil {
+				continue
+			}
+			chain, closeChain, err := evm.Dial(startup, client.rpcURL, id)
+			if err != nil {
+				return diagnostic("could not verify client network identity", err)
+			}
+			defer closeChain()
+			chains[id] = chain
+		}
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return diagnostic("could not initialize PostgreSQL pool", err)
@@ -75,18 +98,6 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	backendBinding := cfg.backend.binding()
 	backendDeployment := cfg.backend.deployment()
 	storageDB := storage.New(pool)
-	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if !operator {
-		if err := checkNetwork(startup, cfg.backend.RPCURL, cfg.backend.ChainID); err != nil {
-			return diagnostic("could not verify backend network identity", err)
-		}
-		for _, client := range cfg.clients {
-			if err := checkNetwork(startup, client.rpcURL, client.chain.ChainID); err != nil {
-				return diagnostic("could not verify client network identity", err)
-			}
-		}
-	}
 	if migrate {
 		if err := postgres.Install(startup, pool, func(ctx context.Context, tx pgx.Tx) error {
 			for _, client := range cfg.clients {
@@ -162,7 +173,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err := requireDeployments(cfg.clients, required); err != nil {
 		return err
 	}
-	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg, signer)
+	protectionCfg, clientCfg, closeProviders, err := configureProviders(startup, cfg, chains[cfg.backend.ChainID].Client(), signer)
 	defer closeProviders()
 	if err != nil {
 		return err
@@ -174,18 +185,12 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 	clientCfg.HasEnoughEligibleDestinations = protection.HasEnoughEligibleDestinations
 	for _, client := range cfg.clients {
-		clientSigner := signer.Bind(signerScope(client))
-		chain, err := evm.Dial(startup, client.rpcURL, client.chain, clientSigner)
+		rpcClient := chains[client.chain.ChainID]
+		chain, err := evm.New(client.chain, rpcClient, signer.Bind(signerScope(client)))
 		if err != nil {
-			return diagnostic("could not verify client chain", err)
+			return err
 		}
-		defer chain.Close()
-		proofRPC, err := rpc.DialContext(startup, client.rpcURL)
-		if err != nil {
-			return diagnostic("could not initialize proving chain access", err)
-		}
-		defer proofRPC.Close()
-		prover, err := proving.NewAdapter(proving.Config{Verifier: client.chain.Verifier, FWSS: client.chain.FWSS, Sender: client.chain.Sender}, proofRPC)
+		prover, err := proving.NewAdapter(proving.Config{Verifier: client.chain.Verifier, FWSS: client.chain.FWSS, Sender: client.chain.Sender}, rpcClient.Client())
 		if err != nil {
 			return err
 		}

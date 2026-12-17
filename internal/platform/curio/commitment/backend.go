@@ -15,7 +15,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/signer/signerwire"
@@ -28,8 +27,7 @@ import (
 const maxCalldata = 64<<10 - 128 - 3 // FEVM envelope, signature, and CBOR string header
 
 type Config struct {
-	RPCURL, ServiceURL           string
-	ChainID                      *big.Int
+	ServiceURL                   string
 	Verifier, FWSS, Payer, Payee common.Address
 	Depth                        uint64 // blocks after inclusion; zero defaults to two
 }
@@ -46,8 +44,9 @@ type Client struct {
 	http   *http.Client
 }
 
-func Open(ctx context.Context, cfg Config, signer Signer) (*Client, error) {
-	if cfg.RPCURL == "" || cfg.ChainID == nil || cfg.ChainID.Sign() <= 0 || cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) || cfg.Payer == (common.Address{}) || cfg.Payee == (common.Address{}) || cfg.Payer == cfg.Payee || signer == nil {
+// New borrows the RPC verified for the backend chain and owns its Curio HTTP client.
+func New(cfg Config, chain *rpc.Client, signer Signer) (*Client, error) {
+	if chain == nil || !cfg.validBinding() || signer == nil {
 		return nil, errors.New("backend requires chain RPC, verifier, FWSS, distinct MSP payer and Curio payee, and signer")
 	}
 	u, err := url.Parse(cfg.ServiceURL)
@@ -57,20 +56,8 @@ func Open(ctx context.Context, cfg Config, signer Signer) (*Client, error) {
 	if cfg.Depth == 0 {
 		cfg.Depth = 2
 	}
-	chain, err := ethclient.DialContext(ctx, cfg.RPCURL)
-	if err != nil {
-		return nil, fmt.Errorf("dial backend chain: %w", err)
-	}
-	id, err := chain.ChainID(ctx)
-	if err != nil || id.Cmp(cfg.ChainID) != 0 {
-		chain.Close()
-		if err != nil {
-			return nil, fmt.Errorf("read backend chain ID: %w", err)
-		}
-		return nil, fmt.Errorf("backend chain ID %s does not match configured chain ID %s", id, cfg.ChainID)
-	}
 	transport := &http.Transport{MaxResponseHeaderBytes: 32 << 10, IdleConnTimeout: 90 * time.Second}
-	return &Client{cfg: cfg, chain: chain.Client(), signer: signer,
+	return &Client{cfg: cfg, chain: chain, signer: signer,
 		base: strings.TrimRight(u.String(), "/"), http: &http.Client{
 			Timeout:       30 * time.Second,
 			Transport:     transport,
@@ -78,10 +65,13 @@ func Open(ctx context.Context, cfg Config, signer Signer) (*Client, error) {
 		}}, nil
 }
 
-func (c *Client) Close() {
-	c.http.CloseIdleConnections()
-	c.chain.Close()
+func (cfg Config) validBinding() bool {
+	return cfg.Verifier != (common.Address{}) && cfg.FWSS != (common.Address{}) &&
+		cfg.Payer != (common.Address{}) && cfg.Payee != (common.Address{}) && cfg.Payer != cfg.Payee
 }
+
+// Close releases only the Curio HTTP transport.
+func (c *Client) Close() { c.http.CloseIdleConnections() }
 
 // Operation freezes the exact AddPieces request and its expected status
 // identity. Persist it before allowing the request to escape.

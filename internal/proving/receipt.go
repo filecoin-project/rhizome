@@ -1,9 +1,7 @@
 package proving
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,27 +13,43 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
-	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
 // Receipt returns canonical inclusion of the exact signed attempt. Success
 // denotes the intended effect; execution on a different creation or period
-// consumes the nonce but is not evidence for the saved action. Raw retains the
-// original RPC status. Missing or orphaned inclusion remains unresolved.
-func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, action *Action, incarnation clientservice.DatasetIncarnation) (*evm.Inclusion, error) {
+// consumes the nonce but is not evidence for the saved action.
+func (a *Adapter) Receipt(ctx context.Context, attempt evm.Signed, chainID int64, nonce uint64, action *Action, incarnation clientservice.DatasetIncarnation) (*evm.Inclusion, error) {
 	call := action.Call()
-	return a.receipt(ctx, hash, action.Dataset(), call.Data, call.Value, func(ctx context.Context, view evm.View, logs []*types.Log) (bool, error) {
-		applies, err := a.creationApplies(ctx, view, incarnation)
-		if err != nil || !applies {
-			return false, err
-		}
+	receipt, err := attempt.ReadReceipt(ctx, a.client, chainID, a.cfg.Sender, a.cfg.Verifier, nonce, call.Data, call.Value)
+	if err != nil || receipt == nil {
+		return nil, err
+	}
+	dataset := action.Dataset()
+	out := &evm.Inclusion{BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber, DataSetID: &dataset}
+	if !receipt.Success {
+		return out, nil
+	}
+	applies, err := a.creationApplies(ctx, receipt.View, incarnation)
+	if err != nil {
+		return nil, err
+	}
+	if applies {
 		if action.Kind() == Prove {
-			return a.proofEffect(ctx, view, action.state, call.Value, logs)
+			out.Success, err = a.proofEffect(ctx, receipt.View, action.state, call.Value, receipt.Logs)
+		} else {
+			out.Success, err = a.transitionEffect(ctx, receipt.View, action.state, receipt.Logs)
 		}
-		return a.transitionEffect(ctx, view, action.state, logs)
-	})
+		if err != nil {
+			return nil, err
+		}
+	}
+	ok, err := receipt.Canonical(ctx, a.client)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Cancellation prepares an inert same-nonce replacement against a fresh
@@ -78,110 +92,19 @@ func cancellationData(dataset uint64) ([]byte, error) {
 }
 
 // ReceiptCancellation treats both statuses as canonical nonce consumption.
-func (a *Adapter) ReceiptCancellation(ctx context.Context, hash common.Hash, dataset uint64) (*evm.Inclusion, error) {
+func (a *Adapter) ReceiptCancellation(ctx context.Context, attempt evm.Signed, chainID int64, nonce, dataset uint64) (*evm.Inclusion, error) {
 	data, err := cancellationData(dataset)
 	if err != nil {
 		return nil, err
 	}
-	return a.receipt(ctx, hash, dataset, data, uint256.Int{}, func(_ context.Context, _ evm.View, logs []*types.Log) (bool, error) {
-		if len(logs) != 0 {
-			return false, errors.New("inert cancellation emitted logs")
-		}
-		return true, nil
-	})
-}
-
-type effectChecker func(context.Context, evm.View, []*types.Log) (bool, error)
-
-func (a *Adapter) receipt(ctx context.Context, hash common.Hash, dataset uint64, data []byte, value uint256.Int, effect effectChecker) (*evm.Inclusion, error) {
-	if hash == (common.Hash{}) {
-		return nil, errors.New("a saved proving transaction hash is required")
-	}
-	var raw json.RawMessage
-	if err := a.client.CallContext(ctx, &raw, "eth_getTransactionReceipt", hash); err != nil {
-		return nil, fmt.Errorf("read proving receipt: %w", err)
-	}
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil, nil
-	}
-	var wire struct {
-		Status *hexutil.Uint64
-		Index  *hexutil.Uint64 `json:"transactionIndex"`
-		From   *common.Address
-		To     *common.Address
-	}
-	var receipt types.Receipt
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return nil, fmt.Errorf("decode proving receipt identity: %w", err)
-	}
-	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return nil, fmt.Errorf("decode proving receipt: %w", err)
-	}
-	if wire.Status == nil || uint64(*wire.Status) > 1 || wire.Index == nil || wire.From == nil || *wire.From != a.cfg.Sender || wire.To == nil || *wire.To != a.cfg.Verifier ||
-		receipt.TxHash != hash || receipt.BlockHash == (common.Hash{}) || receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() {
-		return nil, errors.New("invalid proving receipt identity")
-	}
-	view := evm.View{BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber.Uint64()}
-	index := uint64(*wire.Index)
-	inBlock, err := a.receiptBlock(ctx, view, hash, index)
-	if err != nil || !inBlock {
+	receipt, err := attempt.ReadReceipt(ctx, a.client, chainID, a.cfg.Sender, a.cfg.Verifier, nonce, data, uint256.Int{})
+	if err != nil || receipt == nil {
 		return nil, err
 	}
-	var txRaw json.RawMessage
-	if err := a.client.CallContext(ctx, &txRaw, "eth_getTransactionByHash", hash); err != nil {
-		return nil, fmt.Errorf("read mined proving transaction: %w", err)
+	if len(receipt.Logs) != 0 {
+		return nil, errors.New("inert cancellation emitted logs")
 	}
-	if len(txRaw) == 0 || bytes.Equal(txRaw, []byte("null")) {
-		return nil, nil
-	}
-	var tx types.Transaction
-	if err := json.Unmarshal(txRaw, &tx); err != nil {
-		return nil, fmt.Errorf("decode mined proving transaction: %w", err)
-	}
-	if tx.Hash() != hash || tx.Type() != types.DynamicFeeTxType || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier || !bytes.Equal(tx.Data(), data) {
-		return nil, errors.New("mined transaction differs from the saved proving call")
-	}
-	if amount, ok := uint256.FromBig(tx.Value()); !ok || amount != value {
-		return nil, errors.New("mined transaction value differs from the saved proving call")
-	}
-	from, err := types.Sender(types.NewLondonSigner(tx.ChainId()), &tx)
-	if err != nil || from != a.cfg.Sender {
-		return nil, errors.New("mined proving transaction has an unexpected sender")
-	}
-	out := &evm.Inclusion{BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, DataSetID: &dataset, Raw: raw}
-	if uint64(*wire.Status) == types.ReceiptStatusSuccessful {
-		sequence := chainevidence.LogSequence{TxHash: hash, BlockHash: view.BlockHash, BlockNumber: view.BlockNumber, TxIndex: index}
-		for _, log := range receipt.Logs {
-			if !sequence.Accept(log) {
-				return nil, errors.New("invalid proving receipt log position")
-			}
-		}
-		out.Success, err = effect(ctx, view, receipt.Logs)
-		if err != nil {
-			return nil, err
-		}
-	} else if len(receipt.Logs) != 0 {
-		return nil, errors.New("reverted proving receipt contains logs")
-	}
-	inBlock, err = a.receiptBlock(ctx, view, hash, index)
-	if err != nil || !inBlock {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (a *Adapter) receiptBlock(ctx context.Context, view evm.View, hash common.Hash, index uint64) (bool, error) {
-	b, err := chainevidence.CanonicalBlock(ctx, a.client, view.BlockNumber, view.BlockHash)
-	if err != nil {
-		return false, fmt.Errorf("read proving receipt block: %w", err)
-	}
-	if b == nil {
-		return false, nil
-	}
-	if !b.HasTransaction(index, hash) {
-		return false, errors.New("proving transaction not at its reported canonical block position")
-	}
-	return true, nil
+	return &evm.Inclusion{BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber, DataSetID: &dataset, Success: receipt.Success}, nil
 }
 
 func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, value uint256.Int, logs []*types.Log) (bool, error) {

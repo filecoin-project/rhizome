@@ -1,19 +1,15 @@
 package main
 
 import (
-	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
 	"github.com/filecoin-project/rhizome/internal/platform/devnetwitness"
@@ -143,20 +139,4 @@ func validURL(s string, https bool) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.Hostname() != "" && u.User == nil && u.Fragment == "" && u.RawQuery == "" && !u.ForceQuery &&
 		(u.Scheme == "https" || !https && u.Scheme == "http")
-}
-
-func checkNetwork(ctx context.Context, endpoint string, chainID int64) error {
-	client, err := rpc.DialContext(ctx, endpoint)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	var observed hexutil.Big
-	if err := client.CallContext(ctx, &observed, "eth_chainId"); err != nil {
-		return err
-	}
-	if id := (*big.Int)(&observed); !id.IsInt64() || id.Int64() != chainID {
-		return errors.New("chain RPC chain ID does not match configured identity")
-	}
-	return nil
 }

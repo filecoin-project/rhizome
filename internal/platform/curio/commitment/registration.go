@@ -7,7 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
@@ -25,29 +25,21 @@ type VerifiedRegistration struct {
 
 // VerifyRegistration verifies the exact creation and current binding of an
 // operator-provisioned dataset. It uses no signer or provider API.
-func VerifyRegistration(ctx context.Context, cfg Config, txHash common.Hash, datasetID, providerID uint64) (VerifiedRegistration, error) {
+func VerifyRegistration(ctx context.Context, endpoint string, chainID int64, cfg Config, txHash common.Hash, datasetID, providerID uint64) (VerifiedRegistration, error) {
 	if txHash == (common.Hash{}) || datasetID == 0 || providerID == 0 {
 		return VerifiedRegistration{}, errors.New("registration requires a creation transaction hash, verifier dataset ID, and FWSS provider ID")
 	}
-	if cfg.RPCURL == "" || cfg.ChainID == nil || cfg.ChainID.Sign() <= 0 || cfg.Verifier == (common.Address{}) ||
-		cfg.FWSS == (common.Address{}) || cfg.Payer == (common.Address{}) || cfg.Payee == (common.Address{}) || cfg.Payer == cfg.Payee {
+	if !cfg.validBinding() {
 		return VerifiedRegistration{}, errors.New("registration requires the pinned backend chain, verifier, FWSS, and distinct payer and payee")
 	}
 	if cfg.Depth == 0 {
 		cfg.Depth = 2
 	}
-	chain, err := ethclient.DialContext(ctx, cfg.RPCURL)
+	chain, closeRPC, err := evm.Dial(ctx, endpoint, chainID)
 	if err != nil {
-		return VerifiedRegistration{}, fmt.Errorf("dial backend chain: %w", err)
+		return VerifiedRegistration{}, err
 	}
-	defer chain.Close()
-	id, err := chain.ChainID(ctx)
-	if err != nil {
-		return VerifiedRegistration{}, fmt.Errorf("read backend chain ID: %w", err)
-	}
-	if id.Cmp(cfg.ChainID) != 0 {
-		return VerifiedRegistration{}, fmt.Errorf("backend chain ID %s does not match configured chain ID %s", id, cfg.ChainID)
-	}
+	defer closeRPC()
 	c := Client{cfg: cfg, chain: chain.Client()}
 	return c.verifyRegistration(ctx, txHash, datasetID, providerID)
 }

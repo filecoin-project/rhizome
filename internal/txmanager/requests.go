@@ -13,7 +13,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -87,7 +86,7 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 			return fmt.Errorf("%w: proof transaction requires its exact action and dataset work", ErrInvalid)
 		}
 	}
-	if err := senderlane.Ensure(ctx, tx, call.ChainID, call.Sender); err != nil {
+	if err := q.EnsureSender(ctx, transactions.EnsureSenderParams{ChainID: call.ChainID, Sender: call.Sender}); err != nil {
 		return err
 	}
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, WakeKey: wake,
@@ -168,10 +167,16 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 	return nil
 }
 
-// FWSSOwner resolves a normalized nonce key without changing the owner.
-func (s *Store) FWSSOwner(ctx context.Context, chainID int64, payer string, nonce uint256.Int) (string, pgtype.UUID, error) {
+type FWSSNonceOwner struct {
+	Module, Role        string
+	ID                  pgtype.UUID
+	AuthorizationDigest []byte
+}
+
+// FWSSOwner resolves a normalized nonce key without changing its binding.
+func (s *Store) FWSSOwner(ctx context.Context, chainID int64, payer string, nonce uint256.Int) (FWSSNonceOwner, error) {
 	row, err := s.q.FWSSOwner(ctx, transactions.FWSSOwnerParams{ChainID: chainID, Payer: payer, Nonce: nonce})
-	return row.OwnerModule, row.OperationID, err
+	return FWSSNonceOwner{Module: row.OwnerModule, Role: row.Role, ID: row.OperationID, AuthorizationDigest: row.AuthorizationDigest}, err
 }
 
 func (s *Store) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {

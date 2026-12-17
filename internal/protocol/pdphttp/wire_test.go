@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -184,97 +182,6 @@ func TestSubmissionNeverAcknowledgesAnErrorOrInvalidHash(t *testing.T) {
 				t.Fatalf("got HTTP %d, Location %q and body %q", w.Code, w.Header().Get("Location"), w.Body)
 			}
 		})
-	}
-}
-
-func TestPDPClientInteroperatesWithPrefixedCurio(t *testing.T) {
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "POST /service/pdp/data-sets/0/pieces":
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Error(err)
-				http.Error(w, "read request", http.StatusBadRequest)
-				return
-			}
-			if !jsonEqual(body, []byte(addJSON)) {
-				t.Errorf("append body = %s", body)
-			}
-			w.Header().Set("Location", "/pdp/data-sets/0/pieces/added/"+originalHash)
-			w.WriteHeader(http.StatusCreated)
-		case "POST /service/pdp/data-sets/create-and-add":
-			body, err := io.ReadAll(r.Body)
-			if err != nil || !jsonEqual(body, []byte(`{"recordKeeper":"0xf100",`+addJSON[1:])) {
-				t.Errorf("create body = %s; read error = %v", body, err)
-			}
-			w.Header().Set("Location", "/pdp/data-sets/created/"+originalHash)
-			w.WriteHeader(http.StatusCreated)
-		case "GET /service/pdp/data-sets/0/pieces/added/" + originalHash:
-			_, _ = io.WriteString(w, `{"txHash":"`+originalHash+`","dataSetId":0,"txStatus":"confirmed","pieceCount":2,"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[8,9],"confirmedTxHash":"`+replacementHash+`"}`)
-		case "GET /service/pdp/data-sets/created/" + originalHash:
-			_, _ = io.WriteString(w, `{"createMessageHash":"`+originalHash+`","txStatus":"confirmed","service":"curio","dataSetCreated":true,"ok":true,"dataSetId":0}`)
-		case "POST /service/uploads/preflight":
-			_, _ = io.WriteString(w, `{"uploadId":"u0","creationUrl":"https://curio.example/provider/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer s.Close()
-	c, err := NewClient(s.URL+"/service/", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var req AddRequest
-	if err := json.Unmarshal([]byte(addJSON), &req); err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	hash, err := c.AddPieces(ctx, 0, req)
-	if err != nil || hash != originalHash {
-		t.Fatalf("submitted hash = %q, error = %v", hash, err)
-	}
-	if hash, err := c.CreateAndAdd(ctx, CreateRequest{RecordKeeper: "0xf100", AddRequest: req}); err != nil || hash != originalHash {
-		t.Fatalf("create submitted hash = %q, error = %v", hash, err)
-	}
-	added, err := c.AddStatus(ctx, 0, hash)
-	if err != nil || !slices.Equal(added.ConfirmedPieceIDs, []uint64{8, 9}) || added.ConfirmedTxHash != replacementHash {
-		t.Fatalf("append status = %+v, error = %v", added, err)
-	}
-	created, err := c.CreateStatus(ctx, hash)
-	if err != nil || created.DataSetID == nil || *created.DataSetID != 0 || !created.DataSetCreated {
-		t.Fatalf("create status = %+v, error = %v", created, err)
-	}
-	route, err := c.Preflight(ctx, PreflightRequest{})
-	if err != nil || route.UploadID != "u0" || route.CreationURL != "https://curio.example/provider/tus" || route.UploadGrant != "grant" {
-		t.Fatalf("preflight = %+v, error = %v", route, err)
-	}
-}
-
-func TestPDPClientRejectsUncorrelatedAndOversizedResponses(t *testing.T) {
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/pdp/data-sets/0/pieces/added/" + originalHash:
-			_, _ = io.WriteString(w, `{"txHash":"`+originalHash+`","txStatus":"confirmed","piecesAdded":true}`)
-		case "/pdp/data-sets/created/" + originalHash:
-			_, _ = io.WriteString(w, `{"createMessageHash":"`+replacementHash+`","dataSetCreated":true,"ok":true,"dataSetId":4}`)
-		case "/uploads/preflight":
-			_, _ = io.WriteString(w, `{"uploadId":"u0","creationUrl":"https://curio.example/tus","uploadGrant":"grant","maxSize":4096,"creationExpiresAt":"2099-01-01T00:00:00Z"}`)
-			_, _ = io.WriteString(w, strings.Repeat(" ", maxJSONBytes))
-		}
-	}))
-	defer s.Close()
-	c, err := NewClient(s.URL, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.AddStatus(t.Context(), 0, originalHash); err == nil {
-		t.Fatal("missing dataset ID treated as zero")
-	}
-	if _, err := c.CreateStatus(t.Context(), originalHash); err == nil {
-		t.Fatal("a status reporting the replacement as the original was accepted")
-	}
-	if _, err := c.Preflight(t.Context(), PreflightRequest{}); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
-		t.Fatalf("oversized preflight response error = %v", err)
 	}
 }
 

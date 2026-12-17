@@ -120,7 +120,7 @@ An admission and its transaction request share one ID. The admission gets it at 
 
 | API | Contract |
 | --- | --- |
-| `Transactions.ClaimFWSS(tx, owner, claims)` | Insert sorted [FWSS nonce claims](storage-model.md#acceptance-records) for the operation. Return the existing owner on collision; the caller compares the complete authorization. |
+| `Transactions.ClaimFWSS(tx, owner, claims)` | Insert sorted [FWSS nonce claims](storage-model.md#acceptance-records) for the operation. On conflict, roll back and resolve the claim in a fresh snapshot. |
 | `Transactions.EnqueueClient(tx, admissionID, datasetKey, exactCall, …)` | Insert the exact call once, in the same commit as the admission. The Client replay path recovers the existing admission and hash rather than enqueuing again. |
 | `Transactions.GetRequest(requestID)` | Read the exact call, original hash and applicable outcome. An outcome awaiting revalidation cannot authorize a membership. |
 | `Storage.ScheduleProtection(tx, keys)` | Create or wake `(PieceCID, required profile)` work rows in canonical order, holding their locks until commit. No inline planning or copied demand. |
@@ -132,10 +132,10 @@ Follow the [shared lock order](storage-model.md#multi-piece-batches-and-lock-ord
 
 ### Acceptance and concurrent replay
 
-1. Authenticate and correlate the request, then look up its logical key through FWSS nonce claims. Recover an equivalent accepted request before admission checks; compare the complete envelope, including any creation claim.
+1. Look up the nonce claim to recover the route and client dataset ID needed to verify the signature. Authenticate before disclosing a collision or returning a saved hash. Recover an equivalent accepted request before admission checks using the [replay contract](execution-and-integrations.md#replay-behavior).
 2. For a new request, run mandatory contract preflight, validate the dataset binding and supported profile, and bind each signed PieceCID to the provider selected in its upload record. Apply the parked-source and other admission gates. Before returning a gate failure, recheck whether a concurrent attempt accepted the request.
 3. In one transaction, reserve the provisional dataset if creating, insert the admission and ordered entries, verify current source guarantees, and make the planning keys due. Claim nonces and enqueue the exact call with the dataset wake key. Retain each entry's upload attribution.
-4. On uniqueness conflict, roll back the complete transaction. Load the winning operation in a fresh transaction and compare its bound request. Recover an equivalent operation or return a conflict for different semantics/ownership.
+4. On uniqueness conflict, roll back the complete transaction. In a fresh snapshot, recover the winning operation only if its [bound request and ordered entries match](execution-and-integrations.md#logical-request-key).
 5. After commit, wait for persisted signed bytes/hash and submission work, then return `201` with the original hash in `Location`. Workers discover accepted work independently of the HTTP connection.
 
 Before commit, verify ordered indexes `0..N-1` (nonempty, one entry per signed occurrence), the source binding and qualifying current guarantee for each entry, nonce roles/digests, and the returned transaction ID. An earlier HEAD or an evidence merge that discarded a stale observation does not establish current source readiness.

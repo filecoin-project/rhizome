@@ -84,8 +84,7 @@ type PreflightResponse struct {
 	CreationExpiresAt time.Time `json:"creationExpiresAt"`
 }
 
-// HTTPError is either a remote HTTP error or an explicitly public error from a
-// server Backend. A server only exposes Backend errors of this type (4xx/5xx).
+// HTTPError is an explicitly public Backend error with a 4xx or 5xx status.
 type HTTPError struct {
 	StatusCode int
 	Message    string
@@ -100,10 +99,6 @@ func (e *HTTPError) Error() string {
 
 func piecesPath(dataSetID uint64) string {
 	return dataSetsPath + "/" + strconv.FormatUint(dataSetID, 10) + "/pieces"
-}
-
-func addedPath(dataSetID uint64, hash string) string {
-	return piecesPath(dataSetID) + "/added/" + hash
 }
 
 func normalizeHash(s string, allowBare bool) (string, bool) {
@@ -142,11 +137,9 @@ func ValidLoopbackURL(raw string) bool {
 
 // decodeJSON requires one non-null JSON value, including when the type permits
 // an object with all fields omitted. The caller bounds the underlying reader.
-func decodeJSON[T any](r io.Reader, dst *T, strict bool) error {
+func decodeJSON[T any](r io.Reader, dst *T) error {
 	dec := json.NewDecoder(r)
-	if strict {
-		dec.DisallowUnknownFields()
-	}
+	dec.DisallowUnknownFields()
 	var value *T
 	if err := dec.Decode(&value); err != nil {
 		return err
@@ -165,20 +158,9 @@ func decodeJSON[T any](r io.Reader, dst *T, strict bool) error {
 	return nil
 }
 
-func encodeJSON(value any) ([]byte, error) {
-	b, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxJSONBytes {
-		return nil, errors.New("JSON body exceeds limit")
-	}
-	return b, nil
-}
-
 func writeJSON(w http.ResponseWriter, value any) {
-	b, err := encodeJSON(value)
-	if err != nil {
+	b, err := json.Marshal(value)
+	if err != nil || len(b) > maxJSONBytes {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}

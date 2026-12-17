@@ -3,6 +3,7 @@ package clientservice
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log/slog"
 
@@ -177,13 +178,13 @@ func (a *service) verifyAuthorizationAgainstChain(ctx context.Context, req evm.R
 }
 
 func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key NonceKey) (AcceptedAdmission, error) {
-	prior, err := a.db.FindByNonce(ctx, key)
+	prior, err := a.db.findByNonce(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		return AcceptedAdmission{}, err
 	}
 	if errors.Is(err, ErrConflict) {
-		// A Storage claim has no retained client dataset ID. Authenticate the
-		// submitted route before disclosing the collision.
+		// Storage has no retained client route. Authenticate the submitted
+		// route before disclosing the collision.
 		if req.DataSetID == nil {
 			_, err = a.chain.VerifySignedRequest(req, nil)
 		} else {
@@ -202,7 +203,7 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 		retained = &prior.ClientDatasetID
 	}
 	intent, err := a.chain.VerifySignedRequest(req, retained)
-	if errors.Is(err, evm.ErrInvalidRequest) && req.DataSetID != nil && !sameDataset(prior.DatasetID, req.DataSetID) {
+	if errors.Is(err, evm.ErrInvalidRequest) && req.DataSetID != nil && !sameOptional(prior.DatasetID, req.DataSetID) {
 		// A different route can have a different client-chosen identifier.
 		// Only expose the collision to a caller who also authorized that request.
 		intent, _, err = a.verifyAuthorizationAgainstChain(ctx, req)
@@ -210,10 +211,12 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 	if err != nil {
 		return AcceptedAdmission{}, classifyChainError(err)
 	}
-	if prior.Client != a.client || prior.FWSS != a.deployment.FWSS || prior.AddNonce.Nonce != key.Nonce || !bytes.Equal(prior.Binding, intent.Binding) {
+	digest := sha256.Sum256(intent.Binding)
+	if prior.Role != "add" || prior.Client != a.client || prior.FWSS != a.deployment.FWSS || intent.AddNonce != key.Nonce ||
+		!sameOptional(prior.DatasetID, req.DataSetID) || !bytes.Equal(prior.Digest, digest[:]) {
 		return AcceptedAdmission{}, errNonceConflict
 	}
-	return prior.accepted(), nil
+	return prior.AcceptedAdmission, nil
 }
 
 func classifyChainError(err error) error {

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -14,7 +12,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
-	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -69,9 +66,7 @@ func TestPostgresProofWorkerClaimsOnlyItsScope(t *testing.T) {
 	}) {
 		t.Fatalf("retained execution scopes = %+v", required)
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	chain := &takeoverChain{t: t}
 	cfg := proofConfig(call)
 	cfg.FWSS = common.HexToAddress(otherFWSS)
@@ -96,13 +91,11 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	first, next := newTxStore(pools[0]), newTxStore(pools[1])
 	id, call := enqueueProof(t, ctx, pools[0], first)
 	cfg := proofConfig(call)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
-	fixture := &proofPolicyFixture{t: t, id: id, call: call, valid: true}
+	fixture := &proofPolicyFixture{t: t, id: id, call: call, valid: true, original: original, cancel: cancel, nonce: 31}
 	drain, loseOwner := context.WithCancel(ctx)
 	defer loseOwner()
 	chain := &proofTransportFixture{takeoverChain: &takeoverChain{
@@ -223,9 +216,7 @@ func TestPostgresProofWorkerStopsUnissuedProof(t *testing.T) {
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	chain := &takeoverChain{t: t}
 	worker := txmanager.New(store, chain, proofConfig(call), obs, logger, &proofPolicyFixture{t: t, id: id, call: call})
 	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
@@ -249,9 +240,7 @@ func TestPostgresProofWorkerRechecksAfterSigningAndReusesUnissuedNonce(t *testin
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	store := newTxStore(pools[0])
 	id, call := enqueueProof(t, ctx, pools[0], store)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	policy := &proofPolicyFixture{t: t, id: id, call: call, valid: true}
 	signed := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	chain := &takeoverChain{t: t, nonce: 31, want: []string{"sender nonce", "sign"},
@@ -312,6 +301,9 @@ type proofPolicyFixture struct {
 	mined, block common.Hash
 	lookups      []common.Hash
 	originalErr  error
+	original     evm.Signed
+	cancel       evm.Signed
+	nonce        uint64
 }
 
 func (p *proofPolicyFixture) assertAction(id pgtype.UUID, call txmanager.Call) {
@@ -327,19 +319,23 @@ func (p *proofPolicyFixture) CheckProof(_ context.Context, id pgtype.UUID, call 
 	return p.valid, nil
 }
 
-func (p *proofPolicyFixture) ProofReceipt(_ context.Context, id pgtype.UUID, call txmanager.Call, hash common.Hash, replacement bool) (*evm.Inclusion, error) {
+func (p *proofPolicyFixture) ProofReceipt(_ context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64, replacement bool) (*evm.Inclusion, error) {
 	p.assertAction(id, call)
-	if replacement != (hash == common.HexToHash("0x02")) {
-		p.t.Fatalf("incorrect receipt interpretation for attempt %s (replacement=%v)", hash, replacement)
+	want := p.original
+	if replacement {
+		want = p.cancel
 	}
-	p.lookups = append(p.lookups, hash)
+	if attempt.Hash != want.Hash || !bytes.Equal(attempt.Raw, want.Raw) || nonce != p.nonce {
+		p.t.Fatalf("wrong retained receipt attempt %s (%x), nonce %d, replacement=%v", attempt.Hash, attempt.Raw, nonce, replacement)
+	}
+	p.lookups = append(p.lookups, attempt.Hash)
 	if !replacement && p.originalErr != nil {
 		return nil, p.originalErr
 	}
-	if hash != p.mined {
+	if attempt.Hash != p.mined {
 		return nil, nil
 	}
-	return &evm.Inclusion{BlockHash: p.block, BlockNumber: 100, Success: !replacement, Raw: []byte("checked proof receipt")}, nil
+	return &evm.Inclusion{BlockHash: p.block, BlockNumber: 100, Success: !replacement}, nil
 }
 
 func (p *proofPolicyFixture) ProofCancellation(_ context.Context, id pgtype.UUID, call txmanager.Call) ([]byte, uint64, error) {

@@ -25,6 +25,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
@@ -35,7 +36,7 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 	}
 	testdb.Deployments(t, ctx, pools[0], chainevidence.Deployment{
 		ChainID: testDeployment.ChainID, FWSS: common.HexToAddress(testDeployment.FWSS),
-		Verifier: common.HexToAddress("0x" + strings.Repeat("d", 40)),
+		Verifier: testAdmissionConfig.Verifier,
 	})
 	wakes := txmanager.Wakes{}
 	writerWork, readerWork := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
@@ -53,10 +54,10 @@ func issueAdmission(t *testing.T, ctx context.Context, s *Store, id string, a Ad
 		}}
 	chain.Reconcile(t, ctx, s.transactions, cfg, nil)
 	chain.RequireBroadcast(t)
-	// ClaimDue is not deployment-scoped, so put this request ahead of other chains.
+	// Broadcast schedules a later receipt check. Make this attempt due now.
 	_, err := s.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, id)
 	requireError(t, err, nil)
-	return txfixture.ClaimIssued(t, ctx, s.transactions, id, nonce, signed)
+	return txfixture.ClaimIssued(t, ctx, s.transactions, cfg, id, nonce, signed)
 }
 
 func must[T any](value T, err error) func(*testing.T) T {
@@ -83,6 +84,10 @@ const (
 )
 
 var testDeployment = Deployment{ChainID: 314159, FWSS: "0x" + strings.Repeat("a", 40)}
+var testAdmissionConfig = evm.Config{
+	ChainID: testDeployment.ChainID, FWSS: common.HexToAddress(testDeployment.FWSS),
+	Sender: common.HexToAddress("0x" + strings.Repeat("c", 40)), Verifier: common.HexToAddress("0x" + strings.Repeat("d", 40)),
+}
 
 func testUploadConstraints() UploadConstraints {
 	return UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour)}
@@ -191,13 +196,32 @@ func withCreate(a Acceptance, nonce uint256.Int) Acceptance {
 	return a
 }
 
-func requireAcceptedAdmission(t *testing.T, got Admission, accepted AcceptedAdmission, input Acceptance) {
+func savedRequest(t *testing.T, ctx context.Context, s *Store, id string) txmanager.Request {
 	t.Helper()
-	if got.ID != accepted.ID || got.DatasetRef != accepted.DatasetRef || got.Signed != nil || got.Receipt != nil ||
-		!reflect.DeepEqual(got.AdmissionData, input.AdmissionData) || len(got.Entries) != len(input.Entries) {
-		t.Fatalf("persisted admission = %+v; want unsigned %+v for %+v", got, accepted, input)
+	var uid pgtype.UUID
+	requireError(t, uid.Scan(id), nil)
+	return must(s.transactions.GetRequest(ctx, uid))(t)
+}
+
+func savedEntries(t *testing.T, ctx context.Context, s *Store, id string) []Entry {
+	t.Helper()
+	rows := must(s.pool.Query(ctx, `SELECT upload_id::text, piece_cid FROM client_entries
+		WHERE admission_id = $1::text::uuid ORDER BY entry_index`, id))(t)
+	return must(pgx.CollectRows(rows, pgx.RowToStructByPos[Entry]))(t)
+}
+
+func requireAcceptedAdmission(t *testing.T, ctx context.Context, s *Store, accepted AcceptedAdmission, input Acceptance) {
+	t.Helper()
+	req := savedRequest(t, ctx, s, accepted.ID)
+	if req.Signed != nil || req.Outcome.Receipt != nil || !reflect.DeepEqual(req.Call, input.Call) ||
+		!sameOptional(req.AppendCreation, input.AppendCreation) {
+		t.Fatalf("persisted request = %+v; want unsigned original call and creation pin", req)
 	}
-	for i, entry := range got.Entries {
+	entries := savedEntries(t, ctx, s, accepted.ID)
+	if len(entries) != len(input.Entries) {
+		t.Fatalf("persisted %d entries, want %d", len(entries), len(input.Entries))
+	}
+	for i, entry := range entries {
 		if want := input.Entries[i].Entry; entry.UploadID != want.UploadID || !bytes.Equal(entry.PieceCID, want.PieceCID) {
 			t.Fatalf("persisted entry %d = %+v; want %+v", i, entry, want)
 		}
@@ -217,32 +241,6 @@ func requireAcceptanceWrites(t *testing.T, ctx context.Context, s *Store, admiss
 		t.Fatalf("admission/entry/demand/claim/request rows = %d/%d/%d/%d/%d; want %d/%d/%d/%d/%d",
 			gotAdmissions, gotEntries, gotDemand, gotClaims, gotRequests, admissions, entries, entries, claims, admissions)
 	}
-}
-
-func requireProtectedInterests(t *testing.T, ctx context.Context, s *Store, a Admission) {
-	t.Helper()
-	rows, err := s.pool.Query(ctx, `SELECT e.entry_index, e.piece_cid,
-		EXISTS (SELECT 1 FROM client_protection_demand d WHERE d.admission_id = e.admission_id AND d.piece_cid = e.piece_cid)
-		FROM client_entries e
-		WHERE e.admission_id = $1::text::uuid ORDER BY e.entry_index`, a.ID)
-	requireError(t, err, nil)
-	defer rows.Close()
-	for i, entry := range a.Entries {
-		if !rows.Next() {
-			t.Fatalf("missing interest for entry %d: %v", i, rows.Err())
-		}
-		var index int
-		var cid []byte
-		var protect bool
-		requireError(t, rows.Scan(&index, &cid, &protect), nil)
-		if index != i || !bytes.Equal(cid, entry.PieceCID) || !protect {
-			t.Fatalf("interest for entry %d = {%d %x %t}; want protection of %x", i, index, cid, protect, entry.PieceCID)
-		}
-	}
-	if rows.Next() {
-		t.Fatal("admission acquired extra protection interests")
-	}
-	requireError(t, rows.Err(), nil)
 }
 
 func requireStagedSource(t *testing.T, ctx context.Context, s *Store, want *storage.StagedSource) {
@@ -290,10 +288,11 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	requireError(t, loser.err, ErrConflict)
 	accepted := winner.admission
 	requireAcceptanceWrites(t, ctx, two, 1, len(winner.input.Entries), 2)
-	created := must(two.FindByNonce(ctx, *winner.input.CreateNonce))(t)
-	added := must(two.FindByNonce(ctx, winner.input.AddNonce))(t)
-	if created.ID != accepted.ID || added.ID != accepted.ID {
-		t.Fatalf("add and create claims have different owners: %q and %q", added.ID, created.ID)
+	added := must(two.findByNonce(ctx, winner.input.AddNonce))(t)
+	created := must(two.findByNonce(ctx, *winner.input.CreateNonce))(t)
+	if added.AcceptedAdmission != accepted || created.AcceptedAdmission != accepted ||
+		added.Role != "add" || created.Role != "create" {
+		t.Fatalf("nonce claims lost their shared admission or distinct roles: add=%+v create=%+v", added, created)
 	}
 
 	// Equivalent authorization transport must never replace the first exact call
@@ -310,15 +309,17 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	if replayed != accepted {
 		t.Fatalf("replayed admission = %+v; want %+v", replayed, accepted)
 	}
-	saved := must(two.GetAdmission(ctx, replayed.ID))(t)
-	requireAcceptedAdmission(t, saved, accepted, winner.input)
+	requireAcceptedAdmission(t, ctx, two, replayed, winner.input)
 	requireAcceptanceWrites(t, ctx, two, 1, len(winner.input.Entries), 2)
-	requireProtectedInterests(t, ctx, two, saved)
 	for _, entry := range winner.input.Entries {
 		requireStagedSource(t, ctx, two, entry.Source)
 	}
-	retry.Entries[0], retry.Entries[1] = retry.Entries[1], retry.Entries[0]
+	retry.Call.Value = uint256.FromUint64(1)
 	_, err := two.Accept(ctx, retry)
+	requireError(t, err, ErrConflict)
+	retry.Call.Value = winner.input.Call.Value
+	retry.Entries[0], retry.Entries[1] = retry.Entries[1], retry.Entries[0]
+	_, err = two.Accept(ctx, retry)
 	requireError(t, err, ErrConflict)
 
 	// The loser of a later create nonce collision must not consume its free add nonce.
@@ -326,7 +327,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	collision := withCreate(acceptance(alternative, "9", losingPiece), winner.input.CreateNonce.Nonce)
 	_, err = two.Accept(ctx, collision)
 	requireError(t, err, ErrConflict)
-	_, err = two.FindByNonce(ctx, collision.AddNonce)
+	_, err = two.findByNonce(ctx, collision.AddNonce)
 	requireError(t, err, ErrNotFound)
 	requireAcceptanceWrites(t, ctx, one, 1, len(winner.input.Entries), 2)
 	piece := must(piececid.ParseText(losingPiece))(t)
@@ -405,9 +406,9 @@ func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	if storageWork {
 		t.Fatal("failed enqueue left Storage pieces or staged sources")
 	}
-	_, err = two.FindByNonce(ctx, input.AddNonce)
+	_, err = two.findByNonce(ctx, input.AddNonce)
 	requireError(t, err, ErrNotFound)
-	_, err = two.FindByNonce(ctx, *input.CreateNonce)
+	_, err = two.findByNonce(ctx, *input.CreateNonce)
 	requireError(t, err, ErrNotFound)
 
 	_, err = two.pool.Exec(ctx, `ALTER TABLE tx_requests DROP CONSTRAINT test_reject_enqueue`)
@@ -417,10 +418,8 @@ func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	if replayed != accepted {
 		t.Fatalf("replayed admission = %+v; want %+v", replayed, accepted)
 	}
-	saved := must(two.GetAdmission(ctx, replayed.ID))(t)
-	requireAcceptedAdmission(t, saved, accepted, input)
+	requireAcceptedAdmission(t, ctx, two, replayed, input)
 	requireAcceptanceWrites(t, ctx, two, 1, 2, 2)
-	requireProtectedInterests(t, ctx, two, saved)
 	want := *input.Entries[0].Source
 	want.RetainedUntil = older.RetainedUntil
 	requireStagedSource(t, ctx, two, &want)
@@ -465,7 +464,8 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		chainevidence.Deployment{ChainID: otherChain.ChainID, FWSS: common.HexToAddress(otherChain.FWSS), Verifier: verifier})
 
 	deployments := [...]Deployment{testDeployment, otherChain}
-	var admissions [len(deployments)]Admission
+	var admissions [len(deployments)]AcceptedAdmission
+	var firstInput AdmissionData
 	for i, d := range deployments {
 		u := must(writer.CreateDeploymentUpload(ctx, d, "alice", "provider-A", testUploadConstraints()))(t)
 		pieces := []string{testPieceA, testPieceA}
@@ -477,9 +477,8 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if op.ID != replayed.ID {
 			t.Fatalf("replay on %+v changed admission", d)
 		}
-		saved := must(reader.GetAdmission(ctx, replayed.ID))(t)
-		if saved.Payee != input.Payee {
-			t.Fatalf("retained payee = %q, want %q", saved.Payee, input.Payee)
+		if i == 0 {
+			firstInput = input.AdmissionData
 		}
 		changed := input
 		changed.Payee = "0x" + strings.Repeat("f", 40)
@@ -491,13 +490,13 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if _, err := reader.Accept(ctx, changed); !errors.Is(err, ErrConflict) {
 			t.Fatalf("replay with changed FWSS address: got %v, want conflict", err)
 		}
-		admissions[i] = saved
+		admissions[i] = replayed
 	}
 	if admissions[0].ID == admissions[1].ID {
 		t.Fatal("chains sharing the payer and nonces reused an admission")
 	}
 	hash := "0x" + strings.Repeat("f", 64)
-	claim := issueAdmission(t, ctx, writer, admissions[0].ID, admissions[0].AdmissionData, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim := issueAdmission(t, ctx, writer, admissions[0].ID, firstInput, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t)
 	if _, err := reader.DeploymentStatusByHash(ctx, otherChain, hash); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("status visible through another chain: %v", err)
@@ -517,7 +516,7 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		}
 	}
 	assertDemand(2)
-	reverted := txmanager.Receipt{BlockHash: hash, BlockNumber: 9}
+	reverted := txmanager.Receipt{TxHash: hash, BlockHash: hash, BlockNumber: 9}
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, reverted, time.Hour), nil)
 	assertDemand(0)
 	requireError(t, pgx.BeginFunc(ctx, writer.pool, func(tx pgx.Tx) error {
@@ -527,8 +526,8 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	if status := must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t); status.Success != nil {
 		t.Fatalf("stale revert was reported as definitive: %+v", status)
 	}
-	stale := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	if stale.ID != claim.ID || stale.Receipt == nil {
+	stale := txfixture.Claim(t, ctx, writer.transactions, testAdmissionConfig, claim.ID)
+	if stale.Receipt == nil {
 		t.Fatalf("recheck did not retain the stale revert: %+v", stale)
 	}
 	requireError(t, writer.transactions.RecordReceipt(ctx, stale, reverted, time.Hour), nil)
@@ -538,7 +537,7 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	}
 	_, err := writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
-	recheck := txfixture.Claim(t, ctx, writer.transactions, claim.ID)
+	recheck := txfixture.Claim(t, ctx, writer.transactions, testAdmissionConfig, claim.ID)
 	requireError(t, writer.transactions.ClearReceipt(ctx, recheck, 0), nil)
 	assertDemand(2)
 	required := must(reader.RequiredDeployments(ctx))(t)

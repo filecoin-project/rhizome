@@ -314,13 +314,12 @@ func TestPostgresOrderedSourceBindings(t *testing.T) {
 		input := withCreate(acceptanceForEntries(core.client, strconv.Itoa(10+i), entries), uint256.FromUint64(uint64(20+i)))
 		input.MinimumSourceUntil = minimumUntil
 		accepted := must(writer.Accept(ctx, input))(t)
-		saved := must(reader.GetAdmission(ctx, accepted.ID))(t)
-		requireAcceptedAdmission(t, saved, accepted, input)
-		requireProtectedInterests(t, ctx, reader, saved)
-		if len(saved.Entries) != len(pieces) {
-			t.Fatalf("retained %d of %d entries", len(saved.Entries), len(pieces))
+		requireAcceptanceWrites(t, ctx, reader, i+1, 3*(i+1), 2*(i+1))
+		saved := savedEntries(t, ctx, reader, accepted.ID)
+		if len(saved) != len(pieces) {
+			t.Fatalf("retained %d of %d entries", len(saved), len(pieces))
 		}
-		for j, entry := range saved.Entries {
+		for j, entry := range saved {
 			if entry.UploadID != ids[j] || !bytes.Equal(entry.PieceCID, pieces[j].Bytes) {
 				t.Fatalf("entry %d lost piece or upload attribution: %+v", j, entry)
 			}
@@ -502,9 +501,14 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	rejected(post(ctx, "42", upload.ID, collision), http.StatusConflict, errNonceConflict)
 	rejected(post(ctx, "42", upload.ID, invalidSignature(collision)), http.StatusBadRequest, errAuthorization)
 
+	createCollision := packAdd(clientID.Int64(), 2, piece)
+	rejected(post(ctx, "42", upload.ID, invalidSignature(createCollision)), http.StatusBadRequest, errAuthorization)
+	// A valid signature against the retained Client route can establish a
+	// create-role collision without a live head.
+	wire.headUnavailable.Store(true)
+	rejected(post(ctx, "42", upload.ID, createCollision), http.StatusConflict, errNonceConflict)
 	// An unavailable head must not reveal to an unauthenticated create
 	// request whether its add nonce is owned by Storage or is unclaimed.
-	wire.headUnavailable.Store(true)
 	claimed := must(contractevents.PDPCreateAndAdd.Pack(createData, collision))(t)
 	unclaimed := must(contractevents.PDPCreateAndAdd.Pack(createData, packAdd(5, 2, piece)))(t)
 	rejected(post(ctx, "", upload.ID, claimed), http.StatusConflict, errNonceConflict)
@@ -518,7 +522,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	blocked := func(second string, want error) {
 		t.Helper()
 		rejected(postPair(requestCtx, "42", cid, upload.ID, second, data), http.StatusServiceUnavailable, want)
-		if _, err := reader.FindByNonce(ctx, nonceKey); !errors.Is(err, ErrNotFound) {
+		if _, err := reader.findByNonce(ctx, nonceKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("rejected admission left a nonce owner: %v", err)
 		}
 	}
@@ -556,32 +560,27 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if want := "operation saved; resend the original signed request to recover its transaction hash"; w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("disconnected response = %d %q; want 503 %q", w.Code, w.Body, want)
 	}
-	saved := must(reader.FindByNonce(ctx, nonceKey))(t)
-	if recovered.ID != saved.ID {
-		t.Fatalf("concurrent shortfall recovered %s, want winner %s", recovered.ID, saved.ID)
+	saved := must(reader.findByNonce(ctx, nonceKey))(t)
+	if recovered != saved.AcceptedAdmission {
+		t.Fatalf("concurrent shortfall recovered %+v, want winner %+v", recovered, saved.AcceptedAdmission)
 	}
 	var createdID pgtype.UUID
 	requireError(t, createdID.Scan(created.ID), nil)
 	anchor := evm.View{BlockHash: wire.head.Hash, BlockNumber: uint64(*wire.head.Number)}
-	if saved.DatasetRef != created.DatasetRef || saved.AppendCreation == nil ||
-		*saved.AppendCreation != (txmanager.AppendCreation{RequestID: createdID, Block: anchor}) {
-		t.Fatalf("immediate SDK append did not pin the original local creation: %+v", saved)
-	}
-	if len(saved.Entries) != 2 {
-		t.Fatalf("missing ordered entries: %+v", saved.Entries)
-	}
-	for _, entry := range saved.Entries {
-		if !bytes.Equal(entry.PieceCID, piece.Bytes) || entry.UploadID != upload.ID {
-			t.Fatalf("unexpected retained entry: %+v", entry)
-		}
+	pin := txmanager.AppendCreation{RequestID: createdID, Block: anchor}
+	request := savedRequest(t, ctx, reader, saved.ID)
+	if saved.DatasetRef != created.DatasetRef || !sameOptional(request.AppendCreation, &pin) {
+		t.Fatalf("immediate SDK append did not pin the original local creation: %+v", request.AppendCreation)
 	}
 	assertInterests := func() {
 		t.Helper()
-		var count int
-		err := pools[1].QueryRow(ctx, `SELECT count(*) FROM client_protection_demand
-			WHERE admission_id = $1::text::uuid`, saved.ID).Scan(&count)
-		if err != nil || count != 2 {
-			t.Fatalf("repeated piece has %d protected interests; want 2 (error: %v)", count, err)
+		var protected, attributed int
+		requireError(t, pools[1].QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM client_protection_demand WHERE admission_id = $1::text::uuid AND piece_cid = $3),
+			(SELECT count(*) FROM client_entries WHERE admission_id = $1::text::uuid AND upload_id = $2::text::uuid AND piece_cid = $3)`,
+			saved.ID, upload.ID, piece.Bytes).Scan(&protected, &attributed), nil)
+		if protected != 2 || attributed != 2 {
+			t.Fatalf("repeated piece has %d protected and %d attributed entries; want 2 of each", protected, attributed)
 		}
 	}
 	assertInterests()
@@ -630,7 +629,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 	preflight(anchor)
-	issueAdmission(t, ctx, reader, saved.ID, saved.AdmissionData, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	issueAdmission(t, ctx, reader, saved.ID, AdmissionData{FWSS: deployment.FWSS, Call: request.Call,
+		DatasetID: saved.DatasetID, AppendCreation: request.AppendCreation}, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 
 	// The same signed creation re-includes before the worker notices the
 	// fork. A new append can observe it; the accepted append cannot move.
@@ -641,8 +641,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if published == nil || published.BlockHash != anchor.BlockHash.Hex() {
 		t.Fatalf("read-only append preflight changed the worker's published creation: %+v", published)
 	}
-	stillSaved := must(reader.FindByNonce(ctx, nonceKey))(t)
-	if stillSaved.AppendCreation == nil || *stillSaved.AppendCreation != *saved.AppendCreation {
+	stillSaved := savedRequest(t, ctx, reader, saved.ID)
+	if !sameOptional(stillSaved.AppendCreation, &pin) {
 		t.Fatalf("resolving a re-included creation retargeted the accepted append: %+v", stillSaved.AppendCreation)
 	}
 	w = post(ctx, "42", "replacement", data)
@@ -680,7 +680,7 @@ type appendAdmissionRPC struct {
 	cfg             evm.Config
 	head            *chainevidence.Block
 	headUnavailable atomic.Bool
-	tx, receipt     map[string]any
+	receipt         map[string]any
 }
 
 func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, datasetID uint64, p piececid.Piece, hash common.Hash) {
@@ -693,8 +693,6 @@ func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, da
 		requireError(t, json.Unmarshal(raw, &m), nil)
 		return m
 	}
-	s.tx = jsonFields(tx)
-	s.tx["from"], s.tx["blockHash"], s.tx["blockNumber"] = s.cfg.Sender, hash, number
 	set, zero := common.BigToHash(new(big.Int).SetUint64(datasetID)), new(big.Int)
 	logs := make([]*types.Log, 0, 4)
 	log := func(address common.Address, data []byte, topics ...common.Hash) {
@@ -730,13 +728,6 @@ func (s *appendAdmissionRPC) GetBlockByHash(hash common.Hash, full bool) (*chain
 		return s.head, nil
 	}
 	return nil, errors.New("unexpected block query")
-}
-
-func (s *appendAdmissionRPC) GetTransactionByHash(id common.Hash) map[string]any {
-	if id == s.head.Transactions[0] {
-		return s.tx
-	}
-	return nil
 }
 
 func (s *appendAdmissionRPC) GetTransactionReceipt(id common.Hash) map[string]any {

@@ -34,7 +34,6 @@ type testChain struct {
 	other        *chainevidence.Block
 	finalized    *chainevidence.Block
 	finalizedErr error
-	tx           map[string]any
 	receipt      map[string]any
 	broadcasted  []byte
 }
@@ -93,7 +92,7 @@ func (s *testChain) GetBlockByHash(_ context.Context, hash common.Hash, full boo
 }
 
 type fixtureCreation struct {
-	Hash     common.Hash
+	Signed
 	Calldata []byte
 	Value    uint256.Int
 }
@@ -106,9 +105,9 @@ func (s *testChain) retainCreation(t *testing.T, a *Adapter, block *chainevidenc
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.loadMined(t, signed, block)
+	block.Transactions = []common.Hash{signed.Hash}
 	s.loadReceipt(t, creationReceipt(t, s.cfg, block, signed.Hash, auth, 42, 1))
-	return fixtureCreation{Hash: signed.Hash, Calldata: auth.Calldata, Value: value}
+	return fixtureCreation{Signed: signed, Calldata: auth.Calldata, Value: value}
 }
 
 func retainedCreation(a *Adapter, attempt *fixtureCreation) CreationLookup {
@@ -119,7 +118,7 @@ func retainedCreation(a *Adapter, attempt *fixtureCreation) CreationLookup {
 		if attempt == nil {
 			return nil, "", nil
 		}
-		inclusion, err := a.Receipt(ctx, attempt.Hash, attempt.Calldata, attempt.Value)
+		inclusion, err := a.Receipt(ctx, attempt.Signed, 12, attempt.Calldata, attempt.Value)
 		if err != nil || inclusion == nil {
 			return nil, "", err
 		}
@@ -349,10 +348,6 @@ func (s *testChain) SendRawTransaction(_ context.Context, bytes hexutil.Bytes) (
 	return tx.Hash(), nil
 }
 
-func (s *testChain) GetTransactionByHash(context.Context, common.Hash) (map[string]any, error) {
-	return s.tx, nil
-}
-
 func (s *testChain) GetTransactionReceipt(context.Context, common.Hash) (map[string]any, error) {
 	return s.receipt, nil
 }
@@ -368,17 +363,6 @@ func jsonFields(t *testing.T, item any) map[string]any {
 		t.Fatal(err)
 	}
 	return fields
-}
-
-func (s *testChain) loadMined(t *testing.T, signed Signed, block *chainevidence.Block) {
-	t.Helper()
-	var tx types.Transaction
-	if err := tx.UnmarshalBinary(signed.Raw); err != nil {
-		t.Fatal(err)
-	}
-	block.Transactions = []common.Hash{signed.Hash}
-	s.tx = jsonFields(t, &tx)
-	s.tx["blockNumber"], s.tx["blockHash"], s.tx["from"] = block.Number, block.Hash, s.cfg.Sender
 }
 
 func (s *testChain) loadReceipt(t *testing.T, receipt *types.Receipt) {
@@ -463,17 +447,58 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if canceled.Nonce() != tx.Nonce() || canceled.Value().Sign() != 0 || !bytes.Equal(canceled.Data(), cancelData) {
 		t.Fatalf("replacement did not use the original nonce and exact cancellation call")
 	}
-	stub.loadMined(t, signed, stub.block)
+	stub.block.Transactions = []common.Hash{common.HexToHash("0xff"), replacement.Hash}
+	for _, status := range []uint64{types.ReceiptStatusFailed, types.ReceiptStatusSuccessful} {
+		stub.loadReceipt(t, &types.Receipt{TxHash: replacement.Hash, TransactionIndex: 1, Status: status, Logs: []*types.Log{},
+			BlockHash: stub.block.Hash, BlockNumber: new(big.Int).SetUint64(uint64(*stub.block.Number))})
+		got, err := a.Receipt(ctx, replacement, 12, cancelData, uint256.Int{})
+		if err != nil || got == nil || got.Success != (status == types.ReceiptStatusSuccessful) || got.DataSetID != nil {
+			t.Fatalf("canonical cancellation status %d: %+v, %v", status, got, err)
+		}
+	}
+	stub.block.Transactions = []common.Hash{signed.Hash}
 	set := common.BigToHash(big.NewInt(44))
 	receipt := creationReceipt(t, cfg, stub.block, signed.Hash, auth, 44, 9)
 	logs := receipt.Logs
 	batch := contractevents.PDPPiecesAddedV2
 	loadReceipt := func() { stub.loadReceipt(t, receipt) }
+	verify := func() (*Inclusion, error) { return a.Receipt(ctx, signed, 12, auth.Calldata, value) }
 	loadReceipt()
-	out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value)
+	out, err := verify()
 	if err != nil || out == nil || !out.Success || out.DataSetID == nil || *out.DataSetID != 44 || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
 		t.Fatalf("canonical combined operation did not yield ordered IDs: %+v, %v", out, err)
 	}
+
+	for _, tc := range []struct {
+		name    string
+		attempt Signed
+		nonce   uint64
+		value   uint256.Int
+	}{
+		{"invalid encoding", Signed{Hash: signed.Hash, Raw: []byte{0xff}}, 12, value},
+		{"wrong bytes", Signed{Hash: signed.Hash, Raw: replacement.Raw}, 12, value},
+		{"wrong attempt", replacement, 12, value},
+		{"wrong nonce", signed, 13, value},
+		{"wrong value", signed, 12, uint256.Int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := a.Receipt(ctx, tc.attempt, tc.nonce, auth.Calldata, tc.value); got != nil || err == nil {
+				t.Fatalf("mismatched signed receipt: %+v, %v", got, err)
+			}
+		})
+	}
+	for _, index := range []any{nil, "0x1", "0x10000000000000000"} {
+		stub.receipt["transactionIndex"] = index
+		if got, err := verify(); got != nil || err == nil {
+			t.Fatalf("invalid receipt index %v: %+v, %v", index, got, err)
+		}
+	}
+	loadReceipt()
+	stub.block.Transactions[0] = replacement.Hash
+	if got, err := verify(); got != nil || err == nil {
+		t.Fatalf("different transaction at the reported position: %+v, %v", got, err)
+	}
+	stub.block.Transactions[0] = signed.Hash
 
 	// Consistently oversized IDs in both event streams must not be truncated.
 	oversizedSet := common.BigToHash(new(big.Int).SetBit(big.NewInt(44), 64, 1))
@@ -481,7 +506,7 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 		event.Topics[1] = oversizedSet
 	}
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+	if out, err := verify(); out != nil || err == nil {
 		t.Fatalf("accepted out-of-range dataset ID: %+v, %v", out, err)
 	}
 	for _, event := range logs {
@@ -494,32 +519,29 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	}
 	logs[2].Data = mustPack(t, batch.Inputs.NonIndexed(), new(big.Int).SetUint64(math.MaxUint64), originalBatch.PieceCids)
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil || !strings.Contains(err.Error(), "verifier packed piece IDs exceed uint64") {
+	if out, err := verify(); out != nil || err == nil || !strings.Contains(err.Error(), "verifier packed piece IDs exceed uint64") {
 		t.Fatalf("accepted or misclassified a packed batch crossing uint64: %+v, %v", out, err)
 	}
 	logs[2].Data = batchData
 	logs[4].Topics[2] = common.BigToHash(new(big.Int).SetBit(new(big.Int), 64, 1))
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+	if out, err := verify(); out != nil || err == nil {
 		t.Fatalf("accepted oversized FWSS piece ID with matching low bits: %+v, %v", out, err)
 	}
 	logs[4].Topics[2] = common.Hash{}
 	loadReceipt()
 
-	if _, err := a.Receipt(ctx, signed.Hash, auth.Calldata, uint256.Int{}); err == nil {
-		t.Fatal("accepted a receipt for a different value")
-	}
 	index := logs[1].Index
 	logs[1].Index = logs[0].Index
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+	if out, err := verify(); out != nil || err == nil {
 		t.Fatalf("accepted duplicate block-wide log index: %+v, %v", out, err)
 	}
 	logs[1].Index = index
 	wrong := logs[4].Topics[2]
 	logs[4].Topics[2] = common.BigToHash(big.NewInt(7)) // CID and event count still agree.
 	loadReceipt()
-	if _, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); err == nil {
+	if _, err := verify(); err == nil {
 		t.Fatal("accepted inconsistent piece IDs across verifier and FWSS")
 	}
 	logs[4].Topics[2] = wrong
@@ -527,13 +549,13 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	for _, malformed := range [][]byte{{}, data[:32]} {
 		logs[4].Data = malformed
 		loadReceipt()
-		if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+		if out, err := verify(); out != nil || err == nil {
 			t.Fatalf("accepted a piece event with %d data bytes: %+v, %v", len(malformed), out, err)
 		}
 	}
 	logs[4].Data = append(bytes.Clone(data), make([]byte, 32)...)
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); err != nil || out == nil || !out.Success || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
+	if out, err := verify(); err != nil || out == nil || !out.Success || !slices.Equal(out.PieceIDs, []uint64{0, 1, 2}) {
 		t.Fatalf("equivalent event encoding did not yield the saved outcomes: %+v, %v", out, err)
 	}
 	logs[4].Data = data
@@ -547,13 +569,13 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	oldBatch.Data = mustPack(t, legacy.Inputs.NonIndexed(), []*big.Int{new(big.Int), big.NewInt(1), big.NewInt(2)}, cids)
 	receipt.Logs = append([]*types.Log{logs[0], logs[1], &oldBatch}, logs[4:]...)
 	loadReceipt()
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err == nil {
+	if out, err := verify(); out != nil || err == nil {
 		t.Fatalf("legacy verifier event counted as append evidence: %+v, %v", out, err)
 	}
 	receipt.Logs = logs
 	loadReceipt()
 	stub.block.Hash = common.HexToHash("0xabcd")
-	if out, err := a.Receipt(ctx, signed.Hash, auth.Calldata, value); out != nil || err != nil {
+	if out, err := verify(); out != nil || err != nil {
 		t.Fatalf("orphaned receipt must be unresolved: %+v %v", out, err)
 	}
 	stub.block = nil

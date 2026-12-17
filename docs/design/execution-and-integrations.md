@@ -27,7 +27,9 @@ For a separate inbox, claims and renewals touch only the work row. In a transact
 
 ### Transaction outcome publication
 
-Enqueue the logical transaction with the domain intent and its reconciliation key. Transaction management retains the signed attempts, sender reservation, and one current correlated outcome per request. A receipt names its exact block; a successful client addition has a compact ordered assignment. An orphaned outcome is cleared without changing the saved attempts or reusing an escaped nonce. Record exact historical bindings on operations that depend on them, not as a second receipt log.
+Enqueue the logical transaction with the domain intent and its reconciliation key. Each request retains its sender nonce, signed attempts, and one current correlated outcome. A receipt names its exact attempt and block; a successful client addition has a compact ordered assignment. An orphaned outcome is cleared without changing the saved attempts or reusing an escaped nonce. Record historical bindings on operations that depend on them, not as a second receipt log.
+
+Use a sender account exclusive to Rhizome on each chain. Under the chain branch, sender, and claim locks, defer fresh nonce assignment while any assigned request has no receipt or an unfinalized receipt that needs revalidation. Otherwise assign the greater of the observed next chain nonce and the successor of the highest retained assignment. Reject exhaustion. Only stopping a request before any signed attempt is saved clears its assignment. A fork that reopens a lower nonce blocks signing, replacement, and rebroadcast at higher nonces until the lower nonce is resolved; receipt reconciliation can proceed out of order.
 
 Client and Proving read the current outcome directly. Publish a changed outcome or restored applicability and wake the proof dataset atomically, without taking its domain lock. A wake is not evidence that an outcome is applicable. On a known fork, revalidate stale receipts; do not authorize a witness from an inapplicable assignment. Reconcile an escaped append against its original dataset creation binding and route even if the same verifier ID has since been assigned elsewhere.
 
@@ -43,7 +45,7 @@ Resolve `chainId` against client-enabled chain configuration before any dataset 
 
 Use [exactly one pinned backend chain](storage-model.md#reuse-compatibility), which may also be client-enabled. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
 
-Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. A new append must target a dataset created through Rhizome. Resolve its creation through Transaction management and check the live payer and provider route at the pinned view. If the receipt has not been published yet, Transaction management may look up the exact retained signed attempt; neither its scheduled worker nor Client outcome application gates immediate append. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
+Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. A new append must target a dataset created through Rhizome. Resolve its creation through Transaction management and check the live payer and provider route at the pinned view. Before the outcome is published, Transaction management can verify the receipt against the first retained signed attempt; neither its scheduled worker nor Client outcome application gates immediate append. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
 
 Use the deployment selected by the configured MSP base URL for dataset lookup, signing, submission, receipt interpretation, and FWSS nonce recovery, including the configured FWSS view address. Save it with the prepared commit and ordered upload IDs. Direct-to-provider SDK calls remain unchanged.
 
@@ -89,11 +91,11 @@ Bind that key to:
 - EIP-712 domain name/version, chain ID, and verifying contract.
 - Exact ordered signed piece CID bytes, client-chosen dataset ID, nonce, and metadata keys/values with their signed representation and order.
 - The routed/expected on-chain dataset and its validated payer/client-ID relationship, or the exact dataset-creation authorization when creating it in the same transaction.
-- Signed authorization bytes and the exact intended contract call, including the applicable PDP verifier/listener and value.
+- The configured PDP verifier, sender, and payee.
 
-The authorization digest identifies the signed meaning. Treat equivalent transport encodings and separately valid signatures for identical bound semantics as the same request, and execute the original accepted authorization. Compare metadata in its signed encoding and order and preserve the signed piece order.
+The add claim's authorization digest identifies this binding, excluding signature bytes, transport-only fields, and the chain-derived cleanup deposit. Authenticate replays before disclosing a nonce collision. Recover only a Client add claim with a matching digest and admission route; equivalent encodings and separately valid signatures may match. Execute the retained call, including its original signature bytes in calldata and its exact value, and keep the original append creation.
 
-Validate identity, authority, payload correlation, and the required admission checks before claiming a nonce, keeping preflight and RPC outside the acceptance transaction. The uniqueness constraint decides concurrent valid attempts. The loser compares its request with the committed admission and follows the replay rules below.
+Validate identity, authority, payload correlation, and admission checks before claiming a nonce. Keep preflight and RPC outside the acceptance transaction. The uniqueness constraint decides concurrent valid attempts. After rollback, the loser compares the committed binding and admission route, call target and value, and ordered pieces before recovering the winner.
 
 ### Per-entry admission and interest
 
@@ -162,7 +164,7 @@ Retain the evidence reference and recheck applicability before issuing the actio
 
 ## Correlating success and recovering an unknown outcome
 
-For MSP-submitted client-facing work, prefer Transaction management's persisted attempts and matching receipt/logs. Validate expected chain/contract, dataset, entry count, ordered contents, and the applicable authorization correlation before applying success. Keep the chain reference and action-specific confidence. Provider-relayed backend commitments use a [separate status contract](#curio-backend-commitments).
+For MSP-submitted client-facing work, verify the retained signed bytes against their hash and the accepted chain, sender, nonce, target, calldata and value. Match the receipt to that hash at its reported index in the canonical block; no separate transaction lookup is required. Validate the applicable authorization, dataset, entry count and ordered contents before applying success. Keep the chain reference and action-specific confidence. Provider-relayed backend commitments use a [separate status contract](#curio-backend-commitments).
 
 FWSS encodes an AddPieces nonce outcome `v` as follows:
 

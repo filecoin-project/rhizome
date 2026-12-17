@@ -75,7 +75,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 		[]byte("old challenge"), true, call); !errors.Is(err, ErrLostLease) {
 		t.Fatalf("stale action publish: %v", err)
 	}
-	if _, err := requests.ClaimDue(ctx, time.Minute); !errors.Is(err, txmanager.ErrNotFound) {
+	if _, err := txfixture.ClaimDue(ctx, requests, cfg, true); !errors.Is(err, txmanager.ErrNotFound) {
 		t.Fatalf("expired dataset claim escaped to the transaction executor: %v", err)
 	}
 	if err := pgx.BeginFunc(ctx, pools[1], func(tx pgx.Tx) error { return chainevidence.AdvanceBasis(ctx, tx, call.ChainID) }); err != nil {
@@ -89,7 +89,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	revalidateProofCreation(t, ctx, requests, client)
+	revalidateProofCreation(t, ctx, requests, cfg, client)
 	if err := next.EnqueueAction(ctx, takeover, admissions, requests, basis, incarnation, cfg.FWSS.Hex(),
 		[]byte("new challenge"), true, call); err != nil {
 		t.Fatal(err)
@@ -178,9 +178,9 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
 	}))
 	forceProofRequestDue(t, ctx, pool, old)
-	oldClaim := txfixture.Claim(t, ctx, requests, old.String())
+	oldClaim := txfixture.Claim(t, ctx, requests, cfg, old.String())
 	for range 2 {
-		claim, err := requests.ClaimDue(ctx, time.Minute)
+		claim, err := txfixture.ClaimDue(ctx, requests, cfg, true)
 		requireProofError(t, err)
 		switch claim.ID {
 		case newer.String():
@@ -214,7 +214,7 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	requireProofError(t, worker.advanceProving(ctx, lease))
 
 	forceProofRequestDue(t, ctx, pool, old)
-	oldClaim = txfixture.Claim(t, ctx, requests, old.String())
+	oldClaim = txfixture.Claim(t, ctx, requests, cfg, old.String())
 	oldReceipt.BlockHash = common.BigToHash(uintArg(43)).Hex()
 	oldReceipt.BlockNumber = 43
 	requireProofError(t, requests.RecordReceipt(ctx, oldClaim, oldReceipt, time.Hour))
@@ -260,7 +260,7 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 		payload, false, call); err != nil {
 		t.Fatal(err)
 	}
-	claim, err := requests.ClaimDue(ctx, time.Minute)
+	claim, err := txfixture.ClaimDue(ctx, requests, cfg, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,18 +335,18 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	readRPC.setHead(proofBlock(28, common.BigToHash(uintArg(28)), originalHash))
 	check("obsolete action can stop without restored membership", false, nil)
 	readRPC.setHead(head)
-	revalidateProofCreation(t, ctx, requests, client)
+	revalidateProofCreation(t, ctx, requests, cfg, client)
 	check("same receipt is usable once revalidated", true, nil)
 
 	forceProofRequestDue(t, ctx, pool, client.requestID)
-	creationClaim := txfixture.Claim(t, ctx, requests, client.requestID.String())
+	creationClaim := txfixture.Claim(t, ctx, requests, cfg, client.requestID.String())
 	requireProofError(t, requests.ClearReceipt(ctx, creationClaim, 0))
 	replacementHash := common.BigToHash(uintArg(101))
 	readRPC.parent = proofBlock(incarnation.CreationBlock, replacementHash, common.Hash{})
 	readRPC.setHead(proofBlock(20, common.BigToHash(uintArg(21)), replacementHash))
 	check("orphaned creation cannot issue", false, nil)
 
-	creationClaim = txfixture.Claim(t, ctx, requests, client.requestID.String())
+	creationClaim = txfixture.Claim(t, ctx, requests, cfg, client.requestID.String())
 	replacement := client.receipt
 	replacement.BlockHash = replacementHash.Hex()
 	requireProofError(t, requests.RecordReceipt(ctx, creationClaim, replacement, time.Hour))
@@ -362,9 +362,9 @@ func TestPostgresProofCheckRetriesAbsentMembership(t *testing.T) {
 	readRPC.setHead(head)
 	check("restored creation awaits matching durable outcome", false, errProofMembershipUnavailable)
 	forceProofRequestDue(t, ctx, pool, client.requestID)
-	creationClaim = txfixture.Claim(t, ctx, requests, client.requestID.String())
+	creationClaim = txfixture.Claim(t, ctx, requests, cfg, client.requestID.String())
 	requireProofError(t, requests.ClearReceipt(ctx, creationClaim, 0))
-	revalidateProofCreation(t, ctx, requests, client)
+	revalidateProofCreation(t, ctx, requests, cfg, client)
 	restored, err := worker.admission.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
 	requireProofError(t, err)
 	if restored != incarnation {
@@ -427,7 +427,7 @@ func (valid proofValidity) CheckProof(context.Context, pgtype.UUID, txmanager.Ca
 	return bool(valid), nil
 }
 
-func (proofValidity) ProofReceipt(context.Context, pgtype.UUID, txmanager.Call, common.Hash, bool) (*evm.Inclusion, error) {
+func (proofValidity) ProofReceipt(context.Context, pgtype.UUID, txmanager.Call, evm.Signed, uint64, bool) (*evm.Inclusion, error) {
 	return nil, nil
 }
 
@@ -445,7 +445,7 @@ func issueProofFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, re
 	request, err := requests.RequestByHash(ctx, cfg.ChainID, hash.Hex())
 	requireProofError(t, err)
 	forceProofRequestDue(t, ctx, pool, request.ID)
-	claim := txfixture.ClaimIssued(t, ctx, requests, request.ID.String(), chain.SignedNonce, txmanager.SignedTx{Hash: hash.Hex(), Raw: hash[:]})
+	claim := txfixture.ClaimIssued(t, ctx, requests, cfg, request.ID.String(), chain.SignedNonce, txmanager.SignedTx{Hash: hash.Hex(), Raw: hash[:]})
 	return claim, txmanager.Receipt{TxHash: hash.Hex(), BlockHash: hash.Hex(), BlockNumber: block, Success: true}
 }
 
@@ -492,15 +492,15 @@ func newProofClientDataset(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 	if claim.ID != f.requestID.String() {
 		t.Fatalf("claimed %s, expected creation %s", claim.ID, f.requestID)
 	}
-	f.receipt = txmanager.Receipt{BlockHash: common.BigToHash(uintArg(100)).Hex(), BlockNumber: 8,
+	f.receipt = txmanager.Receipt{TxHash: claim.Signed.Hash, BlockHash: common.BigToHash(uintArg(100)).Hex(), BlockNumber: 8,
 		Success: true, DatasetID: &verifierDatasetID, PieceIDs: []uint64{1}}
 	requireProofError(t, requests.RecordReceipt(ctx, claim, f.receipt, time.Hour))
 	return f
 }
 
-func revalidateProofCreation(t *testing.T, ctx context.Context, requests *txmanager.Store, f proofClientFixture) {
+func revalidateProofCreation(t *testing.T, ctx context.Context, requests *txmanager.Store, cfg evm.Config, f proofClientFixture) {
 	t.Helper()
-	claim := txfixture.Claim(t, ctx, requests, f.requestID.String())
+	claim := txfixture.Claim(t, ctx, requests, cfg, f.requestID.String())
 	requireProofError(t, requests.RecordReceipt(ctx, claim, f.receipt, time.Hour))
 }
 

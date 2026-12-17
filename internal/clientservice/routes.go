@@ -15,10 +15,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
 
-func New(cfg Config, db *Store, chain *evm.Adapter, obs *telemetry.Instruments) (http.Handler, error) {
-	return NewDeployments([]RouteDeployment{{Config: cfg, Chain: chain}}, db, obs)
-}
-
 // RouteDeployment pairs one enabled client selector with its own chain adapter.
 // Upload selection and backend admission evidence can be shared across them.
 type RouteDeployment struct {

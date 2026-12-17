@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice/internal/admission"
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
-	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -72,72 +72,79 @@ type AcceptedAdmission struct {
 	FirstHash  string
 }
 
-type Admission struct {
-	ID         string
-	DatasetRef pgtype.UUID
-	AdmissionData
-	Entries []Entry
-	Signed  *txmanager.SignedTx
-	Receipt *txmanager.Receipt
+type admissionReplay struct {
+	AcceptedAdmission
+	Client, FWSS, Role string
+	ClientDatasetID    uint256.Int
+	DatasetID          *uint64
+	Digest             []byte
 }
 
-// FindByNonce returns the owner in the shared FWSS nonce space. It does not
-// authenticate the caller or establish that a request is an equivalent replay.
-func (s *Store) FindByNonce(ctx context.Context, key NonceKey) (Admission, error) {
+// findByNonce returns the route needed to authenticate a nonce lookup. Only
+// a Client add claim can recover the admission after authentication.
+func (s *Store) findByNonce(ctx context.Context, key NonceKey) (admissionReplay, error) {
 	key, err := key.normalize()
 	if err != nil {
-		return Admission{}, err
+		return admissionReplay{}, err
 	}
-	return s.findByNonce(ctx, key)
+	claim, err := s.clientClaim(ctx, key)
+	if err != nil {
+		return admissionReplay{}, err
+	}
+	row, err := s.q.ReadAdmissionReplay(ctx, claim.ID)
+	if err != nil {
+		return admissionReplay{}, notFound(err)
+	}
+	return admissionReplay{
+		AcceptedAdmission: AcceptedAdmission{ID: claim.ID.String(), DatasetRef: row.ClientDatasetRef, FirstHash: row.FirstHash},
+		Client:            row.Client, FWSS: row.Fwss, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID,
+		Role: claim.Role, Digest: claim.AuthorizationDigest,
+	}, nil
 }
 
-func (s *Store) findByNonce(ctx context.Context, key NonceKey) (Admission, error) {
-	owner, id, err := s.transactions.FWSSOwner(ctx, key.ChainID, key.Payer, key.Nonce)
-	if err != nil {
-		return Admission{}, notFound(err)
+func (s *Store) clientClaim(ctx context.Context, key NonceKey) (txmanager.FWSSNonceOwner, error) {
+	claim, err := s.transactions.FWSSOwner(ctx, key.ChainID, key.Payer, key.Nonce)
+	if err == nil && claim.Module != txmanager.CallerClient {
+		err = ErrConflict
 	}
-	if owner != txmanager.CallerClient {
-		return Admission{}, ErrConflict
-	}
-	return s.readAdmission(ctx, id)
+	return claim, notFound(err)
 }
 
 func (s *Store) lookupAcceptance(ctx context.Context, a AdmissionData, pieces [][]byte) (AcceptedAdmission, error) {
-	saved, err := s.findByNonce(ctx, a.AddNonce)
+	claim, err := s.clientClaim(ctx, a.AddNonce)
 	if err != nil {
 		return AcceptedAdmission{}, err
 	}
-	if saved.Client != a.Client || saved.FWSS != a.FWSS || saved.Payee != a.Payee || saved.ClientDatasetID != a.ClientDatasetID ||
-		!sameDataset(saved.DatasetID, a.DatasetID) || saved.AddNonce != a.AddNonce ||
-		!sameCreateNonce(saved.CreateNonce, a.CreateNonce) || !bytes.Equal(saved.Binding, a.Binding) ||
-		saved.Call.ChainID != a.Call.ChainID || saved.Call.Target != a.Call.Target || saved.Call.Value != a.Call.Value ||
-		len(saved.Entries) != len(pieces) {
+	if claim.Role != "add" {
 		return AcceptedAdmission{}, ErrConflict
 	}
-	for i, entry := range saved.Entries {
-		if !bytes.Equal(entry.PieceCID, pieces[i]) {
-			return AcceptedAdmission{}, ErrConflict
-		}
+	saved, err := s.q.ReadAdmissionForConflict(ctx, claim.ID)
+	if err != nil {
+		return AcceptedAdmission{}, notFound(err)
 	}
-	return saved.accepted(), nil
+	var createNonce *uint256.Int
+	if a.CreateNonce != nil {
+		createNonce = &a.CreateNonce.Nonce
+	}
+	digest := sha256.Sum256(a.Binding)
+	if saved.Client != a.Client || saved.ChainID != a.Call.ChainID || saved.Fwss != a.FWSS || saved.Payee != a.Payee ||
+		saved.ClientDatasetID != a.ClientDatasetID || !sameOptional(saved.DatasetID, a.DatasetID) ||
+		saved.Payer != a.AddNonce.Payer || saved.AddNonce != a.AddNonce.Nonce || !sameOptional(saved.CreateNonce, createNonce) ||
+		!bytes.Equal(saved.Binding, a.Binding) || !bytes.Equal(claim.AuthorizationDigest, digest[:]) ||
+		saved.Target != a.Call.Target || saved.Value != a.Call.Value {
+		return AcceptedAdmission{}, ErrConflict
+	}
+	ordered, err := s.q.AdmissionPieces(ctx, claim.ID)
+	if err != nil {
+		return AcceptedAdmission{}, err
+	}
+	if !slices.EqualFunc(ordered, pieces, bytes.Equal) {
+		return AcceptedAdmission{}, ErrConflict
+	}
+	return AcceptedAdmission{ID: claim.ID.String(), DatasetRef: saved.ClientDatasetRef, FirstHash: saved.FirstHash}, nil
 }
 
-func (a Admission) accepted() AcceptedAdmission {
-	out := AcceptedAdmission{ID: a.ID, DatasetRef: a.DatasetRef}
-	if a.Signed != nil {
-		out.FirstHash = a.Signed.Hash
-	}
-	return out
-}
-
-func sameCreateNonce(a, b *NonceKey) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func sameDataset(a, b *uint64) bool {
+func sameOptional[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -296,14 +303,6 @@ func (s *Store) FirstHash(ctx context.Context, id string) (string, error) {
 	return hash, notFound(err)
 }
 
-func (s *Store) GetAdmission(ctx context.Context, id string) (Admission, error) {
-	var uid pgtype.UUID
-	if err := uid.Scan(id); err != nil {
-		return Admission{}, ErrNotFound
-	}
-	return s.readAdmission(ctx, uid)
-}
-
 // AdmissionStatus is the public status projection of a signed admission.
 // Success is nil until a current receipt is recorded. DatasetID is the append
 // target or, for create-and-add, the ID from the current successful receipt.
@@ -353,40 +352,6 @@ func (s *Store) statusByHash(ctx context.Context, deployment Deployment, hash st
 		}
 	}
 	return status, nil
-}
-
-func (s *Store) readAdmission(ctx context.Context, id pgtype.UUID) (Admission, error) {
-	row, err := s.q.ReadAdmission(ctx, id)
-	if err != nil {
-		return Admission{}, notFound(err)
-	}
-	request, err := s.transactions.GetRequest(ctx, id)
-	if err != nil {
-		return Admission{}, err
-	}
-	a := Admission{ID: row.ID.String(), DatasetRef: row.ClientDatasetRef, Signed: request.Signed, Receipt: request.Outcome.Receipt,
-		AdmissionData: AdmissionData{
-			Client: row.Client, FWSS: row.Fwss, Payee: row.Payee, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID, Binding: row.Binding,
-			RequiredProfile: row.RequiredProfile, AppendCreation: request.AppendCreation,
-			Call: request.Call, AddNonce: NonceKey{ChainID: row.ChainID, Payer: row.Payer, Nonce: row.AddNonce},
-		}}
-	if row.CreateNonce != nil {
-		key := a.AddNonce
-		key.Nonce = *row.CreateNonce
-		a.CreateNonce = &key
-	}
-	entries, err := s.q.AdmissionEntries(ctx, id)
-	if err != nil {
-		return Admission{}, err
-	}
-	a.Entries = make([]Entry, len(entries))
-	for i, entry := range entries {
-		if _, err := piececid.ParseBinary(entry.PieceCid); err != nil {
-			return Admission{}, err
-		}
-		a.Entries[i] = Entry{UploadID: entry.UploadID, PieceCID: entry.PieceCid}
-	}
-	return a, nil
 }
 
 func (k NonceKey) normalize() (NonceKey, error) {

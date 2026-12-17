@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/commitment"
 	"github.com/filecoin-project/rhizome/internal/platform/curio/staging"
@@ -18,7 +19,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/storage/curio"
 )
 
-func configureProviders(ctx context.Context, cfg config, signerClient *signer.Client) (storage.Config, clientservice.Config, func(), error) {
+func configureProviders(ctx context.Context, cfg config, chain *rpc.Client, signerClient *signer.Client) (storage.Config, clientservice.Config, func(), error) {
 	binding := cfg.backend.binding()
 	back := storage.Config{Binding: binding}
 	client := clientservice.Config{GrantTTL: 15 * time.Minute, MinimumRetention: 30 * time.Minute}
@@ -28,12 +29,11 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 			closers[i]()
 		}
 	}
-	audit, err := backendaudit.Open(ctx, cfg.backend.RPCURL, binding.ChainID,
-		common.HexToAddress(binding.FWSS), common.HexToAddress(binding.Payer), common.HexToAddress(binding.Verifier), cfg.backend.CreationDepth)
+	fwss, payer, verifier := common.HexToAddress(binding.FWSS), common.HexToAddress(binding.Payer), common.HexToAddress(binding.Verifier)
+	audit, err := backendaudit.New(chain, fwss, payer, verifier, cfg.backend.CreationDepth)
 	if err != nil {
 		return back, client, closeAll, diagnostic("could not open backend nonce auditor", err)
 	}
-	closers = append(closers, audit.Close)
 	back.AuditBatch = audit.Read
 	grant, err := loadGrantSigner(cfg)
 	if err != nil {
@@ -46,16 +46,15 @@ func configureProviders(ctx context.Context, cfg config, signerClient *signer.Cl
 	client.Assessment = &policy
 	chainID := big.NewInt(binding.ChainID)
 	for _, p := range cfg.providers {
-		adapterConfig := commitment.Config{RPCURL: cfg.backend.RPCURL, ServiceURL: p.PDPURL, ChainID: chainID,
-			FWSS: common.HexToAddress(binding.FWSS), Verifier: common.HexToAddress(binding.Verifier),
-			Payer: common.HexToAddress(binding.Payer), Payee: common.HexToAddress(p.Payee), Depth: cfg.backend.CreationDepth}
-		scope := signer.Scope{ChainID: adapterConfig.ChainID, FWSS: adapterConfig.FWSS,
+		adapterConfig := commitment.Config{ServiceURL: p.PDPURL, FWSS: fwss, Verifier: verifier,
+			Payer: payer, Payee: common.HexToAddress(p.Payee), Depth: cfg.backend.CreationDepth}
+		scope := signer.Scope{ChainID: chainID, FWSS: adapterConfig.FWSS,
 			Verifier: adapterConfig.Verifier, Sender: adapterConfig.Payer, CurioPayee: &adapterConfig.Payee}
 		if err := signerClient.CheckScope(ctx, scope); err != nil {
 			return back, client, closeAll, diagnostic("backend signer scope check failed", err)
 		}
 		bound := signerClient.Bind(scope)
-		adapter, err := commitment.Open(ctx, adapterConfig, bound)
+		adapter, err := commitment.New(adapterConfig, chain, bound)
 		if err != nil {
 			return back, client, closeAll, diagnostic("could not open backend adapter", err)
 		}

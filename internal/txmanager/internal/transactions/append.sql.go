@@ -13,21 +13,29 @@ import (
 )
 
 const trackedCreationAttempt = `-- name: TrackedCreationAttempt :one
-SELECT s.signed_hash, a.calldata, a.value
+SELECT s.signed_hash, s.signed_bytes, a.sender_nonce, a.calldata, a.value
 FROM tx_requests a JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
+WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.sender_nonce IS NOT NULL
 `
 
 type TrackedCreationAttemptRow struct {
-	SignedHash string
-	Calldata   []byte
-	Value      uint256.Int
+	SignedHash  string
+	SignedBytes []byte
+	SenderNonce *uint64
+	Calldata    []byte
+	Value       uint256.Int
 }
 
 func (q *Queries) TrackedCreationAttempt(ctx context.Context, id pgtype.UUID) (TrackedCreationAttemptRow, error) {
 	row := q.db.QueryRow(ctx, trackedCreationAttempt, id)
 	var i TrackedCreationAttemptRow
-	err := row.Scan(&i.SignedHash, &i.Calldata, &i.Value)
+	err := row.Scan(
+		&i.SignedHash,
+		&i.SignedBytes,
+		&i.SenderNonce,
+		&i.Calldata,
+		&i.Value,
+	)
 	return i, err
 }
 

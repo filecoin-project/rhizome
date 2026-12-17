@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -19,7 +18,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -40,9 +39,7 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 		t.Fatalf("retained execution scopes = %+v", required)
 	}
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	chain := &takeoverChain{t: t, nonce: 42, want: []string{"sender nonce", "sign", "broadcast"},
 		sign: func(nonce uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
 			if nonce != 42 || !bytes.Equal(data, input.Call.Data) {
@@ -60,29 +57,8 @@ func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
 	right := txmanager.New(work, chain, cfg, obs, logger, nil)
 	requireError(t, right.ReconcileOne(ctx, ctx), nil)
 	chain.requireDone()
-	saved := must(admissions.GetAdmission(ctx, admission.ID))(t)
-	if saved.Signed == nil {
-		t.Fatal("selected deployment's admission was not signed")
-	}
-
-	// Another admission on the same chain shares the sender reservation.
-	firstInput := acceptance(scopedUploads(t, ctx, admissions), 82)
-	first := must(admissions.Accept(ctx, firstInput))(t)
-	firstClaim := must(work.ClaimDue(ctx, time.Minute))(t)
-	if firstClaim.ID != first.ID {
-		t.Fatalf("claimed admission %s, want %s", firstClaim.ID, first.ID)
-	}
-	_, err = work.ReserveNonce(ctx, firstClaim, 42)
-	requireError(t, err, senderlane.ErrBusy)
-	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, admission.ID)
-	requireError(t, err, nil)
-	secondClaim := must(work.ClaimDue(ctx, time.Minute))(t)
-	requireError(t, work.RecordReceipt(ctx, secondClaim, txmanager.Receipt{
-		TxHash: common.HexToHash("0x01").Hex(), BlockHash: common.HexToHash("0x02").Hex(), BlockNumber: 100,
-		Success: true, DatasetID: new(uint64(21)), PieceIDs: []uint64{1, 2, 3},
-	}, time.Hour), nil)
-	if nonce := must(work.ReserveNonce(ctx, firstClaim, 42))(t); nonce != 43 {
-		t.Fatalf("shared sender lane assigned nonce %d, want 43", nonce)
+	if hash := must(admissions.FirstHash(ctx, admission.ID))(t); hash != common.HexToHash("0x01").Hex() {
+		t.Fatalf("selected deployment's admission published hash %q", hash)
 	}
 }
 
@@ -120,9 +96,7 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	scope := evm.Config{
 		ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 
 	// No request, operation ID, or wake is handed to the fresh worker.
 	work := newTxStore(pools[1])
@@ -131,9 +105,8 @@ func TestPostgresWorkerDiscoversAdmissionAfterAcceptorStops(t *testing.T) {
 	chain.requireDone()
 
 	reader := admissionsForTest(pools[1], work)
-	saved := must(reader.GetAdmission(ctx, admission.ID))(t)
-	if saved.Signed == nil || saved.Signed.Hash != signed.Hash.Hex() {
-		t.Fatalf("original admission %s did not publish hash %s: signed=%+v", admission.ID, signed.Hash, saved.Signed)
+	if hash := must(reader.FirstHash(ctx, admission.ID))(t); hash != signed.Hash.Hex() {
+		t.Fatalf("original admission %s published %q; want %s", admission.ID, hash, signed.Hash)
 	}
 }
 
@@ -149,24 +122,21 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 	scope := evm.Config{
 		ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 
 	const nonce = uint64(42)
 	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
 	inclusion := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
 		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{500, 501, 502},
-		Raw: []byte("attributed receipt"),
 	}
 
 	assertSaved := func(ctx context.Context) int64 {
 		t.Helper()
-		saved := must(two.GetAdmission(ctx, admission.ID))(t)
-		if saved.Receipt != nil || saved.Signed == nil ||
+		saved := savedRequest(t, ctx, workTwo, admission.ID)
+		if saved.Outcome.Receipt != nil || saved.Signed == nil ||
 			saved.Signed.Hash != signed.Hash.Hex() || !bytes.Equal(saved.Signed.Raw, signed.Raw) {
-			t.Fatalf("admission %s not durably signed and unresolved: signed=%+v receipt=%+v", admission.ID, saved.Signed, saved.Receipt)
+			t.Fatalf("admission %s not durably signed and unresolved: signed=%+v receipt=%+v", admission.ID, saved.Signed, saved.Outcome.Receipt)
 		}
 		var assigned uint64
 		var generation int64
@@ -210,7 +180,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 			t.Fatalf("initial signer used nonce %d, want %d", assigned, nonce)
 		}
 		expire()
-		takeover = must(workTwo.ClaimDue(ctx, time.Minute))(t)
+		takeover = txfixture.Claim(t, ctx, workTwo, scope, admission.ID)
 		return evm.Signed{Hash: common.HexToHash("0xdead"), Raw: []byte{0xde, 0xad}}
 	}
 	pass(a, ctx, "sender nonce", "sign")
@@ -249,7 +219,7 @@ func TestPostgresWorkerTakesOverAfterLostBroadcastResponse(t *testing.T) {
 			t.Fatalf("receipt lookup for %s, want %s", hash, signed.Hash)
 		}
 		expire()
-		takeover = must(workTwo.ClaimDue(ctx, time.Minute))(t)
+		takeover = txfixture.Claim(t, ctx, workTwo, scope, admission.ID)
 		return nil
 	}
 	pass(a, ctx, "receipt")
@@ -302,21 +272,17 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	scope := evm.Config{
 		ChainID: deployment.ChainID, Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target), FWSS: common.HexToAddress(deployment.FWSS),
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 
 	const nonce = uint64(42)
 	signed := evm.Signed{Hash: common.HexToHash("0x" + strings.Repeat("e", 64)), Raw: []byte{0xfa, 0xce}}
 	orphan := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("1", 64)), BlockNumber: 100,
 		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{500, 501, 502},
-		Raw: []byte("orphaned inclusion"),
 	}
 	reincluded := evm.Inclusion{
 		BlockHash: common.HexToHash("0x" + strings.Repeat("2", 64)), BlockNumber: 101,
 		Success: true, DataSetID: new(uint64(21)), PieceIDs: []uint64{600, 601, 602},
-		Raw: []byte("canonical inclusion"),
 	}
 	var mined *evm.Inclusion
 	chain := &takeoverChain{
@@ -369,7 +335,8 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	}
 	assertCurrent := func(want *evm.Inclusion, ids []uint64) {
 		t.Helper()
-		saved := must(reader.GetAdmission(ctx, admission.ID))(t)
+		saved := savedRequest(t, ctx, initialWork, admission.ID)
+		receipt := saved.Outcome.Receipt
 		status := must(reader.DeploymentStatusByHash(ctx, deployment, signed.Hash.Hex()))(t)
 		var assignedNonce uint64
 		requireError(t, pools[0].QueryRow(ctx, `SELECT sender_nonce FROM tx_requests WHERE id = $1::text::uuid`, admission.ID).
@@ -379,17 +346,16 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 			t.Fatalf("transaction identity changed: signed=%+v nonce=%d status=%+v", saved.Signed, assignedNonce, status)
 		}
 		if want == nil {
-			if saved.Receipt != nil || status.Success != nil ||
+			if receipt != nil || status.Success != nil ||
 				status.DatasetID != nil || len(status.PieceIDs) != 0 {
-				t.Fatalf("orphaned outcome still current: receipt=%+v status=%+v", saved.Receipt, status)
+				t.Fatalf("orphaned outcome still current: receipt=%+v status=%+v", receipt, status)
 			}
 			return
 		}
-		if saved.Receipt == nil || !saved.Receipt.Success ||
-			saved.Receipt.BlockHash != want.BlockHash.Hex() || saved.Receipt.BlockNumber != want.BlockNumber ||
+		if receipt == nil || !receipt.Success || receipt.BlockHash != want.BlockHash.Hex() || receipt.BlockNumber != want.BlockNumber ||
 			status.Success == nil || !*status.Success ||
 			status.DatasetID == nil || *status.DatasetID != *want.DataSetID || !slices.Equal(status.PieceIDs, ids) {
-			t.Fatalf("inclusion at block %d not published: receipt=%+v status=%+v", want.BlockNumber, saved.Receipt, status)
+			t.Fatalf("inclusion at block %d not published: receipt=%+v status=%+v", want.BlockNumber, receipt, status)
 		}
 	}
 
@@ -425,9 +391,9 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	// A later provisional receipt on the same sender forks away after the
 	// first receipt finalized. It must not reopen that settled prefix.
 	later := must(reader.Accept(ctx, acceptance(uploads, 82)))(t)
-	next := must(initialWork.ClaimDue(ctx, time.Hour))(t)
-	if assigned := must(initialWork.ReserveNonce(ctx, next, nonce))(t); next.ID != later.ID || assigned != nonce+1 {
-		t.Fatalf("unexpected next request or nonce: %s, %d", next.ID, assigned)
+	next := txfixture.Claim(t, ctx, initialWork, scope, later.ID)
+	if assigned := must(initialWork.AssignNonce(ctx, next, nonce))(t); assigned != nonce+1 {
+		t.Fatalf("next nonce = %d, want %d", assigned, nonce+1)
 	}
 	laterSigned := txmanager.SignedTx{Hash: common.HexToHash("0x82").Hex(), Raw: []byte{0xab}}
 	next = issueReserved(t, ctx, pools[0], initialWork, next, nonce+1, laterSigned)
@@ -472,6 +438,14 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	reconcile(recovery, "receipt", "broadcast")
 }
 
+func workerTelemetry(t *testing.T, ctx context.Context) (*telemetry.Instruments, *slog.Logger) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
+	requireError(t, err, nil)
+	return obs, logger
+}
+
 type takeoverChain struct {
 	t                    *testing.T
 	want                 []string
@@ -482,7 +456,7 @@ type takeoverChain struct {
 	broadcast            func(context.Context, []byte) error
 	receipt              func(context.Context, common.Hash, []byte, uint256.Int) *evm.Inclusion
 	checkAppend          func(evm.AppendBinding) bool
-	checkAppendInclusion func(evm.AppendBinding, *evm.Inclusion) bool
+	checkAppendInclusion func(evm.AppendBinding, *evm.Inclusion) (bool, error)
 	appendCancellation   func(uint64) uint64
 }
 
@@ -532,9 +506,9 @@ func (c *takeoverChain) Broadcast(ctx context.Context, attempt evm.Signed) error
 	return c.broadcast(ctx, attempt.Raw)
 }
 
-func (c *takeoverChain) Receipt(ctx context.Context, hash common.Hash, data []byte, value uint256.Int) (*evm.Inclusion, error) {
+func (c *takeoverChain) Receipt(ctx context.Context, attempt evm.Signed, _ uint64, data []byte, value uint256.Int) (*evm.Inclusion, error) {
 	c.step("receipt")
-	return c.receipt(ctx, hash, data, value), nil
+	return c.receipt(ctx, attempt.Hash, data, value), nil
 }
 
 func (c *takeoverChain) CheckAppend(_ context.Context, pin evm.AppendBinding) (bool, error) {
@@ -550,7 +524,7 @@ func (c *takeoverChain) CheckAppendInclusion(_ context.Context, pin evm.AppendBi
 		return true, nil
 	}
 	c.step("append inclusion")
-	return c.checkAppendInclusion(pin, included), nil
+	return c.checkAppendInclusion(pin, included)
 }
 
 func (c *takeoverChain) AppendCancellation(_ context.Context, dataset uint64) (uint64, error) {
@@ -566,12 +540,10 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 	transactions := newTxStore(pool)
 	admissions := admissionsForTest(pool, transactions)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21)
+	target := seedAppendTarget(t, ctx, pool, admissions, transactions, uploads, 21, 0)
 	input := target.acceptance(uploads, 81)
 	saved := must(admissions.Accept(ctx, input))(t)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	cfg := evm.Config{ChainID: deployment.ChainID, FWSS: common.HexToAddress(deployment.FWSS),
 		Sender: common.HexToAddress(input.Call.Sender), Verifier: common.HexToAddress(input.Call.Target)}
 	signed := evm.Signed{Hash: common.HexToHash("0x0123"), Raw: []byte{1, 2}}
@@ -601,11 +573,11 @@ func TestPostgresAppendDoesNotIssueOrCorrelateAgainstAnotherCreation(t *testing.
 				t.Fatalf("worker did not poll original signed hash: %s", hash)
 			}
 			return &evm.Inclusion{BlockNumber: 9, BlockHash: common.HexToHash("0x0999"),
-				Success: true, DataSetID: input.DatasetID, PieceIDs: []uint64{7, 8, 9}, Raw: []byte("receipt from replacement branch")}
+				Success: true, DataSetID: input.DatasetID, PieceIDs: []uint64{7, 8, 9}}
 		},
-		checkAppendInclusion: func(pin evm.AppendBinding, _ *evm.Inclusion) bool {
+		checkAppendInclusion: func(pin evm.AppendBinding, _ *evm.Inclusion) (bool, error) {
 			checkPin(pin)
-			return false
+			return false, nil
 		},
 	}
 	worker := txmanager.New(newTxStore(pools[1]), chain, cfg, obs, logger, nil)
@@ -643,22 +615,24 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	requests := newTxStore(pool)
 	admissions := admissionsForTest(pool, requests)
 	uploads := scopedUploads(t, ctx, admissions)
-	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21)
+	target := seedAppendTarget(t, ctx, pool, admissions, requests, uploads, 21, 31)
 	input := target.acceptance(uploads, 91)
 	old := must(admissions.Accept(ctx, input))(t)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 	cfg := proofConfig(input.Call)
 	original := evm.Signed{Hash: common.HexToHash("0x1111"), Raw: []byte{1}}
 	cancellation := evm.Signed{Hash: common.HexToHash("0x2222"), Raw: []byte{2}}
-	routeValid, cancellationMined := false, false
+	routeValid, cancellationMined := true, false
+	wantNonce := uint64(42)
 	var takeover txmanager.Claim
 	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 42}}
 	chain.checkAppend = func(evm.AppendBinding) bool { return routeValid }
 	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
-		if nonce != 42 {
-			t.Fatalf("obsolete unissued append reserved nonce %d", nonce)
+		if nonce != wantNonce {
+			t.Fatalf("append nonce = %d, want %d", nonce, wantNonce)
+		}
+		if nonce == 42 {
+			routeValid = false // The binding became invalid before the first attempt could escape.
 		}
 		return original
 	}
@@ -702,15 +676,19 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 		}
 	}
 	assertDemand(old.ID, true)
-	pass("append route")
-	_, err = admissions.FirstHash(ctx, old.ID)
+	pass("append route", "sender nonce", "sign", "append route")
+	_, err := admissions.FirstHash(ctx, old.ID)
 	requireError(t, err, txmanager.ErrStopped)
 	assertDemand(old.ID, false)
 	accepted := must(admissions.Accept(ctx, target.acceptance(uploads, 92)))(t)
-	routeValid = true
+	routeValid, chain.nonce, wantNonce = true, 31, 32 // RPC is behind the retained receipt at 31.
 	pass("append route", "sender nonce", "sign", "append route", "broadcast")
 	chain.receipt = func(_ context.Context, hash common.Hash, data []byte, value uint256.Int) *evm.Inclusion {
 		if hash == original.Hash {
+			if cancellationMined {
+				// The receipt and historical lineage reads may race a fork.
+				return &evm.Inclusion{BlockNumber: 10, BlockHash: common.HexToHash("0x8"), Success: true}
+			}
 			return nil
 		}
 		if hash != cancellation.Hash || !bytes.Equal(data, evm.AppendCancellationData(*input.DatasetID)) || value != (uint256.Int{}) {
@@ -721,7 +699,7 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 				_, err := pool.Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second'
 					WHERE id = $1::text::uuid`, accepted.ID)
 				requireError(t, err, nil)
-				takeover = must(requests.ClaimDue(ctx, time.Minute))(t)
+				takeover = txfixture.Claim(t, ctx, requests, cfg, accepted.ID)
 			}
 			return nil
 		}
@@ -746,17 +724,20 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	worker = txmanager.New(requests, chain, cfg, obs, logger, nil)
 	pass("receipt", "receipt", "broadcast")
 	cancellationMined = true
+	chain.checkAppendInclusion = func(evm.AppendBinding, *evm.Inclusion) (bool, error) {
+		return false, errors.New("original receipt view changed")
+	}
 	due()
-	pass("receipt", "receipt")
+	pass("receipt", "append inclusion", "receipt")
 	status := must(admissions.DeploymentStatusByHash(ctx, deployment, original.Hash.Hex()))(t)
 	if status.Hash != original.Hash.Hex() || status.Success == nil || *status.Success || len(status.PieceIDs) != 0 {
 		t.Fatalf("canceled append lost its original response alias or reported a successful append: %+v", status)
 	}
 	assertDemand(accepted.ID, false)
 	latest := must(admissions.Accept(ctx, target.acceptance(uploads, 93)))(t)
-	next := must(requests.ClaimDue(ctx, time.Hour))(t)
-	if nonce := must(requests.ReserveNonce(ctx, next, 42))(t); nonce != 43 || next.ID != latest.ID {
-		t.Fatalf("cancellation did not unblock the next sender nonce: %s %d", next.ID, nonce)
+	next := txfixture.Claim(t, ctx, requests, cfg, latest.ID)
+	if nonce := must(requests.AssignNonce(ctx, next, 31))(t); nonce != 33 {
+		t.Fatalf("cancellation did not advance the next nonce to 33: %d", nonce)
 	}
 	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return chainevidence.AdvanceBasis(ctx, tx, deployment.ChainID)

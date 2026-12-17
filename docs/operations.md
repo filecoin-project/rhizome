@@ -6,7 +6,7 @@ This guide covers the development baseline for admission and initial protection,
 
 The service needs PostgreSQL, a client-facing chain deployment, a pinned backend deployment, and a shared signer. The non-devnet provider path expects the proposed [Curio upload, retention, witness-readiness, and pull contracts](design/execution-and-integrations.md). The pinned Curio does not implement these contracts; retrieval HEAD alone does not qualify a source for admission. The current prover derives witnesses locally from public test pieces up to 64 KiB. Full-size proving and measured deadline behavior remain [deployment gates](design/proving-and-assessment.md#budgets-and-verification-gates).
 
-Run `rhizome migrate` against a fresh disposable database, then [register backend destinations](#register-backend-destinations) before admitting work with `rhizome serve`. Do not copy pending operations to a new database as new requests. All commands read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted canonical positive decimal `int64` strings. Installation pins the deployments and selects the shared backend; serving fails if a configured deployment or RPC chain ID differs from the pin.
+Run `rhizome migrate` against a fresh disposable database, then [register backend destinations](#register-backend-destinations) before admitting work with `rhizome serve`. Do not copy pending operations to a new database as new requests. All commands read the same strictly decoded YAML file, selected by `RHIZOME_CONFIG` (default `/etc/rhizome/config.yaml`). Chain IDs must be quoted canonical positive decimal `int64` strings. Migration checks each client and backend chain ID before pinning the deployments. Serving checks the same identities and fails if a configured deployment differs from its pin. A chain used in both roles is checked once per startup.
 
 Replace these illustrative endpoints, addresses, chain identities, and provider policies with values for your environment:
 
@@ -90,7 +90,7 @@ Use unique FWSS creation nonces for the backend payer in the upper half of `uint
 rhizome set-backend-dataset-eligible "$BACKEND_DATASET_UUID" false  # or true
 ```
 
-Ineligibility stops new batches on that destination without invalidating existing memberships. Re-registering the same creation does not re-enable it. Use `rhizome mark-backend-dataset-lost "$BACKEND_DATASET_UUID"` only after confirming loss; it is permanent and the dataset's memberships no longer count toward protection. See the [registration and eligibility contract](design/storage-workflows.md#backend-destination-registration-and-eligibility).
+Ineligibility stops new batches on that destination without invalidating existing memberships. Re-registering the same creation does not re-enable it. Use `rhizome mark-backend-dataset-lost "$BACKEND_DATASET_UUID"` only after confirming loss; it is permanent and the dataset's memberships no longer count toward protection. Registration checks the backend chain; changing eligibility or marking a dataset lost requires only PostgreSQL, not a chain RPC. See the [registration and eligibility contract](design/storage-workflows.md#backend-destination-registration-and-eligibility).
 
 ## Kubernetes
 

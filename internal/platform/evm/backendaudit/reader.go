@@ -15,7 +15,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
@@ -28,30 +27,16 @@ type Reader struct {
 	depth                 uint64
 }
 
-func Open(ctx context.Context, endpoint string, chainID int64, fwss, payer, verifier common.Address, depth uint64) (*Reader, error) {
-	if endpoint == "" || chainID <= 0 || fwss == (common.Address{}) || payer == (common.Address{}) || verifier == (common.Address{}) {
-		return nil, errors.New("backend audit requires chain RPC, chain ID, FWSS, payer, and verifier")
+// New borrows the RPC verified for the backend chain.
+func New(chain *rpc.Client, fwss, payer, verifier common.Address, depth uint64) (*Reader, error) {
+	if chain == nil || fwss == (common.Address{}) || payer == (common.Address{}) || verifier == (common.Address{}) {
+		return nil, errors.New("backend audit requires chain RPC, FWSS, payer, and verifier")
 	}
 	if depth == 0 {
 		depth = 2
 	}
-	chain, err := ethclient.DialContext(ctx, endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("dial backend audit chain: %w", err)
-	}
-	id, err := chain.ChainID(ctx)
-	if err != nil {
-		chain.Close()
-		return nil, fmt.Errorf("read backend audit chain ID: %w", err)
-	}
-	if !id.IsInt64() || id.Int64() != chainID {
-		chain.Close()
-		return nil, fmt.Errorf("backend audit chain ID %s does not match configured chain ID %d", id, chainID)
-	}
-	return &Reader{chain: chain.Client(), fwss: fwss, payer: payer, verifier: verifier, depth: depth}, nil
+	return &Reader{chain: chain, fwss: fwss, payer: payer, verifier: verifier, depth: depth}, nil
 }
-
-func (r *Reader) Close() { r.chain.Close() }
 
 // Read compares only the frozen batch's assignment with its nonce outcome in
 // a canonical view at the configured depth and strictly later than NotBefore.

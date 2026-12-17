@@ -20,7 +20,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
@@ -43,6 +42,13 @@ func requireError(t *testing.T, got, want error) {
 	if !errors.Is(got, want) {
 		t.Fatalf("error = %v; want %v", got, want)
 	}
+}
+
+func savedRequest(t *testing.T, ctx context.Context, store *txmanager.Store, id string) txmanager.Request {
+	t.Helper()
+	var uid pgtype.UUID
+	requireError(t, uid.Scan(id), nil)
+	return must(store.GetRequest(ctx, uid))(t)
 }
 
 func newTxStore(pool *pgxpool.Pool) *txmanager.Store {
@@ -140,11 +146,12 @@ func issueReserved(t *testing.T, ctx context.Context, pool *pgxpool.Pool, work *
 	requireError(t, work.Retry(ctx, claim, 0), nil)
 	chain := txfixture.Issuer{Nonce: nonce, Call: &claim.Call, Reserved: true,
 		Attempt: evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}}
-	chain.Reconcile(t, ctx, work, proofConfig(claim.Call), nil)
+	cfg := proofConfig(claim.Call)
+	chain.Reconcile(t, ctx, work, cfg, nil)
 	chain.RequireBroadcast(t)
 	_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
-	return txfixture.ClaimIssued(t, ctx, work, claim.ID, nonce, signed)
+	return txfixture.ClaimIssued(t, ctx, work, cfg, claim.ID, nonce, signed)
 }
 
 type appendTarget struct {
@@ -154,19 +161,19 @@ type appendTarget struct {
 }
 
 func seedAppendTarget(t *testing.T, ctx context.Context, pool *pgxpool.Pool, admissions *clientservice.Store, work *txmanager.Store,
-	uploads [2]clientservice.Upload, dataset uint64) appendTarget {
+	uploads [2]clientservice.Upload, dataset, nonce uint64) appendTarget {
 	t.Helper()
 	input := acceptance(uploads, 800)
 	input.Entries = input.Entries[:1]
 	created := must(admissions.Accept(ctx, input))(t)
-	claim := txfixture.Claim(t, ctx, work, created.ID)
-	must(work.ReserveNonce(ctx, claim, 0))(t)
+	claim := txfixture.Claim(t, ctx, work, proofConfig(input.Call), created.ID)
+	must(work.AssignNonce(ctx, claim, nonce))(t)
 	var requestID pgtype.UUID
 	requireError(t, requestID.Scan(created.ID), nil)
 	pin := txmanager.AppendCreation{RequestID: requestID,
 		Block: evm.View{BlockNumber: 1, BlockHash: common.HexToHash("0x" + strings.Repeat("7", 64))}}
 	hash := "0x" + strings.Repeat("8", 64)
-	claim = issueReserved(t, ctx, pool, work, claim, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim = issueReserved(t, ctx, pool, work, claim, nonce, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
 		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, time.Hour), nil)
@@ -289,14 +296,15 @@ func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
 		chainID int64
 		owner   string
 		id      pgtype.UUID
+		claim   txmanager.FWSSClaim
 	}{
-		{deployment.ChainID, "storage", batch},
-		{otherChain, txmanager.CallerClient, admission},
+		{deployment.ChainID, "storage", batch, binding},
+		{otherChain, txmanager.CallerClient, admission, changed},
 	} {
-		owner, id, err := reader.FWSSOwner(ctx, want.chainID, binding.Payer, binding.Nonce)
-		requireError(t, err, nil)
-		if owner != want.owner || id != want.id {
-			t.Fatalf("chain %d nonce owner = %q/%s, want %q/%s", want.chainID, owner, id, want.owner, want.id)
+		got := must(reader.FWSSOwner(ctx, want.chainID, binding.Payer, binding.Nonce))(t)
+		if got.Module != want.owner || got.ID != want.id || got.Role != want.claim.Role ||
+			!bytes.Equal(got.AuthorizationDigest, want.claim.AuthorizationDigest) {
+			t.Fatalf("chain %d nonce owner = %+v, want %+v", want.chainID, got, want)
 		}
 	}
 }
@@ -308,20 +316,21 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
 	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	uploads := scopedUploads(t, ctx, one)
-	target := seedAppendTarget(t, ctx, pools[0], one, workOne, uploads, math.MaxUint64)
+	target := seedAppendTarget(t, ctx, pools[0], one, workOne, uploads, math.MaxUint64, 0)
 	input := target.acceptance(uploads, 81)
 	input.Call.GasLimit = math.MaxUint64
 	a := must(one.Accept(ctx, input))(t)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != "" {
 		t.Fatalf("unpublished admission returned hash %q", hash)
 	}
-	first := must(workOne.ClaimDue(ctx, time.Minute))(t)
-	_, err := workOne.ReserveNonce(ctx, first, math.MaxUint64)
+	cfg := proofConfig(input.Call)
+	first := txfixture.Claim(t, ctx, workOne, cfg, a.ID)
+	_, err := workOne.AssignNonce(ctx, first, math.MaxUint64)
 	requireError(t, err, txmanager.ErrInvalid)
 	const chainNonce = uint64(math.MaxUint64 - 4)
-	nonce := must(workOne.ReserveNonce(ctx, first, chainNonce))(t)
-	if first.ID != a.ID || nonce != chainNonce {
-		t.Fatalf("unexpected first reservation: claim %q nonce %d", first.ID, nonce)
+	nonce := must(workOne.AssignNonce(ctx, first, chainNonce))(t)
+	if nonce != chainNonce {
+		t.Fatalf("first nonce = %d, want %d", nonce, chainNonce)
 	}
 	if first.Call.GasLimit != input.Call.GasLimit || !bytes.Equal(first.Call.Data, input.Call.Data) {
 		t.Fatalf("claim lost the executable call: %+v", first.Call)
@@ -339,29 +348,33 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		!reflect.DeepEqual(status.DatasetID, input.DatasetID) || status.PieceCount != len(input.Entries) || status.Success != nil {
 		t.Fatalf("unexpected pending append status: %+v", status)
 	}
-	byHash := must(two.GetAdmission(ctx, a.ID))(t)
-	if byHash.Receipt != nil || !reflect.DeepEqual(byHash.Signed, &signed) {
+	byHash := must(workTwo.RequestByHash(ctx, deployment.ChainID, signed.Hash))(t)
+	if byHash.ID.String() != a.ID || byHash.Outcome.Receipt != nil || !reflect.DeepEqual(byHash.Signed, &signed) {
 		t.Fatalf("signed response alias not recoverable before inclusion: %+v", byHash)
 	}
 	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
 	requireError(t, workOne.Retry(ctx, first, 0), txmanager.ErrLostClaim)
-	takeover := must(workTwo.ClaimDue(ctx, time.Minute))(t)
-	if takeover.ID != a.ID || takeover.Generation <= first.Generation || !reflect.DeepEqual(takeover.Signed, &signed) ||
-		takeover.SenderNonce == nil || *takeover.SenderNonce != nonce {
-		t.Fatalf("takeover lost durable assignment or bytes: %+v", takeover)
+	takeover := txfixture.ClaimIssued(t, ctx, workTwo, cfg, a.ID, nonce, signed)
+	if takeover.Generation <= first.Generation {
+		t.Fatalf("takeover did not advance the claim generation: %+v", takeover)
 	}
 	requireError(t, workOne.Renew(ctx, first, time.Minute), txmanager.ErrLostClaim)
 
 	inputB := target.acceptance(uploads, 82)
 	b := must(one.Accept(ctx, inputB))(t)
-	second := txfixture.Claim(t, ctx, workOne, b.ID)
-	_, err = workOne.ReserveNonce(ctx, second, chainNonce+1)
-	requireError(t, err, senderlane.ErrBusy)
+	second := txfixture.Claim(t, ctx, workOne, cfg, b.ID)
+	_, err = workOne.AssignNonce(ctx, second, chainNonce+1)
+	requireError(t, err, txmanager.ErrSenderBusy)
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
 
 	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: math.MaxUint64 - 1, Success: true,
 		DatasetID: new(uint64(math.MaxUint64)), PieceIDs: []uint64{math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64}}
+	wrongHash := receipt
+	for _, hash := range []string{"", "0x" + strings.Repeat("9", 64)} {
+		wrongHash.TxHash = hash
+		requireError(t, workTwo.RecordReceipt(ctx, takeover, wrongHash, time.Hour), txmanager.ErrInvalid)
+	}
 	wrongRoute := receipt
 	wrongRoute.DatasetID = new(uint64(0))
 	requireError(t, workTwo.RecordReceipt(ctx, takeover, wrongRoute, time.Hour), txmanager.ErrInvalid)
@@ -376,24 +389,28 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		!reflect.DeepEqual(status.PieceIDs, receipt.PieceIDs) {
 		t.Fatalf("status lost the current receipt's dataset or ordered piece IDs: %+v", status)
 	}
-	confirmed := must(one.GetAdmission(ctx, a.ID))(t)
-	if !reflect.DeepEqual(confirmed.Receipt, &receipt) {
+	confirmed := savedRequest(t, ctx, workOne, a.ID)
+	if !reflect.DeepEqual(confirmed.Outcome.Receipt, &receipt) {
 		t.Fatalf("status lost the receipt or ordered piece IDs: %+v", confirmed)
 	}
-	second = must(workOne.ClaimDue(ctx, time.Minute))(t)
-	if next := must(workOne.ReserveNonce(ctx, second, chainNonce))(t); second.ID != b.ID || next != chainNonce+1 {
-		t.Fatalf("stale chain read reused an earlier nonce: claim %q nonce %d", second.ID, next)
+	second = txfixture.Claim(t, ctx, workOne, cfg, b.ID)
+	if next := must(workOne.AssignNonce(ctx, second, chainNonce))(t); next != chainNonce+1 {
+		t.Fatalf("stale chain read assigned nonce %d, want %d", next, chainNonce+1)
 	}
 	signedB := txmanager.SignedTx{Hash: "0x" + strings.Repeat("f", 64), Raw: []byte{0xfa, 0xcf}}
 	second = issueReserved(t, ctx, pools[0], workOne, second, chainNonce+1, signedB)
 
-	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
-	requireError(t, err, nil)
+	due := func(id string) {
+		t.Helper()
+		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, id)
+		requireError(t, err, nil)
+	}
+	due(a.ID)
 	if age := must(workTwo.OldestDue(ctx))(t); age != 0 {
 		t.Fatalf("oldest unresolved work includes settled receipt rechecks: age = %s", age)
 	}
-	old := must(workTwo.ClaimDue(ctx, time.Minute))(t)
-	if old.ID != a.ID || old.Receipt == nil || old.Receipt.BlockHash != receipt.BlockHash || old.Receipt.BlockNumber != receipt.BlockNumber {
+	old := txfixture.Claim(t, ctx, workTwo, cfg, a.ID)
+	if old.Receipt == nil || old.Receipt.BlockHash != receipt.BlockHash || old.Receipt.BlockNumber != receipt.BlockNumber {
 		t.Fatalf("recheck lost the current receipt block: %+v", old)
 	}
 	conflicting := receipt
@@ -404,13 +421,14 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if status.Success != nil || !reflect.DeepEqual(status.DatasetID, input.DatasetID) || len(status.PieceIDs) != 0 {
 		t.Fatalf("status lost the append target or still includes the orphaned outcome: %+v", status)
 	}
-	creation := must(workTwo.ClaimDue(ctx, time.Minute))(t)
+	creationID := target.pin.RequestID.String()
+	creation := txfixture.Claim(t, ctx, workTwo, cfg, creationID)
 	requireError(t, workTwo.RecordReceipt(ctx, creation, target.receipt, time.Hour), nil)
-	old = must(workTwo.ClaimDue(ctx, time.Minute))(t)
-	if old.ID != a.ID || old.Receipt != nil || !reflect.DeepEqual(old.Signed, &signed) {
+	old = txfixture.ClaimIssued(t, ctx, workTwo, cfg, a.ID, nonce, signed)
+	if old.Receipt != nil {
 		t.Fatalf("orphaned outcome lost original replay identity: %+v", old)
 	}
-	if replayNonce := must(workTwo.ReserveNonce(ctx, old, chainNonce+1))(t); replayNonce != nonce {
+	if replayNonce := must(workTwo.AssignNonce(ctx, old, chainNonce+1))(t); replayNonce != nonce {
 		t.Fatalf("orphaned transaction was assigned nonce %d, want original %d", replayNonce, nonce)
 	}
 	reincluded := receipt
@@ -419,26 +437,43 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workTwo.RecordReceipt(ctx, old, reincluded, time.Hour), nil)
 	inputC := target.acceptance(uploads, 83)
 	c := must(two.Accept(ctx, inputC))(t)
-	third := txfixture.Claim(t, ctx, workTwo, c.ID)
-	_, err = workTwo.ReserveNonce(ctx, third, chainNonce+2)
-	requireError(t, err, senderlane.ErrBusy)
+	third := txfixture.Claim(t, ctx, workTwo, cfg, c.ID)
+	_, err = workTwo.AssignNonce(ctx, third, chainNonce+2)
+	requireError(t, err, txmanager.ErrSenderBusy)
 
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
-	second = must(workTwo.ClaimDue(ctx, time.Minute))(t)
-	if second.ID != b.ID || !reflect.DeepEqual(second.Signed, &signedB) {
-		t.Fatalf("signed transaction did not remain due for reconciliation: %+v", second)
-	}
-	reverted := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
+	second = txfixture.ClaimIssued(t, ctx, workTwo, cfg, b.ID, chainNonce+1, signedB)
+	reverted := txmanager.Receipt{TxHash: signedB.Hash, BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
 	requireError(t, workTwo.RecordReceipt(ctx, second, reverted, time.Hour), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signedB.Hash))(t)
 	if status.Success == nil || *status.Success || !reflect.DeepEqual(status.DatasetID, inputB.DatasetID) {
 		t.Fatalf("status did not report the reverted receipt: %+v", status)
 	}
-	failed := must(one.GetAdmission(ctx, b.ID))(t)
-	if failed.Receipt == nil || failed.Receipt.Success || failed.Receipt.BlockHash != reverted.BlockHash {
+	failed := savedRequest(t, ctx, workOne, b.ID).Outcome.Receipt
+	if failed == nil || failed.Success || failed.BlockHash != reverted.BlockHash {
 		t.Fatalf("reverted receipt was not retained: %+v", failed)
 	}
-	if next := must(workTwo.ReserveNonce(ctx, third, chainNonce+1))(t); next != chainNonce+2 {
+	// A fork invalidates the whole provisional prefix. Revalidate the higher
+	// receipt first while another owner is still reconciling the old one.
+	requireError(t, workTwo.Retry(ctx, third, 0), nil)
+	requireError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
+	}), nil)
+	due(creationID)
+	requireError(t, workTwo.RecordReceipt(ctx, txfixture.Claim(t, ctx, workTwo, cfg, creationID), target.receipt, time.Hour), nil)
+	due(a.ID)
+	old = txfixture.Claim(t, ctx, workOne, cfg, a.ID)
+	requireError(t, workTwo.RecordReceipt(ctx, txfixture.Claim(t, ctx, workTwo, cfg, b.ID), reverted, time.Hour), nil)
+	third = txfixture.Claim(t, ctx, workTwo, cfg, c.ID)
+	_, err = workTwo.AssignNonce(ctx, third, chainNonce+1)
+	requireError(t, err, txmanager.ErrSenderBusy) // Lower receipt is still stale.
+	requireError(t, workOne.ClearReceipt(ctx, old, 0), nil)
+	_, err = workTwo.AssignNonce(ctx, third, chainNonce+1)
+	requireError(t, err, txmanager.ErrSenderBusy) // Lower cleared assignment is still unresolved.
+	reincluded.BlockNumber = reverted.BlockNumber - 1
+	reincluded.BlockHash = common.HexToHash("0x84").Hex()
+	requireError(t, workOne.RecordReceipt(ctx, txfixture.Claim(t, ctx, workOne, cfg, a.ID), reincluded, time.Hour), nil)
+	if next := must(workTwo.AssignNonce(ctx, third, chainNonce+1))(t); next != chainNonce+2 {
 		t.Fatalf("reverted transaction did not consume sender nonce: got %d, want %d", next, chainNonce+2)
 	}
 }
@@ -452,8 +487,9 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	op := must(admissions.Accept(ctx, input))(t)
 
-	claim := must(work.ClaimDue(ctx, time.Minute))(t)
-	must(work.ReserveNonce(ctx, claim, 1))(t)
+	cfg := proofConfig(input.Call)
+	claim := txfixture.Claim(t, ctx, work, cfg, op.ID)
+	must(work.AssignNonce(ctx, claim, 1))(t)
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("a", 64), Raw: []byte{0x01}}
 	claim = issueReserved(t, ctx, pools[0], work, claim, 1, signed)
 	assertStatus := func(dataset *uint64, confirmed bool) {
@@ -480,16 +516,18 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, 0), nil)
 	assertStatus(receipt.DatasetID, true)
-	current := must(admissions.GetAdmission(ctx, op.ID))(t)
-	if current.DatasetID != nil || !reflect.DeepEqual(current.Receipt, &receipt) {
+	current := savedRequest(t, ctx, work, op.ID)
+	var target *uint64
+	requireError(t, pools[0].QueryRow(ctx, `SELECT expected_dataset_id FROM tx_requests WHERE id = $1`, current.ID).Scan(&target), nil)
+	if target != nil || !reflect.DeepEqual(current.Outcome.Receipt, &receipt) {
 		t.Fatalf("inclusion changed the accepted target or lost receipt evidence: %+v", current)
 	}
 
-	claim = must(work.ClaimDue(ctx, time.Minute))(t)
+	claim = txfixture.Claim(t, ctx, work, cfg, op.ID)
 	requireError(t, work.ClearReceipt(ctx, claim, 0), nil)
 	assertStatus(nil, false)
 
-	claim = must(work.ClaimDue(ctx, time.Minute))(t)
+	claim = txfixture.Claim(t, ctx, work, cfg, op.ID)
 	reincluded := receipt
 	reincluded.BlockHash = "0x" + strings.Repeat("2", 64)
 	reincluded.DatasetID = new(uint64(22))

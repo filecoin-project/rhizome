@@ -19,7 +19,7 @@ import (
 type clientStore interface {
 	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, UploadConstraints) (Upload, error)
 	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
-	FindByNonce(context.Context, NonceKey) (Admission, error)
+	findByNonce(context.Context, NonceKey) (admissionReplay, error)
 	TrackedCreation(context.Context, Deployment, string, string, uint256.Int, evm.View, admissionChain) (pgtype.UUID, *evm.Inclusion, string, error)
 	CurrentAdmissionBasis(context.Context, int64) (txmanager.Basis, error)
 	Accept(context.Context, Acceptance) (AcceptedAdmission, error)
@@ -32,7 +32,7 @@ type admissionChain interface {
 	VerifySignedRequest(evm.Request, *uint256.Int) (evm.Authorization, error)
 	Canonical(context.Context, uint64, common.Hash) (bool, error)
 	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
-	Receipt(context.Context, common.Hash, []byte, uint256.Int) (*evm.Inclusion, error)
+	Receipt(context.Context, evm.Signed, uint64, []byte, uint256.Int) (*evm.Inclusion, error)
 	EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error)
 }
 

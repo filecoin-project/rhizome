@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,7 +42,6 @@ type RPC interface {
 	NonceAt(context.Context, common.Address, *big.Int) (uint64, error)
 	SuggestGasPrice(context.Context) (*big.Int, error)
 	SuggestGasTipCap(context.Context) (*big.Int, error)
-	TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error)
 }
 
 type Adapter struct {
@@ -49,9 +49,9 @@ type Adapter struct {
 	domain common.Hash
 	client RPC
 	signer Signer
-	owned  *ethclient.Client
 }
 
+// New borrows the RPC verified for cfg's chain.
 func New(cfg Config, client RPC, signer Signer) (*Adapter, error) {
 	if cfg.ChainID <= 0 || cfg.Verifier == (common.Address{}) || cfg.FWSS == (common.Address{}) || cfg.Sender == (common.Address{}) || cfg.Payee == (common.Address{}) {
 		return nil, errors.New("chain ID, verifier, FWSS, sender and payee are required")
@@ -62,33 +62,32 @@ func New(cfg Config, client RPC, signer Signer) (*Adapter, error) {
 	return &Adapter{cfg: cfg, domain: fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS), client: client, signer: signer}, nil
 }
 
-func Dial(ctx context.Context, url string, cfg Config, signer Signer) (*Adapter, error) {
-	client, err := ethclient.DialContext(ctx, url)
+// Dial verifies the network before lending the RPC client to any adapter. The
+// caller owns the returned cleanup, including the HTTP connection pool.
+func Dial(ctx context.Context, endpoint string, chainID int64) (*ethclient.Client, func(), error) {
+	if chainID <= 0 {
+		return nil, nil, errors.New("configured chain ID must be positive")
+	}
+	httpClient := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	rpcClient, err := rpc.DialOptions(ctx, endpoint, rpc.WithHTTPClient(httpClient))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	adapter, err := New(cfg, client, signer)
-	if err == nil {
-		var chain *big.Int
-		chain, err = client.ChainID(ctx)
-		if err != nil {
-			err = fmt.Errorf("read RPC chain ID: %w", err)
-		} else if !adapter.matchesChainID(chain) {
-			err = fmt.Errorf("RPC chain ID %s does not match configured chain ID %d", chain, cfg.ChainID)
-		}
+	closeRPC := func() {
+		rpcClient.Close()
+		httpClient.CloseIdleConnections()
 	}
+	client := ethclient.NewClient(rpcClient)
+	id, err := client.ChainID(ctx)
 	if err != nil {
-		client.Close()
-		return nil, err
+		closeRPC()
+		return nil, nil, fmt.Errorf("read RPC chain ID: %w", err)
 	}
-	adapter.owned = client
-	return adapter, nil
-}
-
-func (a *Adapter) Close() {
-	if a.owned != nil {
-		a.owned.Close()
+	if !id.IsInt64() || id.Int64() != chainID {
+		closeRPC()
+		return nil, nil, fmt.Errorf("RPC chain ID %s does not match configured chain ID %d", id, chainID)
 	}
+	return client, closeRPC, nil
 }
 
 // View identifies one immutable state snapshot used by all preflight reads.
@@ -158,12 +157,14 @@ func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value
 // SignReplacement builds a replacement in the same sender lane. The caller
 // owns the decision to replace the original, and persists both attempt hashes.
 func (a *Adapter) SignReplacement(ctx context.Context, original Signed, calldata []byte, gas uint64) (Signed, error) {
-	var tx types.Transaction
-	decodeSignedAttempt(ctx, original, &tx)
-	if err := a.checkTransaction(&tx, tx.Data(), tx.Value()); err != nil {
+	tx, err := original.decode()
+	if err != nil {
 		return Signed{}, err
 	}
-	return a.signWithFees(ctx, tx.Nonce(), calldata, uint256.Int{}, gas, &tx)
+	if err := checkRoute(tx, a.cfg.ChainID, a.cfg.Sender, a.cfg.Verifier); err != nil {
+		return Signed{}, err
+	}
+	return a.signWithFees(ctx, tx.Nonce(), calldata, uint256.Int{}, gas, tx)
 }
 
 func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64, prior *types.Transaction) (Signed, error) {
@@ -204,11 +205,12 @@ func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byt
 	if err != nil {
 		return Signed{}, fmt.Errorf("sign verifier transaction: %w", err)
 	}
-	if err := a.checkTransaction(tx, calldata, callValue); err != nil {
+	if err := checkRoute(tx, a.cfg.ChainID, a.cfg.Sender, a.cfg.Verifier); err != nil {
 		return Signed{}, fmt.Errorf("signer returned an invalid transaction: %w", err)
 	}
-	if tx.Nonce() != nonce || tx.Gas() != gas || tx.GasFeeCap().Cmp(cap) != 0 || tx.GasTipCap().Cmp(tip) != 0 {
-		return Signed{}, errors.New("signer changed nonce, gas or fees")
+	if tx.Nonce() != nonce || tx.Gas() != gas || tx.GasFeeCap().Cmp(cap) != 0 || tx.GasTipCap().Cmp(tip) != 0 ||
+		tx.Value().Cmp(callValue) != 0 || !bytes.Equal(tx.Data(), calldata) {
+		return Signed{}, errors.New("signer changed the transaction call, nonce, gas or fees")
 	}
 	raw, err := tx.MarshalBinary()
 	if err != nil {
@@ -228,45 +230,40 @@ func largerFee(current, previous *big.Int) *big.Int {
 	return bump
 }
 
-func (a *Adapter) matchesChainID(id *big.Int) bool {
-	return id.IsInt64() && id.Int64() == a.cfg.ChainID
-}
-
-func (a *Adapter) checkTransaction(tx *types.Transaction, calldata []byte, value *big.Int) error {
-	if tx == nil || tx.Type() != types.DynamicFeeTxType || !a.matchesChainID(tx.ChainId()) || len(tx.AccessList()) != 0 {
-		return errors.New("unexpected transaction type, chain or access list")
+func checkRoute(tx *types.Transaction, chainID int64, sender, target common.Address) error {
+	if tx == nil || tx.Type() != types.DynamicFeeTxType || len(tx.AccessList()) != 0 {
+		return errors.New("unexpected transaction type or access list")
 	}
-	if to := tx.To(); to == nil || *to != a.cfg.Verifier || tx.Value().Cmp(value) != 0 || !bytes.Equal(tx.Data(), calldata) {
-		return errors.New("unexpected transaction target, value or calldata")
+	id := big.NewInt(chainID)
+	if to := tx.To(); tx.ChainId().Cmp(id) != 0 || to == nil || *to != target {
+		return errors.New("unexpected transaction chain or target")
 	}
-	return a.checkSender(tx)
-}
-
-func (a *Adapter) checkSender(tx *types.Transaction) error {
-	from, err := types.Sender(types.NewLondonSigner(big.NewInt(a.cfg.ChainID)), tx)
-	if err != nil || from != a.cfg.Sender {
+	from, err := types.Sender(types.NewLondonSigner(id), tx)
+	if err != nil || from != sender {
 		return errors.New("unexpected transaction signature or sender")
 	}
 	return nil
 }
 
-// The signer adapter produced both fields before Txmanager retained them.
-// Check the pair before its bytes can be sent or supply a replacement nonce.
-func decodeSignedAttempt(ctx context.Context, attempt Signed, tx *types.Transaction) {
-	err := tx.UnmarshalBinary(attempt.Raw)
-	assert.That(ctx, err == nil && tx.Hash() == attempt.Hash,
-		"retained signed transaction bytes encode their recorded hash", "tx_hash", attempt.Hash)
+func (s Signed) decode() (*types.Transaction, error) {
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(s.Raw); err != nil {
+		return nil, fmt.Errorf("decode saved signed transaction: %w", err)
+	}
+	if tx.Hash() != s.Hash {
+		return nil, errors.New("saved signed transaction hash does not match its bytes")
+	}
+	return &tx, nil
 }
 
 // Broadcast sends saved signed bytes unchanged. It does not infer inclusion
 // from a duplicate, a transport failure, or another sender nonce being mined.
 func (a *Adapter) Broadcast(ctx context.Context, attempt Signed) error {
-	var tx types.Transaction
-	decodeSignedAttempt(ctx, attempt, &tx)
-	if tx.Type() != types.DynamicFeeTxType || !a.matchesChainID(tx.ChainId()) || len(tx.AccessList()) != 0 || tx.To() == nil || *tx.To() != a.cfg.Verifier {
-		return errors.New("unexpected saved transaction route")
+	tx, err := attempt.decode()
+	if err != nil {
+		return err
 	}
-	if err := a.checkSender(&tx); err != nil {
+	if err := checkRoute(tx, a.cfg.ChainID, a.cfg.Sender, a.cfg.Verifier); err != nil {
 		return err
 	}
 	var hash common.Hash

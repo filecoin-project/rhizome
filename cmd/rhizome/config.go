@@ -68,11 +68,8 @@ type configFile struct {
 	AdminAddr string `yaml:"admin_addr"`
 }
 
-func loadConfig(serve bool) (config, error) {
-	return loadConfigMode(serve, false)
-}
-
-func loadConfigMode(serve, operator bool) (config, error) {
+func loadConfig(command string) (config, error) {
+	serve, register := command == "serve", command == "register-backend-dataset"
 	var c config
 	path := os.Getenv("RHIZOME_CONFIG")
 	if path == "" {
@@ -129,8 +126,11 @@ func loadConfigMode(serve, operator bool) (config, error) {
 		if ch.ID.Kind != yaml.ScalarNode || ch.ID.Tag != "!!str" || ch.ID.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0 || err != nil || id <= 0 || strconv.FormatInt(id, 10) != ch.ID.Value {
 			return c, fmt.Errorf("deployments.%s.id must be a quoted canonical positive int64", name)
 		}
-		if !validURL(ch.RPCURL, false) || !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
-			return c, fmt.Errorf("deployments.%s requires a valid RPC URL and contract addresses", name)
+		if (serve || command == "migrate" || register && name == file.Backend.Deployment) && !validURL(ch.RPCURL, false) {
+			return c, fmt.Errorf("deployments.%s requires a valid RPC URL", name)
+		}
+		if !validAddress(ch.PDP) || !validAddress(ch.FWSS) || !validAddress(ch.FilecoinPay) {
+			return c, fmt.Errorf("deployments.%s requires valid contract addresses", name)
 		}
 		if previous, ok := chainIDs[id]; ok {
 			return c, fmt.Errorf("deployments %q and %q configure the same chain ID %d", previous, name, id)
@@ -170,13 +170,9 @@ func loadConfigMode(serve, operator bool) (config, error) {
 				TrustFinalizedTag: d.trustFinalizedTag},
 		})
 	}
-	if !serve && !operator {
+	if !serve && !register {
 		return c, nil
 	}
-	if file.Grant.Issuer == "" {
-		return c, errors.New("grant issuer is required")
-	}
-	c.grantIssuer = file.Grant.Issuer
 	c.providers, err = loadProviders(file.Providers)
 	if err != nil {
 		return c, err
@@ -184,6 +180,10 @@ func loadConfigMode(serve, operator bool) (config, error) {
 	if !serve {
 		return c, nil
 	}
+	if file.Grant.Issuer == "" {
+		return c, errors.New("grant issuer is required")
+	}
+	c.grantIssuer = file.Grant.Issuer
 	if !validURL(file.SignerURL, false) {
 		return c, errors.New("signer_url must be an absolute HTTP(S) URL")
 	}

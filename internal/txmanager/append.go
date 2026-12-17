@@ -28,7 +28,7 @@ type AppendPrecondition struct {
 
 type creationChain interface {
 	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
-	Receipt(context.Context, common.Hash, []byte, uint256.Int) (*evm.Inclusion, error)
+	Receipt(context.Context, evm.Signed, uint64, []byte, uint256.Int) (*evm.Inclusion, error)
 }
 
 // ResolveCreation reads only this request's applicable published outcome. If
@@ -60,7 +60,8 @@ func (s *Store) ResolveCreation(ctx context.Context, id pgtype.UUID, view evm.Vi
 	if err != nil {
 		return nil, err
 	}
-	inclusion, err := chain.Receipt(ctx, common.HexToHash(attempt.SignedHash), attempt.Calldata, attempt.Value)
+	signed := evm.Signed{Hash: common.HexToHash(attempt.SignedHash), Raw: attempt.SignedBytes}
+	inclusion, err := chain.Receipt(ctx, signed, *attempt.SenderNonce, attempt.Calldata, attempt.Value)
 	if err != nil || inclusion == nil || !inclusion.Success {
 		return nil, err
 	}
