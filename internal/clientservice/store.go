@@ -26,7 +26,7 @@ var (
 // Storage coordinates shared protection and verifies the exact staged sources
 // in the Client acceptance transaction.
 type Storage interface {
-	ScheduleProtection(context.Context, pgx.Tx, []string, string) error
+	ScheduleProtection(context.Context, pgx.Tx, [][]byte, string) error
 	AcceptStagedSources(context.Context, pgx.Tx, []storage.StagedSource, time.Time) error
 }
 
@@ -106,10 +106,6 @@ func (s *Store) RequiredDeployments(ctx context.Context) ([]RequiredDeployment, 
 		}
 	}
 	return deployments, nil
-}
-
-func (s *Store) deploymentBound(ctx context.Context, d Deployment) (bool, error) {
-	return s.q.DeploymentBound(ctx, admission.DeploymentBoundParams{ChainID: d.ChainID, Fwss: d.FWSS})
 }
 
 func (s *Store) CreateDeploymentUpload(ctx context.Context, deployment Deployment, client string, providerID ProviderID,

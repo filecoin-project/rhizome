@@ -48,16 +48,17 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	pieces := []string{withdrawn, want.String(), later.String()}
+	keys := [][]byte{testPieceBytes(t, withdrawn), want.Bytes, later.Bytes}
 	const withdrawnAdmission = "00000000-0000-4000-8000-000000000001"
 	const remainingAdmission = "00000000-0000-4000-8000-000000000002"
 	now := time.Now()
 	sources := make([]StagedSource, len(pieces))
 	for i, piece := range pieces {
-		sources[i] = StagedSource{PieceCID: piece, ProviderID: "A", AccessMode: PublicSource,
+		sources[i] = StagedSource{PieceCID: keys[i], ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + piece, ObservedAt: now, RetainedUntil: now.Add(time.Hour)}
 	}
 	if err := writer.begin(ctx, func(tx pgx.Tx) error {
-		if err := writer.ScheduleProtection(ctx, tx, pieces, placementprofile.Standard); err != nil {
+		if err := writer.ScheduleProtection(ctx, tx, keys, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := writer.RecordStagedSources(ctx, tx, sources); err != nil {
@@ -80,7 +81,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := writer.ScheduleProtection(ctx, tx, []string{withdrawn}, placementprofile.Standard); err != nil {
+	if err := writer.ScheduleProtection(ctx, tx, keys[:1], placementprofile.Standard); err != nil {
 		t.Fatal(err)
 	}
 	type freezeResult struct {
@@ -138,7 +139,7 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	// A later withdrawal may leave a surplus placement, but cannot veto an
 	// otherwise applicable frozen batch or change its entries.
 	if err := writer.begin(ctx, func(tx pgx.Tx) error {
-		if err := writer.ScheduleProtection(ctx, tx, pieces[1:], placementprofile.Standard); err != nil {
+		if err := writer.ScheduleProtection(ctx, tx, keys[1:], placementprofile.Standard); err != nil {
 			return err
 		}
 		return setTestDemand(t, ctx, writer, tx, binding, remainingAdmission, nil)

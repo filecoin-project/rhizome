@@ -24,8 +24,8 @@ func TestPostgresOrderedMembershipAndRevalidation(t *testing.T) {
 	input.AppendCreation = &pin
 	admitted := must(writer.Accept(ctx, input))(t)
 	requireSameAdmission(t, must(reader.GetAdmission(ctx, admitted.ID))(t), admitted)
-	for _, entry := range input.Entries[:2] {
-		requireStagedSource(t, ctx, reader, entry)
+	for _, source := range input.Evidence.Sources {
+		requireStagedSource(t, ctx, reader, source)
 	}
 	current := must(reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t)
 	_, err := reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece)

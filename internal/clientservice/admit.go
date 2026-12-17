@@ -42,11 +42,39 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		return prior, err
 	}
 
+	input, failure := a.prepareAcceptance(ctx, req, key, uploadIDs)
+	if failure == nil {
+		stepCtx, stepDone := a.obs.StartStep(ctx, "persist_commit")
+		op, err := a.db.Accept(stepCtx, input)
+		stepDone(err)
+		switch {
+		case err == nil:
+			return acceptedIdentity(op), nil
+		case errors.Is(err, ErrConflict):
+			// Accept already compared the winner after rolling back the write.
+			return acceptedOperation{}, errNonceConflict
+		case errors.Is(err, storage.ErrStagedSourceUnavailable):
+			failure = errSourceUnconfirmed
+		default:
+			failure = errUnavailable
+		}
+	}
+
+	// A concurrent acceptance supersedes a failed fresh check only when the
+	// caller authenticates the same request.
+	prior, err := a.recoverAccepted(ctx, req, key)
+	if errors.Is(err, ErrNotFound) {
+		return acceptedOperation{}, failure
+	}
+	return prior, err
+}
+
+func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key NonceKey, uploadIDs []string) (Acceptance, error) {
 	var basis *txmanager.Basis
 	if req.DataSetID != nil {
 		current, err := a.db.CurrentAdmissionBasis(ctx, key.ChainID)
 		if err != nil {
-			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+			return Acceptance{}, errUnavailable
 		}
 		basis = &current
 	}
@@ -55,21 +83,22 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	intent, creationRequestID, err := a.verifyAuthorizationAgainstChain(stepCtx, req)
 	stepDone(err)
 	if err != nil {
-		return a.recoverAcceptedOrFail(ctx, req, key, classifyChainError(err))
+		return Acceptance{}, classifyChainError(err)
 	}
 
 	stepCtx, stepDone = a.obs.StartStep(ctx, "verify_source")
-	entries, err := a.checkSources(stepCtx, intent.Pieces, uploadIDs)
+	minimumUntil := a.minimumSourceDeadline()
+	entries, sources, err := a.checkSources(stepCtx, intent.Pieces, uploadIDs, minimumUntil)
 	stepDone(err)
 	if err != nil {
-		return a.recoverAcceptedOrFail(ctx, req, key, err)
+		return Acceptance{}, err
 	}
 
 	stepCtx, stepDone = a.obs.StartStep(ctx, "estimate_commit_gas")
 	gas, err := a.chain.EstimateGasLimit(stepCtx, intent.Calldata, intent.Value, intent.View)
 	stepDone(err)
 	if err != nil {
-		return a.recoverAcceptedOrFail(ctx, req, key, classifyChainError(err))
+		return Acceptance{}, classifyChainError(err)
 	}
 
 	evidence, err := a.checkBackendEvidence()
@@ -77,54 +106,40 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
 		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
 	if err != nil {
-		return a.recoverAcceptedOrFail(ctx, req, key, err)
+		return Acceptance{}, err
 	}
 	if count := a.cfg.EligibleDestinations; count != nil {
 		eligible, err := count(ctx, intent.RequiredProfile)
 		if err != nil {
-			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+			return Acceptance{}, errUnavailable
 		}
 		if eligible < 3 {
-			return a.recoverAcceptedOrFail(ctx, req, key, errBackendSPs)
+			return Acceptance{}, errBackendSPs
 		}
 	}
 
 	accept := Acceptance{
-		Client: a.client, FWSS: a.deployment.FWSS, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID,
-		AddNonce: key, Binding: intent.Binding, Entries: entries,
-		RequiredProfile: intent.RequiredProfile,
-		observedBasis: basis,
-		Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(), Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
+		AdmissionData: AdmissionData{
+			Client: a.client, FWSS: a.deployment.FWSS, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID,
+			AddNonce: key, Binding: intent.Binding, Entries: entries, DatasetID: req.DataSetID,
+			RequiredProfile: intent.RequiredProfile,
+			Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(),
+				Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
+		},
+		Evidence: sources, MinimumSourceUntil: minimumUntil, observedBasis: basis,
 	}
 	if intent.CreateNonce != nil {
 		createKey := a.nonceKey(*intent.CreateNonce)
 		accept.CreateNonce = &createKey
 	}
-	accept.DatasetID = req.DataSetID
 	if pin := intent.Append; pin != nil {
 		accept.AppendCreation = &txmanager.AppendCreation{RequestID: creationRequestID, Block: pin.Creation}
 		canonical, err := a.chain.Canonical(ctx, intent.View.BlockNumber, intent.View.BlockHash)
 		if err != nil || !canonical {
-			return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
+			return Acceptance{}, errUnavailable
 		}
 	}
-	accept.MinimumSourceUntil = a.minimumSourceDeadline()
-	// Accept atomically saves the intent and claims its nonces. After a
-	// uniqueness rollback it returns the equivalent winner, or ErrConflict.
-	stepCtx, stepDone = a.obs.StartStep(ctx, "persist_commit")
-	op, err := a.db.Accept(stepCtx, accept)
-	stepDone(err)
-
-	if errors.Is(err, ErrConflict) {
-		return acceptedOperation{}, errNonceConflict
-	}
-	if errors.Is(err, storage.ErrStagedSourceUnavailable) {
-		return a.recoverAcceptedOrFail(ctx, req, key, errSourceUnconfirmed)
-	}
-	if err != nil {
-		return a.recoverAcceptedOrFail(ctx, req, key, errUnavailable)
-	}
-	return acceptedIdentity(op), nil
+	return accept, nil
 }
 
 func acceptedIdentity(op Admission) acceptedOperation {
@@ -183,6 +198,19 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 	if errors.Is(err, ErrNotFound) {
 		return acceptedOperation{}, err
 	}
+	if errors.Is(err, ErrConflict) {
+		// A Storage claim has no retained client dataset ID. Authenticate the
+		// submitted route before disclosing the collision.
+		if req.DataSetID == nil {
+			_, err = a.chain.VerifySignedRequest(req, nil)
+		} else {
+			_, _, err = a.verifyAuthorizationAgainstChain(ctx, req)
+		}
+		if err != nil {
+			return acceptedOperation{}, classifyChainError(err)
+		}
+		return acceptedOperation{}, errNonceConflict
+	}
 	if err != nil {
 		return acceptedOperation{}, errUnavailable
 	}
@@ -203,15 +231,6 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 		return acceptedOperation{}, errNonceConflict
 	}
 	return acceptedIdentity(prior), nil
-}
-
-// Another caller may have accepted the same request while a check was running.
-func (a *service) recoverAcceptedOrFail(ctx context.Context, req evm.Request, key NonceKey, failure error) (acceptedOperation, error) {
-	prior, err := a.recoverAccepted(ctx, req, key)
-	if errors.Is(err, ErrNotFound) {
-		return acceptedOperation{}, failure
-	}
-	return prior, err
 }
 
 func classifyChainError(err error) error {

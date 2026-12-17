@@ -7,12 +7,6 @@ UNION
 SELECT u.chain_id, n.fwss, u.client, ''::text
 FROM client_uploads u JOIN chain_networks n ON n.chain_id = u.chain_id;
 
--- name: DeploymentBound :one
-SELECT EXISTS (
-    SELECT 1 FROM chain_networks
-    WHERE chain_id = sqlc.arg(chain_id)::bigint AND fwss = sqlc.arg(fwss)::text
-)::boolean;
-
 -- name: CreateUpload :one
 INSERT INTO client_uploads
     (client, chain_id, provider_id, creation_deadline, max_size, piece_cid, piece_size)

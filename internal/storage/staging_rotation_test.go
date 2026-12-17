@@ -113,7 +113,7 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			now := time.Now()
 			if err := f.first.store.begin(f.ctx, func(tx pgx.Tx) error {
 				return f.first.store.RecordStagedSources(f.ctx, tx, []StagedSource{{
-					PieceCID: f.piece, ProviderID: "B", AccessMode: PublicSource,
+					PieceCID: testPieceBytes(t, f.piece), ProviderID: "B", AccessMode: PublicSource,
 					RetrievalURL: "https://b.test/piece/" + f.piece,
 					ObservedAt:   now.Add(-2 * time.Hour), RetainedUntil: now.Add(-time.Hour),
 				}})
