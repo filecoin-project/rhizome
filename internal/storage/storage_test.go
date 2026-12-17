@@ -246,16 +246,17 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		t.Fatal(err)
 	}
 	p, q := testPiece(t, 7), testPiece(t, 8)
+	keys := [][]byte{testPieceBytes(t, p), testPieceBytes(t, q)}
 	now := time.Now()
 	const duplicateAdmission = "00000000-0000-4000-8000-000000000001"
 	const remainingAdmission = "00000000-0000-4000-8000-000000000002"
 	sources := []StagedSource{
-		{PieceCID: p, ProviderID: "A", AccessMode: PublicSource,
+		{PieceCID: keys[0], ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + p, ObservedAt: now, RetainedUntil: now.Add(5 * time.Minute)},
-		{PieceCID: q, ProviderID: "A", AccessMode: PublicSource,
+		{PieceCID: keys[1], ProviderID: "A", AccessMode: PublicSource,
 			RetrievalURL: "https://a.test/piece/" + q, ObservedAt: now, RetainedUntil: now.Add(time.Hour)},
 	}
-	apply := func(store *Store, keys []string, fn func(pgx.Tx) error) {
+	apply := func(store *Store, keys [][]byte, fn func(pgx.Tx) error) {
 		t.Helper()
 		if err := store.begin(ctx, func(tx pgx.Tx) error {
 			if err := store.ScheduleProtection(ctx, tx, keys, placementprofile.Standard); err != nil {
@@ -266,7 +267,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	apply(left, []string{p, q}, func(tx pgx.Tx) error {
+	apply(left, keys, func(tx pgx.Tx) error {
 		if err := left.RecordStagedSources(ctx, tx, sources); err != nil {
 			return err
 		}
@@ -275,7 +276,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 		}
 		return setTestDemand(t, ctx, left, tx, binding, remainingAdmission, []string{p, q})
 	})
-	apply(right, []string{p}, func(tx pgx.Tx) error {
+	apply(right, keys[:1], func(tx pgx.Tx) error {
 		return setTestDemand(t, ctx, right, tx, binding, duplicateAdmission, nil)
 	})
 	raceWorkers := func(run func(*Worker) (bool, error)) {

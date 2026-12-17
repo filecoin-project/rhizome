@@ -94,13 +94,14 @@ func newBackendTest(t *testing.T) *backendTest {
 func (f *backendTest) addPiece(index byte) string {
 	f.t.Helper()
 	key := testPiece(f.t, index)
+	keyBytes := testPieceBytes(f.t, key)
 	now := time.Now()
 	store := f.first.store
 	if err := store.begin(f.ctx, func(tx pgx.Tx) error {
-		if err := store.ScheduleProtection(f.ctx, tx, []string{key}, placementprofile.Standard); err != nil {
+		if err := store.ScheduleProtection(f.ctx, tx, [][]byte{keyBytes}, placementprofile.Standard); err != nil {
 			return err
 		}
-		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: key, ProviderID: "A",
+		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: keyBytes, ProviderID: "A",
 			AccessMode: PublicSource, RetrievalURL: "https://a.test/piece/" + key,
 			ObservedAt: now, RetainedUntil: now.Add(time.Hour)}}); err != nil {
 			return err
@@ -303,11 +304,7 @@ func (f *backendTest) holdPlanningKey(piece string) pgx.Tx {
 		f.t.Fatal(err)
 	}
 	f.t.Cleanup(func() { _ = tx.Rollback(f.ctx) })
-	keys, err := protectionKeys([]string{piece})
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	if err := lockProtection(f.ctx, tx, keys, placementprofile.Standard); err != nil {
+	if err := lockProtection(f.ctx, tx, [][]byte{testPieceBytes(f.t, piece)}, placementprofile.Standard); err != nil {
 		f.t.Fatal(err)
 	}
 	return tx

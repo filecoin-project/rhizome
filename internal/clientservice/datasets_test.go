@@ -9,7 +9,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
-	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -68,23 +67,47 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
-	input := withCreate(acceptance(upload, "72", testPieceA), uint256.FromUint64(54))
-	entry := &input.Entries[0]
-	entry.ObservedAt = entry.ObservedAt.Add(-time.Minute)
-	cid := must(piececid.ParseText(entry.PieceCID))(t).Bytes
-	cutoff := entry.ObservedAt.Add(time.Second)
+	input := withCreate(acceptance(upload, "72"), uint256.FromUint64(54))
+	source := &input.Evidence.Sources[0]
+	source.ObservedAt = source.ObservedAt.Add(-time.Minute)
+	cutoff := source.ObservedAt.Add(time.Second)
 	_, err := writer.pool.Exec(ctx, `INSERT INTO storage_staged_sources
 		(piece_cid, provider_id, reference, retrieval_url, observed_at, retained_until, unavailable_at)
-		VALUES ($1, $2, '', $3, $4, $5, $6)`, cid, string(entry.ProviderID), entry.RetrievalURL,
-		entry.ObservedAt.Add(-time.Second), entry.RetainedUntil, cutoff)
+		VALUES ($1, $2, '', $3, $4, $5, $6)`, source.PieceCID, source.ProviderID, source.RetrievalURL,
+		source.ObservedAt.Add(-time.Second), source.RetainedUntil, cutoff)
 	requireError(t, err, nil)
-	_, err = reader.Accept(ctx, input)
-	requireError(t, err, storage.ErrStagedSourceUnavailable)
-	requireAcceptanceWrites(t, ctx, writer, 0, 0, 0)
+	reject := func(attempt Acceptance, want error) {
+		t.Helper()
+		_, err := reader.Accept(ctx, attempt)
+		requireError(t, err, want)
+		requireAcceptanceWrites(t, ctx, writer, 0, 0, 0)
+		var residual bool
+		requireError(t, writer.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM client_datasets)
+			OR EXISTS (SELECT 1 FROM piece_work) OR EXISTS (SELECT 1 FROM storage_staged_sources WHERE piece_cid <> $1)`,
+			source.PieceCID).Scan(&residual), nil)
+		if residual {
+			t.Fatal("source veto left a dataset, planning key or another piece's staged source")
+		}
+	}
+	// An unbound fresh observation of the same key must not clear the loss
+	// for the stale observations that actually cover the signed entries.
+	unbound := input
+	fresh := *source
+	fresh.ObservedAt = cutoff.Add(time.Second)
+	unbound.Evidence.Sources = append(input.Evidence.Sources, fresh)
+	reject(unbound, ErrInvalid)
+	reject(input, storage.ErrStagedSourceUnavailable)
+	// A newer live observation also wins over stale preflight, even if its
+	// guarantee does not reach the deadline.
+	_, err = writer.pool.Exec(ctx, `UPDATE storage_staged_sources
+		SET unavailable_at = NULL, observed_at = $1, retained_until = $2`, cutoff, input.MinimumSourceUntil.Add(-time.Second))
+	requireError(t, err, nil)
+	reject(input, storage.ErrStagedSourceUnavailable)
 
-	entry.ObservedAt = cutoff.Add(time.Second)
-	must(reader.Accept(ctx, input))(t)
-	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+	source.ObservedAt = fresh.ObservedAt
+	accepted := must(reader.Accept(ctx, input))(t)
+	requireAcceptanceWrites(t, ctx, writer, 1, 3, 2)
+	requireSameAdmission(t, must(writer.GetAdmission(ctx, accepted.ID))(t), accepted)
 }
 
 func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {

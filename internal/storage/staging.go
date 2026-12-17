@@ -92,8 +92,8 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 		if !result.DefinitiveFailure {
 			// A recovered response is the exact result of the original request,
 			// not proof that the source was re-observed at recovery time.
-			if err := saveSource(ctx, q, cid, StagedSource{
-				ProviderID: pull.ProviderID, Reference: result.StagingReference, AccessMode: PublicSource,
+			if err := saveSource(ctx, q, StagedSource{
+				PieceCID: cid, ProviderID: pull.ProviderID, Reference: result.StagingReference, AccessMode: PublicSource,
 				RetrievalURL: result.RetrievalURL, ObservedAt: issuedAt, RetainedUntil: result.RetainedUntil,
 			}); err != nil {
 				return err

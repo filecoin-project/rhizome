@@ -39,6 +39,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -249,6 +250,78 @@ func (s *preflightStore) CreateDeploymentUpload(_ context.Context, deployment De
 	return s.upload, nil
 }
 
+func TestPostgresOrderedSourceBindings(t *testing.T) {
+	ctx, writer, reader := newAdmissionStores(t)
+	a, b := must(piececid.ParseText(testPieceA))(t), must(piececid.ParseText(testPieceB))(t)
+	sizes := map[string]int64{"/" + testPieceA: a.RawSize(), "/" + testPieceB: b.RawSize()}
+	var heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		heads.Add(1)
+		w.Header().Set("Content-Length", strconv.FormatInt(sizes[r.URL.Path], 10))
+	}))
+	defer server.Close()
+	var refreshed []string
+	core := &service{db: writer, client: "alice", deployment: testDeployment, cfg: Config{
+		MinimumRetention: time.Minute,
+		LookupUpload: func(id provider.ID) (UploadProvider, bool) {
+			return UploadProvider{ID: ProviderID(id), RetrievalURL: server.URL + "/",
+				Refresh: func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
+					refreshed = append(refreshed, string(id)+":"+req.PieceCID)
+					return staging.RefreshResult{PieceCID: req.PieceCID, WitnessReady: true, RetainedUntil: req.RetainUntil}, nil
+				}}, true
+		},
+	}}
+	upload := func(id ProviderID, constraint string) string {
+		bounds := must(uploadConstraints(pdphttp.PreflightRequest{PieceCID: constraint}))(t)
+		bounds.MaxSize, bounds.CreationDeadline = 1024, time.Now().Add(time.Hour)
+		return must(writer.CreateDeploymentUpload(ctx, testDeployment, core.client, id, bounds))(t).ID
+	}
+	first := upload("A", "")
+	pieces := []piececid.Piece{a, b, a}
+	ids := []string{first, first, upload("B", testPieceB)}
+	minimumUntil := core.minimumSourceDeadline()
+	_, _, err := core.checkSources(ctx, pieces, ids, minimumUntil)
+	requireError(t, err, errUploadConstraints)
+	if heads.Load() != 0 || len(refreshed) != 0 {
+		t.Fatal("provider contacted before final upload constraints were checked")
+	}
+
+	for i, last := range []ProviderID{"A", "B"} {
+		ids[2] = upload(last, testPieceA)
+		heads.Store(0)
+		refreshed = nil
+		entries, evidence, err := core.checkSources(ctx, pieces, ids, minimumUntil)
+		requireError(t, err, nil)
+		want := []string{"A:" + testPieceA, "A:" + testPieceB}
+		if last == "B" {
+			want = append(want, "B:"+testPieceA)
+		}
+		if int(heads.Load()) != len(want) || !slices.Equal(refreshed, want) {
+			t.Fatalf("HEADs = %d, refreshes = %v; want one of each for %v", heads.Load(), refreshed, want)
+		}
+		input := withCreate(acceptanceForEntries(core.client, strconv.Itoa(10+i), entries, evidence), uint256.FromUint64(uint64(20+i)))
+		input.MinimumSourceUntil = minimumUntil
+		accepted := must(writer.Accept(ctx, input))(t)
+		saved := must(reader.GetAdmission(ctx, accepted.ID))(t)
+		requireSameAdmission(t, saved, accepted)
+		requireProtectedInterests(t, ctx, reader, saved)
+		if len(saved.Entries) != len(pieces) {
+			t.Fatalf("retained %d of %d entries", len(saved.Entries), len(pieces))
+		}
+		for j, entry := range saved.Entries {
+			if entry.UploadID != ids[j] || !bytes.Equal(entry.PieceCID, pieces[j].Bytes) {
+				t.Fatalf("entry %d lost piece or upload attribution: %+v", j, entry)
+			}
+		}
+		var copies int
+		requireError(t, reader.pool.QueryRow(ctx, `SELECT count(*) FROM storage_staged_sources
+			WHERE piece_cid = $1 AND reference = ''`, a.Bytes).Scan(&copies), nil)
+		if copies != i+1 {
+			t.Fatalf("staged copies of A = %d; want %d", copies, i+1)
+		}
+	}
+}
+
 func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	const (
 		cid  = "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy"
@@ -332,7 +405,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	constraints := UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}
 	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, constraints))(t)
 	other := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "other-provider", constraints))(t)
-	witnessReady, sufficientRetention, providerFound := true, true, false
+	witnessReady, providerFound := true, false
+	var retentionLimit time.Time
 	funding, capacity := Unknown, Unknown
 	eligible := 3
 	refresh := func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
@@ -340,8 +414,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 			t.Fatalf("incorrect source refresh request=%+v", req)
 		}
 		until := req.RetainUntil
-		if !sufficientRetention {
-			until = time.Now().Add(time.Minute)
+		if !retentionLimit.IsZero() {
+			until = retentionLimit
 		}
 		return staging.RefreshResult{PieceCID: cid, WitnessReady: witnessReady, RetainedUntil: until}, nil
 	}
@@ -369,17 +443,32 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	chainID := strconv.FormatInt(cfg.ChainID, 10)
 	prefix := "/msp/deployments/" + chainID + "/" + strings.ToLower(cfg.FWSS.Hex())
 	requestPrefix := "/msp/deployments/" + chainID + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
-	postPair := func(ctx context.Context, dataset, first, second string, payload []byte) *httptest.ResponseRecorder {
-		entry := `{"pieceCid":"` + cid + `","subPieces":[{"subPieceCid":"` + cid + `"}]}`
-		body := `{"uploadIds":["` + first + `","` + second + `"],"extraData":"0x` + hex.EncodeToString(payload) +
+	postPair := func(ctx context.Context, dataset, pieceCID, first, second string, payload []byte) *httptest.ResponseRecorder {
+		entry := `{"pieceCid":"` + pieceCID + `","subPieces":[{"subPieceCid":"` + pieceCID + `"}]}`
+		path, keeper := dataset+"/pieces", ""
+		if dataset == "" {
+			path, keeper = "create-and-add", `"recordKeeper":"`+cfg.FWSS.Hex()+`",`
+		}
+		body := `{` + keeper + `"uploadIds":["` + first + `","` + second + `"],"extraData":"0x` + hex.EncodeToString(payload) +
 			`","pieces":[` + entry + `,` + entry + `]}`
-		r := httptest.NewRequest(http.MethodPost, requestPrefix+"/pdp/data-sets/"+dataset+"/pieces", strings.NewReader(body)).WithContext(ctx)
+		r := httptest.NewRequest(http.MethodPost, requestPrefix+"/pdp/data-sets/"+path, strings.NewReader(body)).WithContext(ctx)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
 	post := func(ctx context.Context, dataset, uploadID string, payload []byte) *httptest.ResponseRecorder {
-		return postPair(ctx, dataset, uploadID, uploadID, payload)
+		return postPair(ctx, dataset, cid, uploadID, uploadID, payload)
+	}
+	rejected := func(w *httptest.ResponseRecorder, status int, want error) {
+		t.Helper()
+		if w.Code != status || strings.TrimSpace(w.Body.String()) != want.Error() || w.Header().Get("Location") != "" {
+			t.Fatalf("rejected replay = %d %q location %q; want %d %q and no location", w.Code, w.Body, w.Header().Get("Location"), status, want)
+		}
+	}
+	invalidSignature := func(data []byte) []byte {
+		invalid := slices.Clone(data)
+		invalid[len(invalid)-32] ^= 0x80 // Change the signature without changing the ABI envelope.
+		return invalid
 	}
 	external := post(requestCtx, "42", upload.ID, data)
 	if external.Code != http.StatusBadRequest || strings.TrimSpace(external.Body.String()) != errAuthorization.Error() {
@@ -410,6 +499,26 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	_, err = reader.CurrentDataset(ctx, deployment.ChainID, created.DatasetRef)
 	requireError(t, err, ErrNotFound)
 
+	// Storage shares this payer's nonce space, but has no retained client
+	// authorization. Check the incoming signature before disclosing a collision.
+	batch := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	requireError(t, admissions.begin(ctx, func(tx pgx.Tx) error {
+		return txmanager.ClaimFWSS(ctx, tx, "storage", batch, []txmanager.FWSSClaim{{
+			ChainID: cfg.ChainID, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(4),
+			Role: "add", AuthorizationDigest: bytes.Repeat([]byte{1}, 32),
+		}})
+	}), nil)
+	collision := packAdd(4, 2, piece)
+	for _, dataset := range []string{"42", ""} {
+		payload := collision
+		if dataset == "" {
+			payload = must(contractevents.PDPCreateAndAdd.Pack(createData, collision))(t)
+		}
+		rejected(post(ctx, dataset, upload.ID, payload), http.StatusConflict, errNonceConflict)
+		rejected(post(ctx, dataset, upload.ID, invalidSignature(payload)), http.StatusBadRequest, errAuthorization)
+	}
+	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
+
 	blockedResponse := func(w *httptest.ResponseRecorder, message string) {
 		t.Helper()
 		if w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != message {
@@ -425,15 +534,18 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	blocked(errSourceUnconfirmed.Error())
 	providerFound = true
-	blockedResponse(postPair(requestCtx, "42", upload.ID, other.ID, data), errSourceUnconfirmed.Error())
+	blockedResponse(postPair(requestCtx, "42", cid, upload.ID, other.ID, data), errSourceUnconfirmed.Error())
 	if got := heads.Load(); got != 0 {
 		t.Fatalf("%d source HEADs ran before the batch's bindings were validated", got)
 	}
 	witnessReady = false
 	blocked(errSourceUnconfirmed.Error())
-	witnessReady, sufficientRetention = true, false
+	witnessReady, retentionLimit = true, time.Now().Add(time.Minute)
 	blocked(errSourceUnconfirmed.Error())
-	sufficientRetention, funding = true, KnownShortfall
+	// Enough time at refresh, but not if acceptance waits for its locks.
+	retentionLimit = time.Now().Add(core.cfg.MinimumRetention + retentionClockMargin + commitWait/2)
+	blocked(errSourceUnconfirmed.Error())
+	retentionLimit, funding = time.Time{}, KnownShortfall
 	blocked(errBackendFunds.Error())
 	funding, capacity = Unknown, KnownShortfall
 	blocked(errBackendSPs.Error())
@@ -442,13 +554,26 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	blocked(errBackendSPs.Error())
 	eligible = 3
 
-	w := post(requestCtx, "42", upload.ID, data)
+	// The second instance passes its initial replay lookup, then the first
+	// commits while the second is still checking funding.
+	var w *httptest.ResponseRecorder
+	contender := &service{cfg: core.cfg, db: reader, obs: obs, chain: chain,
+		deployment: core.deployment, client: core.client, payer: core.payer}
+	contender.cfg.BackendEvidence = func() BackendEvidence {
+		w = post(requestCtx, "42", upload.ID, data)
+		return BackendEvidence{Funding: KnownShortfall}
+	}
+	appendRequest := evm.Request{Payer: cfg.Sender, DataSetID: new(datasetID), PieceCIDs: []string{cid, cid}, ExtraData: data}
+	recovered := must(contender.admit(ctx, appendRequest, []string{upload.ID, upload.ID}))(t)
 	if want := "operation saved; resend the original signed request to recover its transaction hash"; w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("disconnected response = %d %q; want 503 %q", w.Code, w.Body, want)
 	}
 	saved, err := reader.FindByNonce(ctx, nonceKey)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if recovered.id != saved.ID {
+		t.Fatalf("concurrent shortfall recovered %s, want winner %s", recovered.id, saved.ID)
 	}
 	var createdID pgtype.UUID
 	requireError(t, createdID.Scan(created.ID), nil)
@@ -461,7 +586,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatalf("missing ordered entries: %+v", saved.Entries)
 	}
 	for _, entry := range saved.Entries {
-		if entry != (Entry{PieceCID: cid, UploadID: upload.ID}) {
+		if !bytes.Equal(entry.PieceCID, piece.Bytes) || entry.UploadID != upload.ID {
 			t.Fatalf("unexpected retained entry: %+v", entry)
 		}
 	}
@@ -487,6 +612,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	// The worker can sign after the HTTP request is gone. Neither the old
 	// staging endpoint nor the original upload ID is needed for a replay.
 	pieceServer.Close()
+	_, err = pools[0].Exec(ctx, `UPDATE storage_staged_sources
+		SET observed_at = clock_timestamp() - interval '2 hours', retained_until = clock_timestamp() - interval '1 hour'`)
+	requireError(t, err, nil)
 	recoveryCfg := core.cfg
 	recoveryCfg.LookupUpload = func(provider.ID) (UploadProvider, bool) {
 		t.Fatal("accepted replay resolved an upload binding")
@@ -508,7 +636,6 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		Success: true, DatasetID: new(datasetID), PieceIDs: []uint64{0}}, time.Hour), nil)
 	// Published canonical evidence suffices even while receipt RPC is unavailable.
 	wire.receipt = nil
-	appendRequest := evm.Request{Payer: cfg.Sender, DataSetID: new(datasetID), PieceCIDs: []string{cid, cid}, ExtraData: data}
 	preflight := func(want evm.View) {
 		t.Helper()
 		intent, id, err := core.verifyAuthorizationAgainstChain(ctx, appendRequest)
@@ -547,6 +674,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatalf("replay response = %d location %q body %q; want 201 location %q", w.Code, w.Header().Get("Location"), w.Body, want)
 	}
 	assertInterests()
+	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
 
 	for _, status := range []struct {
 		path string
@@ -565,17 +693,11 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 
-	w = post(context.Background(), "43", "replacement", data)
-	if want := "authorization nonce already belongs to another request"; w.Code != http.StatusConflict || strings.TrimSpace(w.Body.String()) != want {
-		t.Fatalf("conflicting replay = %d %q; want 409 %q", w.Code, w.Body, want)
-	}
-
-	invalid := slices.Clone(data)
-	invalid[len(invalid)-32] ^= 0x80 // Change the signature without changing the ABI envelope.
-	w = post(context.Background(), "42", "replacement", invalid)
-	if want := "invalid request authorization"; w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != want {
-		t.Fatalf("unauthorized replay = %d %q; want 400 %q", w.Code, w.Body, want)
-	}
+	rejected(post(ctx, "43", "replacement", data), http.StatusConflict, errNonceConflict)
+	changed := postPair(ctx, "42", testPieceB, "replacement", "replacement", packAdd(2, 2, initial))
+	rejected(changed, http.StatusConflict, errNonceConflict)
+	rejected(post(ctx, "42", "replacement", invalidSignature(data)), http.StatusBadRequest, errAuthorization)
+	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
 }
 
 type appendAdmissionRPC struct {

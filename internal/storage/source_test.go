@@ -10,6 +10,7 @@ import (
 
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/jackc/pgx/v5"
 )
@@ -20,7 +21,8 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := New(pools[0]), New(pools[1])
-	cid := testPiece(t, 1)
+	text := testPiece(t, 1)
+	cid := testPieceBytes(t, text)
 	now := time.Now().UTC().Truncate(time.Second)
 	record := func(store *Store, sources []StagedSource) {
 		t.Helper()
@@ -60,13 +62,22 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 		providers[source.ProviderID] = Provider{ID: source.ProviderID}
 	}
 	reader := &Worker{store: second, bindings: projectProviderSQLBindings(providers, testAssessment())}
-	got, err := reader.WitnessSources(ctx, cid)
+	got, err := reader.WitnessSources(ctx, text)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("witness routes = %v, %v; want %v", got, err, want)
 	}
 }
 
-func testPublicSource(cid, provider, reference, route string, observed, retained time.Time) StagedSource {
+func testPieceBytes(t *testing.T, cid string) []byte {
+	t.Helper()
+	piece, err := piececid.ParseText(cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return piece.Bytes
+}
+
+func testPublicSource(cid []byte, provider, reference, route string, observed, retained time.Time) StagedSource {
 	return StagedSource{
 		PieceCID: cid, ProviderID: provider, Reference: reference, RetrievalURL: route, AccessMode: PublicSource,
 		ObservedAt: observed, RetainedUntil: retained,
@@ -79,7 +90,7 @@ func TestPostgresSourceGuaranteeAtObservationAndLossBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer, reader := New(pools[0]), pools[1]
-	cid := testPiece(t, 1)
+	cid := testPieceBytes(t, testPiece(t, 1))
 	now := time.Now().UTC().Truncate(time.Second)
 	const (
 		originalRoute = "https://original.test/piece"
@@ -153,7 +164,7 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			cid := testPiece(t, byte(i+1))
-			stale := testPublicSource(cid, "A", "scope-a", "https://a.test/piece/"+cid, now, now.Add(time.Hour))
+			stale := testPublicSource(testPieceBytes(t, cid), "A", "scope-a", "https://a.test/piece/"+cid, now, now.Add(time.Hour))
 			current := stale
 			current.ObservedAt = now.Add(time.Microsecond)
 			current.RetainedUntil = now.Add(time.Minute)
@@ -170,7 +181,7 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 			}
 			accept := func(observation StagedSource) error {
 				return acceptor.begin(ctx, func(tx pgx.Tx) error {
-					if err := acceptor.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+					if err := acceptor.ScheduleProtection(ctx, tx, [][]byte{observation.PieceCID}, placementprofile.Standard); err != nil {
 						return err
 					}
 					return acceptor.AcceptStagedSources(ctx, tx, []StagedSource{observation}, now.Add(30*time.Minute))
@@ -268,13 +279,13 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	first, second := New(pools[0]), New(pools[1])
 	cid := testPiece(t, 2)
 	now := time.Now().UTC().Truncate(time.Second)
-	initial := testPublicSource(cid, "A", "test-A", "https://initial.test/piece", now, now.Add(5*time.Minute))
+	initial := testPublicSource(testPieceBytes(t, cid), "A", "test-A", "https://initial.test/piece", now, now.Add(5*time.Minute))
 	binding := Binding{ChainID: 314159, FWSS: fmt.Sprintf("0x%040x", 1), Verifier: fmt.Sprintf("0x%040x", 2),
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	const admission = "00000000-0000-4000-8000-000000000001"
 	if err := first.begin(ctx, func(tx pgx.Tx) error {
-		if err := first.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+		if err := first.ScheduleProtection(ctx, tx, [][]byte{initial.PieceCID}, placementprofile.Standard); err != nil {
 			return err
 		}
 		if err := first.RecordStagedSources(ctx, tx, []StagedSource{initial}); err != nil {

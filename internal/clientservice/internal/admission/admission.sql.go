@@ -158,25 +158,6 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (Cli
 	return i, err
 }
 
-const deploymentBound = `-- name: DeploymentBound :one
-SELECT EXISTS (
-    SELECT 1 FROM chain_networks
-    WHERE chain_id = $1::bigint AND fwss = $2::text
-)::boolean
-`
-
-type DeploymentBoundParams struct {
-	ChainID int64
-	Fwss    string
-}
-
-func (q *Queries) DeploymentBound(ctx context.Context, arg DeploymentBoundParams) (bool, error) {
-	row := q.db.QueryRow(ctx, deploymentBound, arg.ChainID, arg.Fwss)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
 const membershipForDataset = `-- name: MembershipForDataset :many
 SELECT e.piece_cid, i.admission_id, e.entry_index, n.fwss
 FROM client_dataset_creations c

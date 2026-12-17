@@ -41,12 +41,13 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 	retainedUntil := now.Add(time.Hour)
 	accept := func(index int, cid, providerID string) {
 		t.Helper()
+		key := testPieceBytes(t, cid)
 		if err := right.begin(ctx, func(tx pgx.Tx) error {
-			if err := right.ScheduleProtection(ctx, tx, []string{cid}, placementprofile.Standard); err != nil {
+			if err := right.ScheduleProtection(ctx, tx, [][]byte{key}, placementprofile.Standard); err != nil {
 				return err
 			}
 			if err := right.RecordStagedSources(ctx, tx, []StagedSource{{
-				PieceCID: cid, ProviderID: providerID, AccessMode: PublicSource,
+				PieceCID: key, ProviderID: providerID, AccessMode: PublicSource,
 				RetrievalURL: "https://source.test/piece/" + cid,
 				ObservedAt:   now, RetainedUntil: retainedUntil,
 			}}); err != nil {

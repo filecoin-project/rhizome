@@ -31,9 +31,10 @@ const (
 // StagedSource is an attributed observation of an exact parked copy. An empty
 // Reference identifies a direct upload by PieceCID at that provider and access binding.
 type StagedSource struct {
-	PieceCID, ProviderID, Reference, RetrievalURL string
-	AccessMode, AccessScope                       string
-	ObservedAt, RetainedUntil                     time.Time
+	PieceCID                            []byte
+	ProviderID, Reference, RetrievalURL string
+	AccessMode, AccessScope             string
+	ObservedAt, RetainedUntil           time.Time
 }
 
 // Binding identifies the single deployment against which this store protects pieces.
@@ -114,31 +115,17 @@ func verifyBinding(ctx context.Context, q *storagesql.Queries, b Binding) error 
 	return err
 }
 
-// ScheduleProtection creates or wakes keys and locks them in canonical CID order.
+// ScheduleProtection creates or wakes validated binary piece keys and locks them in canonical CID order.
 // Call before locking sources or claiming FWSS nonces in the same transaction.
-func (s *Store) ScheduleProtection(ctx context.Context, tx pgx.Tx, cids []string, profile string) error {
-	keys, err := protectionKeys(cids)
-	if err != nil || len(keys) == 0 {
-		return err
+func (s *Store) ScheduleProtection(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
+	if len(keys) == 0 {
+		return nil
 	}
 	return storagesql.New(tx).ScheduleProtectionWork(ctx, storagesql.ScheduleProtectionWorkParams{
 		PieceCids: keys, RequiredProfile: profile,
 	})
 }
 
-func protectionKeys(cids []string) ([][]byte, error) {
-	keys := make([][]byte, 0, len(cids))
-	for _, cid := range cids {
-		piece, err := piececid.ParseText(cid)
-		if err != nil {
-			return nil, err
-		}
-		keys = append(keys, piece.Bytes)
-	}
-	return keys, nil
-}
-
-// The binary form is used for preexisting placement/operation references.
 func lockProtection(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
 	if len(keys) == 0 {
 		return nil
@@ -166,14 +153,10 @@ func (s *Store) AcceptStagedSources(ctx context.Context, tx pgx.Tx, sources []St
 }
 
 func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource, minimum *time.Time) error {
-	type observedSource struct {
-		cid []byte
-		StagedSource
-	}
-	ordered := make([]observedSource, 0, len(sources))
-	for _, source := range sources {
-		piece, err := piececid.ParseText(source.PieceCID)
-		if err != nil {
+	ordered := make([]*StagedSource, len(sources))
+	for i := range sources {
+		source := &sources[i]
+		if _, err := piececid.ParseBinary(source.PieceCID); err != nil {
 			return err
 		}
 		if source.ProviderID == "" || !validURL(source.RetrievalURL) ||
@@ -184,12 +167,12 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 		if minimum != nil && source.AccessMode != PublicSource {
 			return ErrStagedSourceUnavailable
 		}
-		ordered = append(ordered, observedSource{piece.Bytes, source})
+		ordered[i] = source
 	}
-	// Match the exact-source order used by batch rechecks. Preserve the
-	// order of equal observations; timestamps, not visit order, resolve evidence.
-	slices.SortStableFunc(ordered, func(a, b observedSource) int {
-		if n := bytes.Compare(a.cid, b.cid); n != 0 {
+	// Lock exact sources in batch order. Merge oldest first within a source
+	// so a newer observation can retain an earlier, longer guarantee.
+	slices.SortStableFunc(ordered, func(a, b *StagedSource) int {
+		if n := bytes.Compare(a.PieceCID, b.PieceCID); n != 0 {
 			return n
 		}
 		left := [...]string{a.ProviderID, a.Reference, a.AccessMode, a.AccessScope}
@@ -199,11 +182,11 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 				return n
 			}
 		}
-		return 0
+		return a.ObservedAt.Compare(b.ObservedAt)
 	})
 	q := storagesql.New(tx)
 	for _, source := range ordered {
-		if err := saveSource(ctx, q, source.cid, source.StagedSource); err != nil {
+		if err := saveSource(ctx, q, *source); err != nil {
 			return err
 		}
 	}
@@ -213,7 +196,7 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 	// An upsert can discard stale evidence; HEAD does not prove retention.
 	for _, source := range ordered {
 		usable, err := q.LockExactSource(ctx, storagesql.LockExactSourceParams{
-			PieceCid: source.cid, ProviderID: source.ProviderID,
+			PieceCid: source.PieceCID, ProviderID: source.ProviderID,
 			Reference: source.Reference, AccessMode: source.AccessMode, AccessScope: source.AccessScope,
 			RetrievalUrl: source.RetrievalURL, MinRetention: timestamp(*minimum),
 		})
@@ -233,9 +216,9 @@ func validURL(text string) bool {
 		u.RawQuery == "" && !u.ForceQuery && !strings.Contains(text, "#")
 }
 
-func saveSource(ctx context.Context, q *storagesql.Queries, cid []byte, source StagedSource) error {
+func saveSource(ctx context.Context, q *storagesql.Queries, source StagedSource) error {
 	return q.SaveSource(ctx, storagesql.SaveSourceParams{
-		PieceCid: cid, ProviderID: source.ProviderID, Reference: source.Reference,
+		PieceCid: source.PieceCID, ProviderID: source.ProviderID, Reference: source.Reference,
 		AccessMode: source.AccessMode, AccessScope: source.AccessScope, RetrievalUrl: source.RetrievalURL,
 		ObservedAt: timestamp(source.ObservedAt), RetainedUntil: timestamp(source.RetainedUntil),
 	})

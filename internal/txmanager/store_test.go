@@ -16,6 +16,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
+	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
@@ -85,40 +86,49 @@ func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.
 
 func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acceptance {
 	observed := time.Now()
-	source := func(upload clientservice.Upload) clientservice.Entry {
-		return clientservice.Entry{
-			UploadID: upload.ID, PieceCID: upload.Constraints.PieceCID,
-			ProviderID:   upload.ProviderID,
+	entries := make([]clientservice.Entry, 3)
+	evidence := clientservice.SourceEvidence{Sources: make([]storage.StagedSource, 2), ForEntry: []int{0, 1, 0}}
+	for i, upload := range uploads {
+		piece, err := piececid.ParseText(upload.Constraints.PieceCID)
+		if err != nil {
+			panic(err)
+		}
+		entries[i] = clientservice.Entry{UploadID: upload.ID, PieceCID: piece.Bytes}
+		evidence.Sources[i] = storage.StagedSource{
+			PieceCID: piece.Bytes, ProviderID: string(upload.ProviderID), AccessMode: storage.PublicSource,
 			RetrievalURL: "http://curio/public/" + upload.Constraints.PieceCID,
 			ObservedAt:   observed, RetainedUntil: observed.Add(time.Hour),
 		}
 	}
-	first := source(uploads[0])
+	entries[2] = entries[0]
 	addNonce := uint256.FromUint64(nonce)
 	clientID := uint256.FromUint64(nonce + 1000)
 	createNonce := clientservice.NonceKey{ChainID: deployment.ChainID, Payer: "0x" + strings.Repeat("b", 40), Nonce: clientID}
 	return clientservice.Acceptance{
-		Client:             uploads[0].Client,
-		FWSS:               deployment.FWSS,
-		Payee:              "0x" + strings.Repeat("e", 40),
-		ClientDatasetID:    clientID,
-		CreateNonce:        &createNonce,
-		RequiredProfile:    "standard",
+		AdmissionData: clientservice.AdmissionData{
+			Client:          uploads[0].Client,
+			FWSS:            deployment.FWSS,
+			Payee:           "0x" + strings.Repeat("e", 40),
+			ClientDatasetID: clientID,
+			CreateNonce:     &createNonce,
+			RequiredProfile: "standard",
+			AddNonce: clientservice.NonceKey{
+				ChainID: deployment.ChainID,
+				Payer:   "0x" + strings.Repeat("b", 40),
+				Nonce:   addNonce,
+			},
+			Binding: []byte("authorized meaning for nonce " + addNonce.String()),
+			Entries: entries,
+			Call: txmanager.Call{
+				ChainID:  deployment.ChainID,
+				Sender:   "0x" + strings.Repeat("c", 40),
+				Target:   "0x" + strings.Repeat("d", 40),
+				GasLimit: 100_000,
+				Data:     []byte{1, 2, 3, 4},
+			},
+		},
+		Evidence:           evidence,
 		MinimumSourceUntil: observed.Add(30 * time.Minute),
-		AddNonce: clientservice.NonceKey{
-			ChainID: deployment.ChainID,
-			Payer:   "0x" + strings.Repeat("b", 40),
-			Nonce:   addNonce,
-		},
-		Binding: []byte("authorized meaning for nonce " + addNonce.String()),
-		Entries: []clientservice.Entry{first, source(uploads[1]), first},
-		Call: txmanager.Call{
-			ChainID:  deployment.ChainID,
-			Sender:   "0x" + strings.Repeat("c", 40),
-			Target:   "0x" + strings.Repeat("d", 40),
-			GasLimit: 100_000,
-			Data:     []byte{1, 2, 3, 4},
-		},
 	}
 }
 
@@ -133,6 +143,8 @@ func seedAppendTarget(t *testing.T, ctx context.Context, admissions *clientservi
 	t.Helper()
 	input := acceptance(uploads, 800)
 	input.Entries = input.Entries[:1]
+	input.Evidence.ForEntry = input.Evidence.ForEntry[:1]
+	input.Evidence.Sources = input.Evidence.Sources[:1]
 	created := must(admissions.Accept(ctx, input))(t)
 	claim := must(work.ClaimDue(ctx, time.Minute))(t)
 	if claim.ID != created.ID {
@@ -181,7 +193,22 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	})
 	requireError(t, err, txmanager.ErrInvalid)
 
+	// A locked source veto must not register proof work for an unaccepted creation.
+	expiring := input
+	expiring.MinimumSourceUntil = input.Evidence.Sources[0].RetainedUntil.Add(time.Second)
+	_, err = admissions.Accept(ctx, expiring)
+	requireError(t, err, storage.ErrStagedSourceUnavailable)
+	var registered bool
+	requireError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM proof_dataset_work)`).Scan(&registered), nil)
+	if registered {
+		t.Fatal("failed admission registered proof work")
+	}
 	accepted := must(admissions.Accept(ctx, input))(t)
+	requireError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM proof_dataset_work WHERE dataset_id = $1)`,
+		accepted.DatasetRef).Scan(&registered), nil)
+	if !registered {
+		t.Fatal("accepted creation did not register proof work")
+	}
 	var requestID pgtype.UUID
 	requireError(t, requestID.Scan(accepted.ID), nil)
 	for _, invalid := range []struct {

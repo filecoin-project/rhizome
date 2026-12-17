@@ -65,7 +65,7 @@ func (s *Store) TrackedCreation(ctx context.Context, deployment Deployment, clie
 	return row.CreationRequestID, inclusion, row.RequiredProfile, err
 }
 
-func bindDataset(ctx context.Context, q *admission.Queries, a Acceptance) (pgtype.UUID, error) {
+func bindDataset(ctx context.Context, q *admission.Queries, a AdmissionData) (pgtype.UUID, error) {
 	if a.CreateNonce == nil {
 		id, err := q.LockDatasetForAppend(ctx, admission.LockDatasetForAppendParams{ChainID: a.AddNonce.ChainID,
 			Payer: a.AddNonce.Payer, ClientDatasetID: a.ClientDatasetID, Fwss: a.FWSS, Payee: a.Payee,
