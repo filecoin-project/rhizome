@@ -18,19 +18,18 @@ FROM due WHERE a.id = due.id
 RETURNING a.id, a.generation, a.sender_nonce;
 
 -- name: ReadRequest :one
-SELECT a.id, a.caller_module, a.chain_id, b.fwss, a.sender, a.target, a.value,
-       a.gas_limit, a.calldata, a.state, a.validated_branch, a.receipt_finalized,
+SELECT a.id, a.caller_module, a.chain_id, a.fwss, a.sender, a.target, a.value,
+       a.gas_limit, a.calldata, a.state, a.receipt_applies,
        a.expected_dataset_id, a.append_creation_request_id, a.append_creation_block, a.append_creation_hash,
        (d.id IS NOT NULL)::boolean AS append_dataset_bound,
        coalesce(d.client_dataset_id, 0)::uint256 AS append_client_dataset_id,
        coalesce(d.payer, '')::text AS append_payer, coalesce(d.payee, '')::text AS append_payee,
-       b.branch, s.signed_hash, s.signed_bytes,
+       a.branch, s.signed_hash, s.signed_bytes,
        replacement.signed_hash AS replacement_hash, replacement.signed_bytes AS replacement_bytes,
        coalesce(CASE WHEN a.state = 'canceled' THEN replacement.signed_hash ELSE s.signed_hash END, '')::text AS receipt_tx_hash,
        a.receipt_block_hash AS block_hash, a.receipt_block_number AS block_number,
        a.receipt_dataset_id AS dataset_id, a.receipt_first_piece_id, a.expected_entry_count
-FROM tx_requests a
-JOIN chain_networks b ON b.chain_id = a.chain_id
+FROM tx_request_evidence a
 LEFT JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id)
     AND c.client_dataset_ref = a.wake_key AND c.create_nonce IS NULL
     AND a.append_creation_request_id IS NOT NULL

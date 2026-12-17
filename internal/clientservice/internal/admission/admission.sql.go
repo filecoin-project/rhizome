@@ -163,17 +163,23 @@ SELECT e.piece_cid, i.admission_id, e.entry_index, n.fwss
 FROM client_dataset_creations c
 JOIN chain_networks n ON n.chain_id = c.chain_id
 JOIN client_admissions a ON a.client_dataset_ref = c.id
-JOIN client_applicable_inclusions i ON i.admission_id = a.id AND i.dataset_id = c.dataset_id
-JOIN client_entries e ON e.admission_id = i.admission_id
-    AND e.entry_index = CASE WHEN i.piece_range @> $1::numeric
-                            THEN ($1::numeric - i.first_piece_id)::integer END
+JOIN LATERAL (
+    SELECT i.admission_id, CASE WHEN i.piece_range @> $1::numeric
+                               THEN ($1::numeric - i.first_piece_id)::integer END AS entry_index
+    FROM client_applicable_inclusions i
+    WHERE i.admission_id = a.id AND i.dataset_id = c.dataset_id
+      AND (a.create_nonce IS NOT NULL OR (i.append_creation_request_id, i.append_creation_block, i.append_creation_hash) =
+                                        (c.creation_request_id, c.creation_block, c.creation_hash))
+      AND i.piece_range @> $1::numeric
+    -- Keep the receipt lookup keyed by each selected admission, rather than
+    -- letting the planner scan assignments for unrelated datasets.
+    OFFSET 0
+) i ON true
+JOIN client_entries e ON (e.admission_id, e.entry_index) = (i.admission_id, i.entry_index)
 WHERE c.chain_id = $2::bigint AND c.id = $3::uuid
     AND c.dataset_id = $4::numeric
     AND c.creation_block = $5::numeric AND c.creation_hash = $6::text
     AND c.creation_tx = $7::text
-    AND (a.create_nonce IS NOT NULL OR (i.append_creation_request_id, i.append_creation_block, i.append_creation_hash) =
-                                      (c.creation_request_id, c.creation_block, c.creation_hash))
-    AND i.piece_range @> $1::numeric
 LIMIT 2
 `
 

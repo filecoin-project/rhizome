@@ -162,6 +162,13 @@ CREATE TABLE tx_fwss_nonce_claims (
     UNIQUE (owner_module, operation_id, role)
 );
 
+-- Transaction management's current evidence, keyed by request ID. Keep the
+-- raw receipt and state visible: no receipt, stopped and stale are distinct.
+CREATE VIEW tx_request_evidence AS
+SELECT t.*, b.fwss, b.branch,
+       (t.receipt_finalized OR COALESCE(t.validated_branch = b.branch, false))::boolean AS receipt_applies
+FROM tx_requests t JOIN chain_networks b ON b.chain_id = t.chain_id;
+
 -- Use current transaction outcomes. A failure stops new repair work only
 -- while its receipt applies; this read does not authorize removal.
 CREATE VIEW client_protection_demand AS
@@ -169,24 +176,21 @@ SELECT a.id AS admission_id, e.piece_cid, d.required_profile
 FROM client_entries e
 JOIN client_admissions a ON a.id = e.admission_id
 JOIN client_datasets d ON d.id = a.client_dataset_ref
-JOIN tx_requests t ON t.id = a.id
-JOIN chain_networks b ON b.chain_id = t.chain_id
+JOIN tx_request_evidence t ON t.id = a.id
 WHERE t.state <> 'stopped'
-  AND NOT (t.state IN ('reverted', 'canceled') AND (t.receipt_finalized OR t.validated_branch = b.branch));
+  AND NOT (t.state IN ('reverted', 'canceled') AND t.receipt_applies);
 
 -- A single receipt owns the ordered assignment and its block. No copy of
 -- either is applied on the Client side.
 CREATE VIEW client_applicable_inclusions AS
-SELECT a.id AS admission_id, t.chain_id, t.receipt_dataset_id AS dataset_id,
+SELECT t.id AS admission_id, t.chain_id, t.receipt_dataset_id AS dataset_id,
        t.receipt_block_hash AS block_hash, t.receipt_block_number AS block_number,
        attempt.signed_hash AS transaction_hash, t.receipt_first_piece_id AS first_piece_id,
        numrange(t.receipt_first_piece_id, t.receipt_first_piece_id + t.expected_entry_count, '[)') AS piece_range,
        t.append_creation_request_id, t.append_creation_block, t.append_creation_hash
-FROM client_admissions a
-JOIN tx_requests t ON t.id = a.id
-JOIN chain_networks b ON b.chain_id = t.chain_id AND (t.receipt_finalized OR b.branch = t.validated_branch)
+FROM tx_request_evidence t
 JOIN tx_attempts attempt ON attempt.request_id = t.id AND attempt.attempt_number = 1
-WHERE t.caller_module = 'client' AND t.state = 'confirmed';
+WHERE t.caller_module = 'client' AND t.state = 'confirmed' AND t.receipt_applies;
 
 CREATE VIEW client_dataset_creations AS
 SELECT a.client_dataset_ref AS id, i.chain_id, i.dataset_id, i.block_number AS creation_block,

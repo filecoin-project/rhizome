@@ -24,6 +24,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -552,8 +553,25 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		}
 	}
 	assertDemand(2)
-	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: hash, BlockNumber: 9}, time.Hour), nil)
+	reverted := txmanager.Receipt{BlockHash: hash, BlockNumber: 9}
+	requireError(t, writer.transactions.RecordReceipt(ctx, claim, reverted, time.Hour), nil)
 	assertDemand(0)
+	requireError(t, pgx.BeginFunc(ctx, writer.pool, func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, testDeployment.ChainID)
+	}), nil)
+	assertDemand(2)
+	if status := must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t); status.Success != nil {
+		t.Fatalf("stale revert was reported as definitive: %+v", status)
+	}
+	stale := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
+	if stale.ID != claim.ID || stale.Receipt == nil {
+		t.Fatalf("recheck did not retain the stale revert: %+v", stale)
+	}
+	requireError(t, writer.transactions.RecordReceipt(ctx, stale, reverted, time.Hour), nil)
+	assertDemand(0)
+	if status := must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t); status.Success == nil || *status.Success {
+		t.Fatalf("revalidated revert was not reported: %+v", status)
+	}
 	_, err := writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
 	recheck := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)

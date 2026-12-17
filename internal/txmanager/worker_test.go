@@ -14,12 +14,14 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/filecoin-project/rhizome/internal/uint256"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -689,9 +691,21 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 		chain.requireDone()
 	}
+	assertDemand := func(id string, want bool) {
+		t.Helper()
+		var demand bool
+		err := pools[1].QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM client_protection_demand
+			WHERE admission_id = $1::text::uuid)`, id).Scan(&demand)
+		requireError(t, err, nil)
+		if demand != want {
+			t.Fatalf("admission %s demand = %t, want %t", id, demand, want)
+		}
+	}
+	assertDemand(old.ID, true)
 	pass("append route")
 	_, err = admissions.FirstHash(ctx, old.ID)
 	requireError(t, err, txmanager.ErrStopped)
+	assertDemand(old.ID, false)
 	accepted := must(admissions.Accept(ctx, target.acceptance(uploads, 92)))(t)
 	routeValid = true
 	pass("append route", "sender nonce", "sign", "append route", "broadcast")
@@ -738,9 +752,18 @@ func TestPostgresObsoleteAppendReleasesOrResolvesItsSenderNonce(t *testing.T) {
 	if status.Hash != original.Hash.Hex() || status.Success == nil || *status.Success || len(status.PieceIDs) != 0 {
 		t.Fatalf("canceled append lost its original response alias or reported a successful append: %+v", status)
 	}
+	assertDemand(accepted.ID, false)
 	latest := must(admissions.Accept(ctx, target.acceptance(uploads, 93)))(t)
 	next := must(requests.ClaimDue(ctx, time.Hour))(t)
 	if nonce := must(requests.ReserveNonce(ctx, next, 42))(t); nonce != 43 || next.ID != latest.ID {
 		t.Fatalf("cancellation did not unblock the next sender nonce: %s %d", next.ID, nonce)
+	}
+	requireError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, deployment.ChainID)
+	}), nil)
+	assertDemand(accepted.ID, true)
+	assertDemand(old.ID, false)
+	if status := must(admissions.DeploymentStatusByHash(ctx, deployment, original.Hash.Hex()))(t); status.Success != nil {
+		t.Fatalf("stale cancellation was reported as definitive: %+v", status)
 	}
 }

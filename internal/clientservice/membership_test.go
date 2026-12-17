@@ -123,8 +123,13 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 	}
 	_, err := reader.CurrentDataset(ctx, testDeployment.ChainID, b.DatasetRef)
 	requireError(t, err, ErrNotFound)
-	requireError(t, tm.ClearReceipt(ctx, claimFor(a), 0), nil)
+	// Hold A's stale receipt during creation revalidation: an applicable
+	// creation by itself must not make an old assignment visible.
+	staleA := claimFor(a)
 	requireError(t, tm.RecordReceipt(ctx, claimFor(created), creationResult, time.Hour), nil)
+	_, err = reader.MembershipForDataset(ctx, testDeployment.ChainID, current, 1)
+	requireError(t, err, ErrNotFound)
+	requireError(t, tm.ClearReceipt(ctx, staleA, 0), nil)
 
 	// B can take A's former ID on the new branch.
 	requireError(t, tm.RecordReceipt(ctx, claimFor(b), receipt("3", 1), time.Hour), nil)
