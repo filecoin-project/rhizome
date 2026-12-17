@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,18 +94,23 @@ func (c *Issuer) RequireBroadcast(t *testing.T) {
 	}
 }
 
-func Claim(t *testing.T, ctx context.Context, store *txmanager.Store, id string) txmanager.Claim {
+func ClaimDue(ctx context.Context, store *txmanager.Store, cfg evm.Config, canProve bool) (txmanager.Claim, error) {
+	return store.ClaimDue(ctx, time.Minute, txmanager.ExecutionScope{ChainID: cfg.ChainID,
+		Sender: strings.ToLower(cfg.Sender.Hex()), Target: strings.ToLower(cfg.Verifier.Hex()), FWSS: strings.ToLower(cfg.FWSS.Hex())}, canProve)
+}
+
+func Claim(t *testing.T, ctx context.Context, store *txmanager.Store, cfg evm.Config, id string) txmanager.Claim {
 	t.Helper()
-	claim, err := store.ClaimDue(ctx, time.Minute)
+	claim, err := ClaimDue(ctx, store, cfg, true)
 	if err != nil || claim.ID != id {
 		t.Fatalf("claim = %q, %v; want %q", claim.ID, err, id)
 	}
 	return claim
 }
 
-func ClaimIssued(t *testing.T, ctx context.Context, store *txmanager.Store, id string, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
+func ClaimIssued(t *testing.T, ctx context.Context, store *txmanager.Store, cfg evm.Config, id string, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
 	t.Helper()
-	claim := Claim(t, ctx, store, id)
+	claim := Claim(t, ctx, store, cfg, id)
 	if claim.SenderNonce == nil || *claim.SenderNonce != nonce || !reflect.DeepEqual(claim.Signed, &signed) {
 		t.Fatalf("lost issued attempt for %s: %+v", id, claim)
 	}

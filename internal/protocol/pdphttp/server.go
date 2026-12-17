@@ -106,7 +106,7 @@ func readRequest[T any](w http.ResponseWriter, r *http.Request, dst *T) bool {
 		http.Error(w, "JSON body exceeds limit", http.StatusRequestEntityTooLarge)
 		return false
 	}
-	err := decodeJSON(http.MaxBytesReader(w, r.Body, maxJSONBytes), dst, true)
+	err := decodeJSON(http.MaxBytesReader(w, r.Body, maxJSONBytes), dst)
 	if err == nil {
 		return true
 	}

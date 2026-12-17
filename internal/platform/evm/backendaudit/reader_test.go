@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -90,7 +89,7 @@ func TestReadNeedsFreshCanonicalNonceEvidence(t *testing.T) {
 			if tc.nearHead {
 				chain.head = created + depth - 1
 			}
-			reader := openFixture(t, chain, depth)
+			reader := auditFixture(t, chain, depth)
 			ctx := t.Context()
 			if tc.timeout {
 				var cancel context.CancelFunc
@@ -108,20 +107,19 @@ func TestReadNeedsFreshCanonicalNonceEvidence(t *testing.T) {
 	}
 }
 
-func openFixture(t *testing.T, chain *auditChain, depth uint64) *Reader {
+func auditFixture(t *testing.T, chain *auditChain, depth uint64) *Reader {
 	t.Helper()
 	srv := rpc.NewServer()
 	t.Cleanup(srv.Stop)
 	if err := srv.RegisterName("eth", chain); err != nil {
 		t.Fatal(err)
 	}
-	http := httptest.NewServer(srv)
-	t.Cleanup(http.Close)
-	r, err := Open(t.Context(), http.URL, 314159, chain.fwss, chain.payer, chain.verifier, depth)
+	conn := rpc.DialInProc(srv)
+	t.Cleanup(conn.Close)
+	r, err := New(conn, chain.fwss, chain.payer, chain.verifier, depth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(r.Close)
 	return r
 }
 
@@ -146,8 +144,6 @@ type auditChain struct {
 	nonceErr                     error
 	forkHead, timeout, skipView  bool
 }
-
-func (*auditChain) ChainId() string { return hexutil.EncodeUint64(314159) }
 
 func (s *auditChain) GetBlockByNumber(at string, full bool) (*auditBlock, error) {
 	if full {

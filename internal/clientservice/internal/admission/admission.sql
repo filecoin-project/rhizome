@@ -47,14 +47,25 @@ WHERE a.id = sqlc.arg(admission_id) AND u.client = a.client
   AND u.chain_id = a.chain_id
   AND u.provider_id = e.provider_id;
 
--- name: ReadAdmission :one
-SELECT a.id, a.client, a.chain_id, n.fwss, d.payer, a.add_nonce,
-       a.create_nonce, d.client_dataset_id, t.expected_dataset_id AS dataset_id, a.client_dataset_ref,
-       a.binding, d.payee, d.required_profile
+-- name: ReadAdmissionReplay :one
+SELECT a.client, n.fwss, d.client_dataset_id, t.expected_dataset_id AS dataset_id,
+       a.client_dataset_ref, coalesce(s.signed_hash, '')::text AS first_hash
 FROM client_admissions a
 JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
 JOIN chain_networks n ON n.chain_id = a.chain_id
 JOIN tx_requests t ON (t.id, t.chain_id) = (a.id, a.chain_id)
+LEFT JOIN tx_attempts s ON s.request_id = t.id AND s.attempt_number = 1
+WHERE a.id = $1;
+
+-- name: ReadAdmissionForConflict :one
+SELECT a.client, a.chain_id, n.fwss, d.payer, d.payee, a.add_nonce, a.create_nonce, d.client_dataset_id,
+       t.expected_dataset_id AS dataset_id, a.client_dataset_ref, a.binding, t.target, t.value,
+       coalesce(s.signed_hash, '')::text AS first_hash
+FROM client_admissions a
+JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
+JOIN chain_networks n ON n.chain_id = a.chain_id
+JOIN tx_requests t ON (t.id, t.chain_id) = (a.id, a.chain_id)
+LEFT JOIN tx_attempts s ON s.request_id = t.id AND s.attempt_number = 1
 WHERE a.id = $1;
 
 -- name: StatusAdmission :one
@@ -67,9 +78,8 @@ JOIN chain_networks n ON n.chain_id = s.chain_id
 WHERE s.signed_hash = sqlc.arg(hash)::text AND t.caller_module = 'client'
     AND s.chain_id = sqlc.arg(chain_id)::bigint AND n.fwss = sqlc.arg(fwss)::text;
 
--- name: AdmissionEntries :many
-SELECT upload_id::text, piece_cid
-FROM client_entries WHERE admission_id = $1 ORDER BY entry_index;
+-- name: AdmissionPieces :many
+SELECT piece_cid FROM client_entries WHERE admission_id = $1 ORDER BY entry_index;
 
 -- name: MembershipForDataset :many
 SELECT e.piece_cid, i.admission_id, e.entry_index, n.fwss

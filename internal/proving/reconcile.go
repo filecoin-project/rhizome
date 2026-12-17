@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
@@ -88,15 +87,19 @@ func (w *Worker) CheckProof(ctx context.Context, id pgtype.UUID, call txmanager.
 	return err == nil, err
 }
 
-func (w *Worker) ProofReceipt(ctx context.Context, id pgtype.UUID, call txmanager.Call, hash common.Hash, cancellation bool) (*evm.Inclusion, error) {
+func (w *Worker) ProofReceipt(ctx context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64, cancellation bool) (*evm.Inclusion, error) {
+	if cancellation {
+		op, err := w.saved.GetAction(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return w.proving.ReceiptCancellation(ctx, attempt, w.chainCfg.ChainID, nonce, op.Incarnation.VerifierDatasetID)
+	}
 	action, original, err := w.restoreProof(ctx, id, call)
 	if err != nil {
 		return nil, err
 	}
-	if cancellation {
-		return w.proving.ReceiptCancellation(ctx, hash, action.Dataset())
-	}
-	return w.proving.Receipt(ctx, hash, action, original)
+	return w.proving.Receipt(ctx, attempt, w.chainCfg.ChainID, nonce, action, original)
 }
 
 func (w *Worker) ProofCancellation(ctx context.Context, id pgtype.UUID, call txmanager.Call) ([]byte, uint64, error) {

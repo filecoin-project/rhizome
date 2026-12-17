@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -223,28 +224,21 @@ func TestProofReceiptConsumesNonceWithoutSuccessOnReplacementCreation(t *testing
 	e := expected{Kind: Activate, Dataset: 7, Schedule: schedule{Period: 10, Window: 5, Count: 1}, NextChallenge: 25}
 	id := uintArg(e.Dataset)
 	call := Call{Data: pdp.PackNextProvingPeriod(id, uintArg(e.NextChallenge), nil)}
-	tx, err := types.SignNewTx(key, types.NewLondonSigner(uintArg(314)), &types.DynamicFeeTx{
-		ChainID: uintArg(314), To: &cfg.Verifier, Gas: 100_000, GasTipCap: uintArg(1), GasFeeCap: uintArg(2), Data: call.Data,
+	const chainID, nonce = 314, 12
+	tx, err := types.SignNewTx(key, types.NewLondonSigner(uintArg(chainID)), &types.DynamicFeeTx{
+		ChainID: uintArg(chainID), Nonce: nonce, To: &cfg.Verifier, Gas: 100_000, GasTipCap: uintArg(1), GasFeeCap: uintArg(2), Data: call.Data,
 	})
 	requireProofError(t, err)
+	raw, err := tx.MarshalBinary()
+	requireProofError(t, err)
+	attempt := evm.Signed{Hash: tx.Hash(), Raw: raw}
 	event := contractevents.PDPNextProvingPeriod
 	data, err := event.Inputs.NonIndexed().Pack(uintArg(e.NextChallenge), uintArg(1))
 	requireProofError(t, err)
-	receipt := types.Receipt{
-		Type: tx.Type(), Status: types.ReceiptStatusSuccessful, TxHash: tx.Hash(),
-		BlockHash: view.BlockHash, BlockNumber: uintArg(view.BlockNumber),
-		Logs: []*types.Log{{Address: cfg.Verifier, Topics: []common.Hash{event.ID, common.BigToHash(id)}, Data: data,
-			TxHash: tx.Hash(), BlockHash: view.BlockHash, BlockNumber: view.BlockNumber}},
-	}
-	base, err := receipt.MarshalJSON()
-	requireProofError(t, err)
-	var wire map[string]any
-	requireProofError(t, json.Unmarshal(base, &wire))
-	wire["from"], wire["to"] = cfg.Sender, cfg.Verifier
-	raw, err := json.Marshal(wire)
-	requireProofError(t, err)
+	log := &types.Log{Address: cfg.Verifier, Topics: []common.Hash{event.ID, common.BigToHash(id)}, Data: data,
+		TxHash: tx.Hash(), BlockHash: view.BlockHash, BlockNumber: view.BlockNumber}
 	height := hexutil.Uint64(view.BlockNumber)
-	eth := &proofReceiptRPC{
+	stub := proofReceiptRPC{
 		transitionReadRPC: transitionReadRPC{cfg.Sender, view.BlockHash, map[string]hexutil.Bytes{
 			string(cfg.FWSS[:]) + string(fwss.PackViewContractAddress()):          common.BytesToHash(listener[:]).Bytes(),
 			string(listener[:]) + string(fwssView.PackProvingActivationEpoch(id)): common.BigToHash(uintArg(20)).Bytes(),
@@ -252,32 +246,45 @@ func TestProofReceiptConsumesNonceWithoutSuccessOnReplacementCreation(t *testing
 			string(cfg.Verifier[:]) + string(pdp.PackGetNextChallengeEpoch(id)):   common.BigToHash(uintArg(e.NextChallenge)).Bytes(),
 		}},
 		block: chainevidence.Block{Hash: view.BlockHash, Number: &height, Transactions: []common.Hash{tx.Hash()}},
-		tx:    tx, raw: raw,
+		receipt: map[string]any{"transactionHash": tx.Hash(), "transactionIndex": "0x0",
+			"status": "0x1", "from": cfg.Sender, "to": cfg.Verifier, "blockHash": view.BlockHash,
+			"blockNumber": height, "logs": []*types.Log{log}},
 	}
 	creationHash := common.HexToHash("0xcafe")
 	creation := clientservice.DatasetIncarnation{VerifierDatasetID: e.Dataset, CreationBlock: 8, CreationHash: creationHash.Hex()}
 	for _, tt := range []struct {
 		name       string
 		parentHash common.Hash
+		fork       bool
 		wantEffect bool
 	}{
-		{"original creation", creationHash, true},
-		{"reused numeric dataset", common.HexToHash("0xdead"), false},
-		{"unavailable creation lineage", common.Hash{}, false},
+		{"original creation", creationHash, false, true},
+		{"reused numeric dataset", common.HexToHash("0xdead"), false, false},
+		{"unavailable creation lineage", common.Hash{}, false, false},
+		{"fork after historical effects", creationHash, true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			eth := *eth
+			eth := stub
 			eth.block.ParentHash = tt.parentHash
 			eth.parent = proofBlock(creation.CreationBlock, tt.parentHash, common.Hash{})
+			if tt.fork {
+				eth.fork = new(atomic.Bool)
+			}
 			a := Adapter{cfg: cfg, client: dialProofRPC(t, &eth)}
-			got, err := a.Receipt(t.Context(), tx.Hash(), &Action{state: e, call: call}, creation)
+			got, err := a.Receipt(t.Context(), attempt, chainID, nonce, &Action{state: e, call: call}, creation)
+			if tt.fork {
+				if got != nil || err != nil || !eth.fork.Load() {
+					t.Fatalf("fork after historical effects did not leave inclusion unresolved: %+v, %v", got, err)
+				}
+				return
+			}
 			if tt.parentHash == (common.Hash{}) {
 				if got != nil || err == nil {
 					t.Fatalf("unproven lineage resolved the nonce: %+v, %v", got, err)
 				}
 				return
 			}
-			if err != nil || got == nil || got.Success != tt.wantEffect || !bytes.Equal(got.Raw, raw) {
+			if err != nil || got == nil || got.Success != tt.wantEffect || got.BlockNumber != view.BlockNumber || got.BlockHash != view.BlockHash {
 				t.Fatalf("receipt did not preserve inclusion separately from effect: %+v, %v", got, err)
 			}
 			if !tt.wantEffect {
@@ -292,17 +299,27 @@ func TestProofReceiptConsumesNonceWithoutSuccessOnReplacementCreation(t *testing
 
 type proofReceiptRPC struct {
 	transitionReadRPC
-	block  chainevidence.Block
-	parent chainevidence.Block
-	tx     *types.Transaction
-	raw    json.RawMessage
+	block, parent chainevidence.Block
+	receipt       map[string]any
+	fork          *atomic.Bool
 }
 
 func (s *proofReceiptRPC) GetBlockByNumber(at string, full bool) (chainevidence.Block, error) {
 	if full || (at != "latest" && at != hexutil.EncodeUint64(uint64(*s.block.Number))) {
 		return chainevidence.Block{}, errors.New("unexpected proving block")
 	}
-	return s.block, nil
+	b := s.block
+	if s.fork != nil && s.fork.Load() {
+		b.Hash = common.HexToHash("0xffff")
+	}
+	return b, nil
+}
+
+func (s *proofReceiptRPC) Call(call chainevidence.ReadCall, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	if s.fork != nil {
+		s.fork.Store(true)
+	}
+	return s.transitionReadRPC.Call(call, at)
 }
 
 func (s *proofReceiptRPC) GetBlockByHash(hash common.Hash, full bool) (*chainevidence.Block, error) {
@@ -312,16 +329,9 @@ func (s *proofReceiptRPC) GetBlockByHash(hash common.Hash, full bool) (*chainevi
 	return nil, errors.New("unexpected proof parent")
 }
 
-func (s *proofReceiptRPC) GetTransactionByHash(hash common.Hash) *types.Transaction {
-	if hash == s.tx.Hash() {
-		return s.tx
-	}
-	return nil
-}
-
-func (s *proofReceiptRPC) GetTransactionReceipt(hash common.Hash) json.RawMessage {
-	if hash == s.tx.Hash() {
-		return s.raw
+func (s *proofReceiptRPC) GetTransactionReceipt(hash common.Hash) map[string]any {
+	if hash == s.block.Transactions[0] {
+		return s.receipt
 	}
 	return nil
 }

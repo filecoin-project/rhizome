@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
-	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,11 +23,12 @@ const (
 )
 
 var (
-	ErrNotFound  = errors.New("txmanager: no claimable transaction")
-	ErrConflict  = errors.New("txmanager: conflicting transaction evidence")
-	ErrLostClaim = errors.New("txmanager: work claim expired or superseded")
-	ErrStopped   = errors.New("txmanager: request stopped before issue")
-	ErrInvalid   = errors.New("txmanager: invalid input or transition")
+	ErrNotFound   = errors.New("txmanager: no claimable transaction")
+	ErrConflict   = errors.New("txmanager: conflicting transaction evidence")
+	ErrLostClaim  = errors.New("txmanager: work claim expired or superseded")
+	ErrStopped    = errors.New("txmanager: request stopped before issue")
+	ErrInvalid    = errors.New("txmanager: invalid input or transition")
+	ErrSenderBusy = errors.New("txmanager: sender has an unresolved nonce assignment")
 )
 
 var errStaleObservation = errors.New("txmanager: chain branch changed during observation")
@@ -80,24 +81,13 @@ type Claim struct {
 	appendBinding *evm.AppendBinding
 }
 
-type claimScope struct {
-	chainID              pgtype.Int8
-	sender, target, fwss string
-	canProve             bool
-}
-
 type receiptBlock struct {
 	BlockHash   string
 	BlockNumber uint64
 }
 
-// ClaimDue claims one supported item. Eligibility and lease expiry use the
-// database clock, so instances need not share a synchronized local clock.
-func (s *Store) ClaimDue(ctx context.Context, lease time.Duration) (Claim, error) {
-	return s.claimDue(ctx, lease, claimScope{})
-}
-
-func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimScope) (Claim, error) {
+// ClaimDue claims one item for this exact execution scope using the database clock.
+func (s *Store) ClaimDue(ctx context.Context, lease time.Duration, scope ExecutionScope, canProve bool) (Claim, error) {
 	if lease < time.Microsecond {
 		return Claim{}, fmt.Errorf("%w: lease must be at least one microsecond", ErrInvalid)
 	}
@@ -106,7 +96,7 @@ func (s *Store) claimDue(ctx context.Context, lease time.Duration, scope claimSc
 	err := s.begin(ctx, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		row, err := q.ClaimDue(ctx, transactions.ClaimDueParams{LeaseUs: lease.Microseconds(),
-			ScopeChain: scope.chainID, ScopeSender: scope.sender, ScopeTarget: scope.target, ScopeFwss: scope.fwss, CanProve: scope.canProve})
+			ScopeChain: scope.ChainID, ScopeSender: scope.Sender, ScopeTarget: scope.Target, ScopeFwss: scope.FWSS, CanProve: canProve})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -157,34 +147,31 @@ func (s *Store) OldestDue(ctx context.Context) (time.Duration, error) {
 	return row.Now.Time.Sub(row.ClaimAt.Time), nil
 }
 
-// ReserveNonce uses a pre-observed next chain nonce. Never abandon a reservation
-// because a worker disappeared or submission had an ambiguous result. The
-// configured sender must not be used by another signer outside this store.
-func (s *Store) ReserveNonce(ctx context.Context, c Claim, chainNext uint64) (uint64, error) {
+// AssignNonce retains a sender nonce before signing. The sender must not be
+// used by another signer outside this store.
+func (s *Store) AssignNonce(ctx context.Context, c Claim, chainNext uint64) (uint64, error) {
 	var nonce uint64
 	err := s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce != nil {
-			// Including a transaction retires its reservation, not its assignment.
-			// Orphaned signed transactions must keep the original nonce.
-			nonce = *w.SenderNonce
-			return nil
-		}
 		if err := checkSenderPrefix(ctx, q, c); err != nil {
 			return err
 		}
-		var err error
-		nonce, err = w.lane.Reserve(ctx, w.id, chainNext)
-		if err == senderlane.ErrExhausted {
-			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		if w.SenderNonce != nil {
+			nonce = *w.SenderNonce
+			return nil
 		}
+		floor, err := q.SenderNonceFloor(ctx, w.id)
 		if err != nil {
 			return err
+		}
+		nonce = max(chainNext, floor)
+		if nonce == math.MaxUint64 {
+			return fmt.Errorf("%w: sender nonce exhausted", ErrInvalid)
 		}
 		count, err := q.AssignSenderNonce(ctx, transactions.AssignSenderNonceParams{ID: w.id, Nonce: nonce})
 		if err != nil {
 			return err
 		}
-		assert.That(ctx, count == 1, "nonce reservation updates its locked request", "operation_id", c.ID, "affected_rows", count)
+		assert.That(ctx, count == 1, "nonce assignment updates its locked request", "operation_id", c.ID, "affected_rows", count)
 		return nil
 	})
 	return nonce, err
@@ -211,7 +198,7 @@ func (s *Store) issueFirst(ctx context.Context, c Claim, signed SignedTx) error 
 	})
 }
 
-// A fork can reopen a lower nonce after reservation. Check before signing
+// A fork can reopen a lower nonce after assignment. Check before signing
 // or rebroadcasting; a new signature still needs its own commit-time fence.
 func (s *Store) fenceAssignedNonce(ctx context.Context, c Claim) error {
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
@@ -255,13 +242,7 @@ func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {
 		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.Signed || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
-		// The lane permits no newer assignment until its holder is consumed or
-		// released. Thus a never-issued holder can be released without a gap.
-		if w.SenderNonce != nil {
-			if err := w.lane.Release(ctx, w.id); err != nil {
-				return err
-			}
-		}
+		// No newer nonce can have been assigned while this unsent nonce was unresolved.
 		if err := q.StopBeforeIssue(ctx, w.id); err != nil {
 			return err
 		}
@@ -275,7 +256,7 @@ func checkSenderPrefix(ctx context.Context, q *transactions.Queries, c Claim) er
 		return err
 	}
 	if blocked {
-		return senderlane.ErrBusy
+		return ErrSenderBusy
 	}
 	return nil
 }
@@ -302,18 +283,15 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 	if err != nil {
 		return err
 	}
-	hash := receipt.TxHash
-	if hash != "" {
-		hash, err = hexWord(hash, 64)
-		if err != nil {
-			return err
-		}
+	hash, err := hexWord(receipt.TxHash, 64)
+	if err != nil {
+		return err
 	}
 	if !receipt.Success && (receipt.DatasetID != nil || len(receipt.PieceIDs) != 0) {
 		return fmt.Errorf("%w: unsuccessful receipt carries admission IDs", ErrInvalid)
 	}
 	return s.withClaimLocks(ctx, c, true, shareBranch, func(q *transactions.Queries, w lockedWork) error {
-		if w.SenderNonce == nil || !w.Signed || (w.CallerModule == CallerProving && hash == "") {
+		if w.SenderNonce == nil || !w.Signed {
 			return fmt.Errorf("%w: missing executed transaction identity", ErrInvalid)
 		}
 		attempt, err := q.ReceiptAttempt(ctx, transactions.ReceiptAttemptParams{ID: w.id, Hash: hash})
@@ -350,9 +328,6 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 		if len(receipt.PieceIDs) != 0 {
 			firstPiece = &receipt.PieceIDs[0]
 		}
-		if err := w.lane.Consume(ctx, w.id, *w.SenderNonce); err != nil {
-			return err
-		}
 		changed := !w.ReceiptBlockHash.Valid || w.ValidatedBranch.Int64 != c.branch
 		count, err := q.ApplyReceipt(ctx, transactions.ApplyReceiptParams{
 			ID: w.id, State: state, BlockHash: block, BlockNumber: receipt.BlockNumber, Branch: c.branch,
@@ -371,7 +346,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 	})
 }
 
-// ClearReceipt retires an orphaned outcome but retains signed attempts and any newer reservation.
+// ClearReceipt retires an orphaned outcome but retains its assignment and attempts.
 func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) error {
 	return s.withClaimLocks(ctx, c, false, updateBranch, func(q *transactions.Queries, w lockedWork) error {
 		if !w.ReceiptBlockHash.Valid {
@@ -417,9 +392,8 @@ const (
 
 type lockedWork struct {
 	transactions.LockClaimRow
-	id   pgtype.UUID
-	lane *senderlane.Locked
-	tx   pgx.Tx
+	id pgtype.UUID
+	tx pgx.Tx
 }
 
 func (s *Store) wake(ctx context.Context, w lockedWork) error {
@@ -453,14 +427,10 @@ func (s *Store) withClaimLocks(ctx context.Context, c Claim, sender bool, basis 
 		}
 		if sender {
 			// Sender before the request, including receipt publication.
-			account, err := q.RequestSender(ctx, w.id)
+			_, err := q.LockRequestSender(ctx, w.id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrLostClaim
 			}
-			if err != nil {
-				return err
-			}
-			w.lane, err = senderlane.Lock(ctx, tx, account.ChainID, account.Sender)
 			if err != nil {
 				return err
 			}

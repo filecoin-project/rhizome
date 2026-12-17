@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	registrationChainID  = 31415926
 	registrationDataset  = 42
 	registrationProvider = 9
 	registrationHeight   = 12
@@ -111,7 +112,7 @@ type registrationFixture struct {
 
 func newRegistrationFixture(t *testing.T) *registrationFixture {
 	t.Helper()
-	cfg := Config{ChainID: uintBig(31415926), Depth: 4, Verifier: common.Address{0x99},
+	cfg := Config{Depth: 4, Verifier: common.Address{0x99},
 		FWSS: common.Address{0x88}, Payer: common.Address{0x11}, Payee: common.Address{0x22}}
 	zero := new(big.Int)
 	info := contractevents.DataSetInfoView{
@@ -154,16 +155,14 @@ func (f *registrationFixture) verify(t *testing.T, datasetID, providerID uint64)
 	}
 	http := httptest.NewServer(server)
 	t.Cleanup(http.Close)
-	cfg := f.cfg
-	cfg.RPCURL = http.URL
-	return VerifyRegistration(t.Context(), cfg, f.txHash, datasetID, providerID)
+	return VerifyRegistration(t.Context(), http.URL, registrationChainID, f.cfg, f.txHash, datasetID, providerID)
 }
 
 func (f *registrationFixture) ChainId() string {
 	if f.chainMismatch {
 		return "0x1"
 	}
-	return hexutil.EncodeBig(f.cfg.ChainID)
+	return hexutil.EncodeUint64(registrationChainID)
 }
 
 func (f *registrationFixture) GetTransactionReceipt(hash common.Hash) map[string]any {

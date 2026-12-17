@@ -60,17 +60,16 @@ func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(provider.Close)
-	cfg := Config{ServiceURL: provider.URL, ChainID: uintBig(31415926), Verifier: common.HexToAddress("0x99"),
+	cfg := Config{ServiceURL: provider.URL, Verifier: common.HexToAddress("0x99"),
 		FWSS: common.HexToAddress("0x88"), Payer: common.HexToAddress("0x11"), Payee: common.HexToAddress("0x22")}
 	chain := &fixtureChain{cfg: cfg, head: createHeight + 1, dataset: dataset, clientID: registrationClientID}
 	server := rpc.NewServer()
 	t.Cleanup(server.Stop)
 	must(t, server.RegisterName("eth", chain))
-	rpcHTTP := httptest.NewServer(server)
-	t.Cleanup(rpcHTTP.Close)
-	cfg.RPCURL = rpcHTTP.URL
+	conn := rpc.DialInProc(server)
+	t.Cleanup(conn.Close)
 	signer := &fixtureSigner{}
-	client, err := Open(ctx, cfg, signer)
+	client, err := New(cfg, conn, signer)
 	must(t, err)
 	t.Cleanup(client.Close)
 
@@ -279,8 +278,6 @@ type fixtureChain struct {
 	missing               uint64
 	listenerErr           error
 }
-
-func (s *fixtureChain) ChainId() string { return hexutil.EncodeBig(s.cfg.ChainID) }
 
 func fixtureBlockHash(number uint64) common.Hash { return common.BigToHash(uintBig(number + 1000)) }
 

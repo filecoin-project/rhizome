@@ -4,10 +4,9 @@ WITH due AS (
     WHERE NOT a.receipt_finalized
       AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
-      AND (sqlc.narg(scope_chain)::bigint IS NULL OR
-           a.chain_id = sqlc.narg(scope_chain)::bigint AND a.sender = sqlc.arg(scope_sender)::text
-           AND a.target = sqlc.arg(scope_target)::text AND b.fwss = sqlc.arg(scope_fwss)::text
-           AND (a.caller_module = 'client' OR sqlc.arg(can_prove)::boolean))
+      AND a.chain_id = sqlc.arg(scope_chain)::bigint AND a.sender = sqlc.arg(scope_sender)::text
+      AND a.target = sqlc.arg(scope_target)::text AND b.fwss = sqlc.arg(scope_fwss)::text
+      AND (a.caller_module = 'client' OR sqlc.arg(can_prove)::boolean)
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -64,21 +63,31 @@ FROM tx_requests WHERE id = sqlc.arg(id);
 SELECT branch FROM chain_networks WHERE chain_id = sqlc.arg(chain_id)::bigint;
 
 -- name: ReceiptAttempt :one
-SELECT attempt_number FROM tx_attempts WHERE request_id = sqlc.arg(id)
-    AND (signed_hash = sqlc.arg(hash)::text OR (sqlc.arg(hash)::text = '' AND attempt_number = 1));
+SELECT attempt_number FROM tx_attempts WHERE request_id = sqlc.arg(id) AND signed_hash = sqlc.arg(hash)::text;
 
 -- name: EarlierUnsettled :one
--- Held under the chain basis and sender lane. Reservations are strictly
--- sequential, but a fork can reopen a consumed nonce ahead of the live holder.
+-- Held under the chain basis and sender lock. Every assignable nonce is below
+-- uint64 max, so an unassigned request checks all retained assignments.
 SELECT EXISTS (
     SELECT 1 FROM tx_requests prior JOIN tx_requests current
       ON prior.chain_id = current.chain_id AND prior.sender = current.sender
     WHERE current.id = sqlc.arg(id)
-      AND prior.id <> current.id
+      AND prior.sender_nonce IS NOT NULL
       AND prior.sender_nonce < coalesce(current.sender_nonce, 18446744073709551615::numeric)
       AND NOT prior.receipt_finalized
       AND (prior.receipt_block_hash IS NULL OR prior.validated_branch < sqlc.arg(branch)::bigint)
 )::boolean;
+
+-- name: SenderNonceFloor :one
+-- Seek the greatest retained nonce in sender_nonce_assignments.
+SELECT coalesce((
+    SELECT (
+        SELECT prior.sender_nonce + 1 FROM tx_requests prior
+        WHERE prior.chain_id = current.chain_id AND prior.sender = current.sender
+          AND prior.sender_nonce IS NOT NULL
+        ORDER BY prior.sender_nonce DESC LIMIT 1
+    ) FROM tx_requests current WHERE current.id = $1
+), 0)::uint64;
 
 -- name: StopBeforeIssue :exec
 UPDATE tx_requests SET state = 'stopped', sender_nonce = NULL, lease_until = NULL, due_at = NULL
@@ -115,8 +124,14 @@ UPDATE tx_requests SET lease_until = NULL,
     due_at = least(due_at, clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond'))
 WHERE id = sqlc.arg(id);
 
--- name: RequestSender :one
-SELECT chain_id, sender FROM tx_requests WHERE id = $1;
+-- name: EnsureSender :exec
+INSERT INTO senders (chain_id, sender)
+VALUES (sqlc.arg(chain_id)::bigint, sqlc.arg(sender)::text) ON CONFLICT DO NOTHING;
+
+-- name: LockRequestSender :one
+-- Other requests can still reference this sender while its row is locked.
+SELECT 1::integer FROM senders s JOIN tx_requests a USING (chain_id, sender)
+WHERE a.id = $1 FOR NO KEY UPDATE OF s;
 
 -- name: LockClaim :one
 WITH locked AS MATERIALIZED (

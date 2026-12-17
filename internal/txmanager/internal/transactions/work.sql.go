@@ -74,10 +74,9 @@ WITH due AS (
     WHERE NOT a.receipt_finalized
       AND (a.claim_at <= statement_timestamp()
            OR (a.lease_until IS NULL AND a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch))
-      AND ($2::bigint IS NULL OR
-           a.chain_id = $2::bigint AND a.sender = $3::text
-           AND a.target = $4::text AND b.fwss = $5::text
-           AND (a.caller_module = 'client' OR $6::boolean))
+      AND a.chain_id = $2::bigint AND a.sender = $3::text
+      AND a.target = $4::text AND b.fwss = $5::text
+      AND (a.caller_module = 'client' OR $6::boolean)
     ORDER BY (a.receipt_block_hash IS NOT NULL AND a.validated_branch < b.branch) DESC,
              a.claim_at, a.created_at, a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 )
@@ -90,7 +89,7 @@ RETURNING a.id, a.generation, a.sender_nonce
 
 type ClaimDueParams struct {
 	LeaseUs     int64
-	ScopeChain  pgtype.Int8
+	ScopeChain  int64
 	ScopeSender string
 	ScopeTarget string
 	ScopeFwss   string
@@ -150,7 +149,7 @@ SELECT EXISTS (
     SELECT 1 FROM tx_requests prior JOIN tx_requests current
       ON prior.chain_id = current.chain_id AND prior.sender = current.sender
     WHERE current.id = $1
-      AND prior.id <> current.id
+      AND prior.sender_nonce IS NOT NULL
       AND prior.sender_nonce < coalesce(current.sender_nonce, 18446744073709551615::numeric)
       AND NOT prior.receipt_finalized
       AND (prior.receipt_block_hash IS NULL OR prior.validated_branch < $2::bigint)
@@ -162,13 +161,28 @@ type EarlierUnsettledParams struct {
 	Branch int64
 }
 
-// Held under the chain basis and sender lane. Reservations are strictly
-// sequential, but a fork can reopen a consumed nonce ahead of the live holder.
+// Held under the chain basis and sender lock. Every assignable nonce is below
+// uint64 max, so an unassigned request checks all retained assignments.
 func (q *Queries) EarlierUnsettled(ctx context.Context, arg EarlierUnsettledParams) (bool, error) {
 	row := q.db.QueryRow(ctx, earlierUnsettled, arg.ID, arg.Branch)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const ensureSender = `-- name: EnsureSender :exec
+INSERT INTO senders (chain_id, sender)
+VALUES ($1::bigint, $2::text) ON CONFLICT DO NOTHING
+`
+
+type EnsureSenderParams struct {
+	ChainID int64
+	Sender  string
+}
+
+func (q *Queries) EnsureSender(ctx context.Context, arg EnsureSenderParams) error {
+	_, err := q.db.Exec(ctx, ensureSender, arg.ChainID, arg.Sender)
+	return err
 }
 
 const findRequestByHash = `-- name: FindRequestByHash :one
@@ -296,6 +310,19 @@ func (q *Queries) LockClaim(ctx context.Context, arg LockClaimParams) (LockClaim
 	return i, err
 }
 
+const lockRequestSender = `-- name: LockRequestSender :one
+SELECT 1::integer FROM senders s JOIN tx_requests a USING (chain_id, sender)
+WHERE a.id = $1 FOR NO KEY UPDATE OF s
+`
+
+// Other requests can still reference this sender while its row is locked.
+func (q *Queries) LockRequestSender(ctx context.Context, id pgtype.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, lockRequestSender, id)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const oldestDue = `-- name: OldestDue :one
 SELECT claim_at, statement_timestamp()::timestamptz AS now FROM tx_requests
 WHERE receipt_block_hash IS NULL AND claim_at <= statement_timestamp()
@@ -408,8 +435,7 @@ func (q *Queries) ReadRequest(ctx context.Context, id pgtype.UUID) (ReadRequestR
 }
 
 const receiptAttempt = `-- name: ReceiptAttempt :one
-SELECT attempt_number FROM tx_attempts WHERE request_id = $1
-    AND (signed_hash = $2::text OR ($2::text = '' AND attempt_number = 1))
+SELECT attempt_number FROM tx_attempts WHERE request_id = $1 AND signed_hash = $2::text
 `
 
 type ReceiptAttemptParams struct {
@@ -439,20 +465,23 @@ func (q *Queries) Renew(ctx context.Context, arg RenewParams) error {
 	return err
 }
 
-const requestSender = `-- name: RequestSender :one
-SELECT chain_id, sender FROM tx_requests WHERE id = $1
+const senderNonceFloor = `-- name: SenderNonceFloor :one
+SELECT coalesce((
+    SELECT (
+        SELECT prior.sender_nonce + 1 FROM tx_requests prior
+        WHERE prior.chain_id = current.chain_id AND prior.sender = current.sender
+          AND prior.sender_nonce IS NOT NULL
+        ORDER BY prior.sender_nonce DESC LIMIT 1
+    ) FROM tx_requests current WHERE current.id = $1
+), 0)::uint64
 `
 
-type RequestSenderRow struct {
-	ChainID int64
-	Sender  string
-}
-
-func (q *Queries) RequestSender(ctx context.Context, id pgtype.UUID) (RequestSenderRow, error) {
-	row := q.db.QueryRow(ctx, requestSender, id)
-	var i RequestSenderRow
-	err := row.Scan(&i.ChainID, &i.Sender)
-	return i, err
+// Seek the greatest retained nonce in sender_nonce_assignments.
+func (q *Queries) SenderNonceFloor(ctx context.Context, id pgtype.UUID) (uint64, error) {
+	row := q.db.QueryRow(ctx, senderNonceFloor, id)
+	var column_1 uint64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const stopBeforeIssue = `-- name: StopBeforeIssue :exec

@@ -12,29 +12,23 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const admissionEntries = `-- name: AdmissionEntries :many
-SELECT upload_id::text, piece_cid
-FROM client_entries WHERE admission_id = $1 ORDER BY entry_index
+const admissionPieces = `-- name: AdmissionPieces :many
+SELECT piece_cid FROM client_entries WHERE admission_id = $1 ORDER BY entry_index
 `
 
-type AdmissionEntriesRow struct {
-	UploadID string
-	PieceCid []byte
-}
-
-func (q *Queries) AdmissionEntries(ctx context.Context, admissionID pgtype.UUID) ([]AdmissionEntriesRow, error) {
-	rows, err := q.db.Query(ctx, admissionEntries, admissionID)
+func (q *Queries) AdmissionPieces(ctx context.Context, admissionID pgtype.UUID) ([][]byte, error) {
+	rows, err := q.db.Query(ctx, admissionPieces, admissionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []AdmissionEntriesRow
+	var items [][]byte
 	for rows.Next() {
-		var i AdmissionEntriesRow
-		if err := rows.Scan(&i.UploadID, &i.PieceCid); err != nil {
+		var piece_cid []byte
+		if err := rows.Scan(&piece_cid); err != nil {
 			return nil, err
 		}
-		items = append(items, i)
+		items = append(items, piece_cid)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -233,50 +227,87 @@ func (q *Queries) MembershipForDataset(ctx context.Context, arg MembershipForDat
 	return items, nil
 }
 
-const readAdmission = `-- name: ReadAdmission :one
-SELECT a.id, a.client, a.chain_id, n.fwss, d.payer, a.add_nonce,
-       a.create_nonce, d.client_dataset_id, t.expected_dataset_id AS dataset_id, a.client_dataset_ref,
-       a.binding, d.payee, d.required_profile
+const readAdmissionForConflict = `-- name: ReadAdmissionForConflict :one
+SELECT a.client, a.chain_id, n.fwss, d.payer, d.payee, a.add_nonce, a.create_nonce, d.client_dataset_id,
+       t.expected_dataset_id AS dataset_id, a.client_dataset_ref, a.binding, t.target, t.value,
+       coalesce(s.signed_hash, '')::text AS first_hash
 FROM client_admissions a
 JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
 JOIN chain_networks n ON n.chain_id = a.chain_id
 JOIN tx_requests t ON (t.id, t.chain_id) = (a.id, a.chain_id)
+LEFT JOIN tx_attempts s ON s.request_id = t.id AND s.attempt_number = 1
 WHERE a.id = $1
 `
 
-type ReadAdmissionRow struct {
-	ID               pgtype.UUID
+type ReadAdmissionForConflictRow struct {
 	Client           string
 	ChainID          int64
 	Fwss             string
 	Payer            string
+	Payee            string
 	AddNonce         uint256.Int
 	CreateNonce      *uint256.Int
 	ClientDatasetID  uint256.Int
 	DatasetID        *uint64
 	ClientDatasetRef pgtype.UUID
 	Binding          []byte
-	Payee            string
-	RequiredProfile  string
+	Target           string
+	Value            uint256.Int
+	FirstHash        string
 }
 
-func (q *Queries) ReadAdmission(ctx context.Context, id pgtype.UUID) (ReadAdmissionRow, error) {
-	row := q.db.QueryRow(ctx, readAdmission, id)
-	var i ReadAdmissionRow
+func (q *Queries) ReadAdmissionForConflict(ctx context.Context, id pgtype.UUID) (ReadAdmissionForConflictRow, error) {
+	row := q.db.QueryRow(ctx, readAdmissionForConflict, id)
+	var i ReadAdmissionForConflictRow
 	err := row.Scan(
-		&i.ID,
 		&i.Client,
 		&i.ChainID,
 		&i.Fwss,
 		&i.Payer,
+		&i.Payee,
 		&i.AddNonce,
 		&i.CreateNonce,
 		&i.ClientDatasetID,
 		&i.DatasetID,
 		&i.ClientDatasetRef,
 		&i.Binding,
-		&i.Payee,
-		&i.RequiredProfile,
+		&i.Target,
+		&i.Value,
+		&i.FirstHash,
+	)
+	return i, err
+}
+
+const readAdmissionReplay = `-- name: ReadAdmissionReplay :one
+SELECT a.client, n.fwss, d.client_dataset_id, t.expected_dataset_id AS dataset_id,
+       a.client_dataset_ref, coalesce(s.signed_hash, '')::text AS first_hash
+FROM client_admissions a
+JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
+JOIN chain_networks n ON n.chain_id = a.chain_id
+JOIN tx_requests t ON (t.id, t.chain_id) = (a.id, a.chain_id)
+LEFT JOIN tx_attempts s ON s.request_id = t.id AND s.attempt_number = 1
+WHERE a.id = $1
+`
+
+type ReadAdmissionReplayRow struct {
+	Client           string
+	Fwss             string
+	ClientDatasetID  uint256.Int
+	DatasetID        *uint64
+	ClientDatasetRef pgtype.UUID
+	FirstHash        string
+}
+
+func (q *Queries) ReadAdmissionReplay(ctx context.Context, id pgtype.UUID) (ReadAdmissionReplayRow, error) {
+	row := q.db.QueryRow(ctx, readAdmissionReplay, id)
+	var i ReadAdmissionReplayRow
+	err := row.Scan(
+		&i.Client,
+		&i.Fwss,
+		&i.ClientDatasetID,
+		&i.DatasetID,
+		&i.ClientDatasetRef,
+		&i.FirstHash,
 	)
 	return i, err
 }

@@ -3,17 +3,15 @@ package txmanager_test
 import (
 	"bytes"
 	"context"
-	"io"
-	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
-	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
@@ -25,10 +23,8 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	admissionSigned := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
-	policy := &proofPolicyFixture{t: t, id: proofID, call: call, valid: true}
+	obs, logger := workerTelemetry(t, ctx)
+	policy := &proofPolicyFixture{t: t, id: proofID, call: call, valid: true, original: original, nonce: 31}
 	chain := &takeoverChain{t: t, nonce: 31,
 		sign: func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 			if nonce != 31 {
@@ -95,8 +91,8 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 
 	schedule(proofID.String(), 0)
 	pass("canonical") // Orphan the consumed lower nonce.
-	older := must(requests.ClaimDue(ctx, time.Hour))(t)
-	if older.ID != proofID.String() || older.SenderNonce == nil || *older.SenderNonce != 31 || older.Receipt != nil {
+	older := txfixture.ClaimIssued(t, ctx, requests, proofConfig(call), proofID.String(), 31, txmanager.SignedTx{Hash: original.Hash.Hex(), Raw: original.Raw})
+	if older.Receipt != nil {
 		t.Fatalf("orphaned proof lost the original unresolved nonce: %+v", older)
 	}
 	schedule(admission.ID, 0)
@@ -114,14 +110,12 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
 	requests := newTxStore(pools[0])
 	lower, call := enqueueProof(t, ctx, pools[0], requests)
-	policy := &proofPolicyFixture{t: t, id: lower, call: call, valid: true}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	obs, _, err := telemetry.New(ctx, logger, false)
-	requireError(t, err, nil)
+	obs, logger := workerTelemetry(t, ctx)
 
 	older := evm.Signed{Hash: common.HexToHash("0x10"), Raw: []byte{10}}
 	newer := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
+	policy := &proofPolicyFixture{t: t, id: lower, call: call, valid: true, original: older, nonce: 31}
 	want := older
 	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 31}}
 	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
@@ -159,7 +153,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	claimLower := func() txmanager.Claim {
 		t.Helper()
 		wakeOnly(lower.String())
-		return must(requests.ClaimDue(ctx, time.Hour))(t)
+		return txfixture.Claim(t, ctx, requests, proofConfig(call), lower.String())
 	}
 	settle := func(block string) {
 		t.Helper()
@@ -171,8 +165,9 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 
 	// The first owner reserved, then stopped before signing.
 	policy.id, _ = enqueueProof(t, ctx, pools[0], requests)
-	reserved := must(requests.ClaimDue(ctx, time.Hour))(t)
-	if nonce := must(requests.ReserveNonce(ctx, reserved, 31))(t); nonce != 32 {
+	policy.original, policy.cancel, policy.nonce = newer, cancel, 32
+	reserved := txfixture.Claim(t, ctx, requests, proofConfig(call), policy.id.String())
+	if nonce := must(requests.AssignNonce(ctx, reserved, 31))(t); nonce != 32 {
 		t.Fatalf("reserved nonce %d, want 32", nonce)
 	}
 	requireError(t, requests.Retry(ctx, reserved, time.Hour), nil)

@@ -5,17 +5,13 @@ CREATE DOMAIN uint256 AS numeric(78, 0)
     CHECK (VALUE BETWEEN 0 AND
       115792089237316195423570985008687907853269984665640564039457584007913129639935);
 
--- A reserved nonce must leave room for the next nonce floor.
+-- An assigned nonce must leave room for its successor.
 CREATE DOMAIN assignable_sender_nonce AS uint64
     CHECK (VALUE < 18446744073709551615);
 
 CREATE TABLE senders (
     chain_id bigint NOT NULL REFERENCES chain_networks (chain_id),
     sender text NOT NULL,
-    -- Protect against a chain observation made before another claim finished.
-    next_nonce uint64,
-    -- A reservation survives lease loss, signing and ambiguous submission.
-    holder_id uuid,
     PRIMARY KEY (chain_id, sender)
 );
 

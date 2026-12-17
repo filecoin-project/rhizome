@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"strconv"
 
@@ -65,9 +64,9 @@ func runDatasetOperator(ctx context.Context, pool *pgxpool.Pool, store *storage.
 	}); err != nil {
 		return err
 	}
-	r, err := commitment.VerifyRegistration(ctx, commitment.Config{
-		RPCURL: b.RPCURL, ChainID: big.NewInt(b.ChainID), Verifier: common.HexToAddress(b.Verifier),
-		FWSS: common.HexToAddress(b.FWSS), Payer: common.HexToAddress(b.Payer), Payee: common.HexToAddress(selected.Payee), Depth: b.CreationDepth,
+	r, err := commitment.VerifyRegistration(ctx, b.RPCURL, b.ChainID, commitment.Config{
+		Verifier: common.HexToAddress(b.Verifier),
+		FWSS:     common.HexToAddress(b.FWSS), Payer: common.HexToAddress(b.Payer), Payee: common.HexToAddress(selected.Payee), Depth: b.CreationDepth,
 	}, hash, dataset, selected.RegistryID)
 	if err != nil {
 		return diagnostic("backend dataset registration could not verify creation", err)

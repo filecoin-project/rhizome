@@ -4,58 +4,46 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 )
 
-func TestCheckNetworkValidatesChainID(t *testing.T) {
+func TestMigrationVerifiesEachChainBeforePinning(t *testing.T) {
+	var sharedProbes atomic.Int32
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage
 			Method string
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Error(err)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Method != "eth_chainId" {
+			t.Errorf("unexpected chain startup request: %q, %v", req.Method, err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		var result any
-		switch req.Method {
-		case "eth_chainId":
-			result = "0x314"
-			if r.URL.Path == "/overflow" {
-				result = "0x10000000000000314"
-			}
-		case "eth_getBlockByNumber":
-			t.Error("unexpected genesis block request")
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		default:
-			t.Errorf("unexpected RPC method %q", req.Method)
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		result := "0x10000000000000002" // Overflow with low bits equal to chain 2.
+		if r.URL.Path == "/shared" {
+			sharedProbes.Add(1)
+			result = "0x1"
 		}
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
-			t.Error(err)
-		}
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%q}`, req.ID, result)
 	}))
 	defer rpc.Close()
-	if err := checkNetwork(t.Context(), rpc.URL, 788); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkNetwork(t.Context(), rpc.URL, 789); err == nil {
-		t.Fatal("accepted different chain ID")
-	}
-	if err := checkNetwork(t.Context(), rpc.URL+"/overflow", 788); err == nil {
-		t.Fatal("accepted a chain ID whose low bits match after narrowing")
+	fixture, _ := twoDeploymentFixture(t)
+	fixture = strings.Replace(fixture, "http://127.0.0.1:18545", rpc.URL+"/shared", 1)
+	writeConfig(t, strings.Replace(fixture, "http://127.0.0.1:18545", rpc.URL+"/overflow", 1))
+	err := run(t.Context(), slog.New(slog.NewTextHandler(io.Discard, nil)), []string{"migrate"})
+	if err == nil || err.Error() != "could not verify client network identity" || sharedProbes.Load() != 1 {
+		t.Fatalf("migration error = %v, shared chain probes = %d", err, sharedProbes.Load())
 	}
 }
 
@@ -115,7 +103,7 @@ func TestProviderOrigin(t *testing.T) {
 func TestConfigStrictAndSecrets(t *testing.T) {
 	fixture := configFixture(t, "postgres://localhost/rhizome")
 	writeConfig(t, fixture)
-	c, err := loadConfig(true)
+	c, err := loadConfig("serve")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,22 +122,27 @@ func TestConfigStrictAndSecrets(t *testing.T) {
 		fixture + "---\n{}\n",
 	} {
 		writeConfig(t, bad)
-		if _, err := loadConfig(true); err == nil {
+		if _, err := loadConfig("serve"); err == nil {
 			t.Fatal("accepted invalid configuration")
 		}
 	}
 }
 
-func TestClientDeployments(t *testing.T) {
-	fixture := configFixture(t, "postgres://localhost/rhizome")
+func twoDeploymentFixture(t *testing.T) (fixture, second string) {
+	t.Helper()
+	fixture = configFixture(t, "postgres://localhost/rhizome")
 	primary := strings.SplitN(strings.TrimPrefix(fixture, "deployments:\n"), "clients:\n", 2)[0]
-	second := strings.Replace(primary, "  primary:\n", "  second:\n", 1)
+	second = strings.Replace(primary, "  primary:\n", "  second:\n", 1)
 	second = strings.Replace(second, "id: '1'", "id: '2'", 1)
 	fixture = strings.Replace(fixture, "clients:\n", second+"clients:\n", 1)
 	client := strings.SplitN(strings.SplitN(fixture, "clients:\n", 2)[1], "backend:\n", 2)[0]
-	fixture = strings.Replace(fixture, "backend:\n", strings.Replace(client, "deployment: primary", "deployment: second", 1)+"backend:\n", 1)
+	return strings.Replace(fixture, "backend:\n", strings.Replace(client, "deployment: primary", "deployment: second", 1)+"backend:\n", 1), second
+}
+
+func TestClientDeployments(t *testing.T) {
+	fixture, second := twoDeploymentFixture(t)
 	writeConfig(t, fixture)
-	c, err := loadConfig(true)
+	c, err := loadConfig("serve")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +155,7 @@ func TestClientDeployments(t *testing.T) {
 		t.Fatal("client and backend roles do not share the named chain binding")
 	}
 	writeConfig(t, strings.Replace(fixture, "id: '1'", "id: '9223372036854775807'", 1))
-	if _, err := loadConfig(true); err != nil {
+	if _, err := loadConfig("serve"); err != nil {
 		t.Fatalf("rejected maximum chain ID: %v", err)
 	}
 	for _, bad := range []string{
@@ -176,7 +169,7 @@ func TestClientDeployments(t *testing.T) {
 		strings.Replace(fixture, "id: '1'", "id: '01'", 1),
 	} {
 		writeConfig(t, bad)
-		if _, err := loadConfig(true); err == nil {
+		if _, err := loadConfig("serve"); err == nil {
 			t.Fatal("accepted invalid deployment configuration")
 		}
 	}
@@ -188,7 +181,7 @@ func TestClientDeployments(t *testing.T) {
 			end := strings.IndexByte(pinned[start:], '\n') + start
 			conflict := pinned[:start] + fmt.Sprintf("%s: %q", field, "0x"+strings.Repeat("11", 20)) + pinned[end:]
 			writeConfig(t, strings.Replace(fixture, second, conflict, 1))
-			if _, err := loadConfig(true); err == nil {
+			if _, err := loadConfig("serve"); err == nil {
 				t.Fatal("accepted conflicting contract for the configured chain")
 			}
 		})
@@ -197,7 +190,7 @@ func TestClientDeployments(t *testing.T) {
 
 func TestRetainedDeploymentsRequired(t *testing.T) {
 	writeConfig(t, configFixture(t, "postgres://localhost/rhizome"))
-	c, err := loadConfig(true)
+	c, err := loadConfig("serve")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,15 +224,21 @@ func TestRetainedDeploymentsRequired(t *testing.T) {
 	}
 }
 
-func TestMigrationDoesNotReadGrant(t *testing.T) {
+func TestOperatorAndMigrationConfigDependencies(t *testing.T) {
 	fixture := configFixture(t, "postgres://localhost/rhizome")
 	fixture = strings.Replace(fixture, "signing_seed_file:", "signing_seed_file: /nonexistent #", 1)
 	writeConfig(t, fixture)
-	if _, err := loadConfig(false); err != nil {
+	if _, err := loadConfig("migrate"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadConfig(true); err == nil {
+	if _, err := loadConfig("serve"); err == nil {
 		t.Fatal("serve accepted missing grant seed")
+	}
+	writeConfig(t, strings.ReplaceAll(fixture, "rpc_url: http://127.0.0.1:18545", `rpc_url: ""`))
+	for _, command := range []string{"set-backend-dataset-eligible", "mark-backend-dataset-lost"} {
+		if _, err := loadConfig(command); err != nil {
+			t.Fatalf("%s depends on an RPC endpoint: %v", command, err)
+		}
 	}
 }
 

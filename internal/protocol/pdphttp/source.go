@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,9 +35,22 @@ func NewPieceSource(routePrefix string, timeout time.Duration) (*PieceSource, er
 	if err != nil {
 		return nil, err
 	}
-	client, err := newHTTPClient(timeout)
-	if err != nil {
-		return nil, err
+	if timeout <= 0 {
+		return nil, errors.New("HTTP timeout must be positive")
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:            (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:      true,
+			DisableCompression:     true,
+			IdleConnTimeout:        90 * time.Second,
+			MaxIdleConns:           16,
+			MaxResponseHeaderBytes: maxResponseHeaderBytes,
+		},
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	prefix := u.String()
 	if !strings.HasSuffix(prefix, "/") {

@@ -47,15 +47,15 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	// The caller verified the exact creation on chain. It need not wait for
 	// the transaction receipt observer.
 	accepted := must(reader.Accept(ctx, appendIntent))(t)
-	appended := must(writer.GetAdmission(ctx, accepted.ID))(t)
-	if appended.DatasetRef != created.DatasetRef || appended.AppendCreation == nil || *appended.AppendCreation != *appendIntent.AppendCreation {
+	appended := savedRequest(t, ctx, writer, accepted.ID)
+	if accepted.DatasetRef != created.DatasetRef || !sameOptional(appended.AppendCreation, appendIntent.AppendCreation) {
 		t.Fatalf("append did not retain the provisional creation: %+v", appended)
 	}
 	if _, err := reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef); err != ErrNotFound {
 		t.Fatalf("an append pin exposed unobserved creation membership: %v", err)
 	}
 
-	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: appendIntent.AppendCreation.Block.BlockHash.Hex(),
+	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{TxHash: hash, BlockHash: appendIntent.AppendCreation.Block.BlockHash.Hex(),
 		BlockNumber: appendIntent.AppendCreation.Block.BlockNumber, Success: true, DatasetID: appendIntent.DatasetID, PieceIDs: []uint64{0}}, time.Hour), nil)
 	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
 	if current.CreationTx != hash || current.VerifierDatasetID != *appendIntent.DatasetID {
@@ -99,7 +99,7 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 	source.ObservedAt = cutoff.Add(time.Second)
 	accepted := must(reader.Accept(ctx, input))(t)
 	requireAcceptanceWrites(t, ctx, writer, 1, 3, 2)
-	requireAcceptedAdmission(t, must(writer.GetAdmission(ctx, accepted.ID))(t), accepted, input)
+	requireAcceptedAdmission(t, ctx, writer, accepted, input)
 }
 
 func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {

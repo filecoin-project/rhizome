@@ -3,7 +3,6 @@ package evm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,11 +10,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
 	"github.com/filecoin-project/rhizome/internal/uint256"
@@ -27,7 +26,6 @@ type Inclusion struct {
 	Success     bool
 	DataSetID   *uint64
 	PieceIDs    []uint64
-	Raw         []byte
 }
 
 func (a *Adapter) latestView(ctx context.Context) (View, error) {
@@ -105,71 +103,42 @@ func (a *Adapter) RecheckReceiptBlock(ctx context.Context, number uint64, hash c
 	return true, anchorErr == nil && final != nil && finalNumber >= number, nil
 }
 
-// Receipt verifies this exact signed attempt and its canonical, ordered
-// effects. A missing or orphaned receipt is unresolved, not a failure.
-func (a *Adapter) Receipt(ctx context.Context, hash common.Hash, calldata []byte, value uint256.Int) (*Inclusion, error) {
-	var raw json.RawMessage
-	if err := a.client.Client().CallContext(ctx, &raw, "eth_getTransactionReceipt", hash); err != nil {
-		return nil, fmt.Errorf("read transaction receipt: %w", err)
-	}
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil, nil
-	}
-	var wire struct {
-		Status *hexutil.Uint64
-		Index  *hexutil.Uint64 `json:"transactionIndex"`
-		From   *common.Address
-		To     *common.Address
-	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return nil, fmt.Errorf("decode transaction receipt identity: %w", err)
-	}
-	var receipt types.Receipt
-	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return nil, fmt.Errorf("decode transaction receipt: %w", err)
-	}
-	if wire.Status == nil || uint64(*wire.Status) > types.ReceiptStatusSuccessful || wire.Index == nil || wire.From == nil || *wire.From != a.cfg.Sender || wire.To == nil || *wire.To != a.cfg.Verifier || receipt.TxHash != hash || receipt.BlockHash == (common.Hash{}) || receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() {
-		return nil, errors.New("invalid transaction receipt identity")
-	}
-	blockNumber, index := receipt.BlockNumber.Uint64(), uint64(*wire.Index)
-
-	tx, pending, err := a.client.TransactionByHash(ctx, hash)
-	if errors.Is(err, ethereum.NotFound) || err == nil && pending {
-		return nil, nil
-	}
+// ReadReceipt ties the saved signature and exact call to an indexed canonical
+// receipt without a separate node transaction lookup.
+func (s Signed) ReadReceipt(ctx context.Context, client *rpc.Client, chainID int64, sender, target common.Address, nonce uint64, calldata []byte, value uint256.Int) (*chainevidence.Receipt, error) {
+	tx, err := s.decode()
 	if err != nil {
-		return nil, fmt.Errorf("read mined transaction: %w", err)
+		return nil, err
 	}
-	if tx == nil || tx.Hash() != hash {
-		return nil, errors.New("receipt transaction hash does not match the signed attempt")
+	if err := checkRoute(tx, chainID, sender, target); err != nil {
+		return nil, err
 	}
-	if err := a.checkTransaction(tx, calldata, value.Big()); err != nil {
-		return nil, fmt.Errorf("receipt transaction differs from accepted call: %w", err)
+	if tx.Nonce() != nonce || tx.Value().Cmp(value.Big()) != 0 || !bytes.Equal(tx.Data(), calldata) {
+		return nil, errors.New("saved transaction differs from the accepted nonce, value or calldata")
 	}
+	return chainevidence.ReadReceipt(ctx, client, s.Hash, sender, target)
+}
 
-	out := &Inclusion{BlockHash: receipt.BlockHash, BlockNumber: blockNumber, Success: receipt.Status == types.ReceiptStatusSuccessful, Raw: raw}
+// Receipt interprets the exact signed client attempt's canonical effects.
+func (a *Adapter) Receipt(ctx context.Context, attempt Signed, nonce uint64, calldata []byte, value uint256.Int) (*Inclusion, error) {
+	receipt, err := attempt.ReadReceipt(ctx, a.client.Client(), a.cfg.ChainID, a.cfg.Sender, a.cfg.Verifier, nonce, calldata, value)
+	if err != nil || receipt == nil {
+		return nil, err
+	}
+	out := &Inclusion{BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber, Success: receipt.Success}
 	if bytes.HasPrefix(calldata, contractevents.PDPABI.Methods["getDataSetLeafCount"].ID) {
 		if len(receipt.Logs) != 0 {
 			return nil, errors.New("inert verifier cancellation emitted logs")
 		}
 	} else if out.Success {
-		if err := a.correlateSuccess(out, &receipt, calldata); err != nil {
+		if err := a.correlateSuccess(out, receipt.Logs, calldata); err != nil {
 			return nil, fmt.Errorf("uncorrelated successful receipt: %w", err)
 		}
-	} else if len(receipt.Logs) != 0 {
-		return nil, errors.New("reverted receipt contains logs")
-	}
-	block, err := a.canonicalBlock(ctx, blockNumber, receipt.BlockHash)
-	if err != nil || block == nil {
-		return nil, err
-	}
-	if !block.HasTransaction(index, hash) {
-		return nil, errors.New("receipt transaction is not at its reported index in the canonical block")
 	}
 	return out, nil
 }
 
-func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calldata []byte) error {
+func (a *Adapter) correlateSuccess(out *Inclusion, logs []*types.Log, calldata []byte) error {
 	method := contractevents.PDPABI.Methods["addPieces"]
 	if !bytes.HasPrefix(calldata, method.ID) {
 		return errors.New("unexpected saved verifier method")
@@ -198,11 +167,7 @@ func (a *Adapter) correlateSuccess(out *Inclusion, receipt *types.Receipt, calld
 
 	var pdpSet, fwssSet uint64
 	pdpPieces, fwssPieces := make([]uint64, 0, len(cids)), make([]uint64, 0, len(cids))
-	sequence := chainevidence.LogSequence{TxHash: receipt.TxHash, BlockHash: receipt.BlockHash, BlockNumber: out.BlockNumber, TxIndex: uint64(receipt.TransactionIndex)}
-	for _, log := range receipt.Logs {
-		if !sequence.Accept(log) {
-			return errors.New("invalid receipt log position")
-		}
+	for _, log := range logs {
 		if len(log.Topics) == 0 {
 			continue
 		}
