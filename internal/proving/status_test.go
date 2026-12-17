@@ -1,6 +1,7 @@
 package proving
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -50,14 +51,18 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		t.Helper()
 		requireProofError(t, requests.RecordReceipt(ctx, claimRequest(id), receipt, time.Hour))
 	}
-	include := func(preconditions string, n uint64) (pgtype.UUID, txmanager.Receipt) {
+	enqueue := func(lease Lease, preconditions string) error {
 		t.Helper()
 		basis, err := requests.CurrentBasis(ctx, cfg.ChainID)
 		requireProofError(t, err)
 		incarnation, err := admissions.CurrentDataset(ctx, cfg.ChainID, client.datasetID)
 		requireProofError(t, err)
-		requireProofError(t, saved.EnqueueAction(ctx, claimWork(), admissions, requests, basis, incarnation, worker.fwss,
-			[]byte(preconditions), true, call))
+		return saved.EnqueueAction(ctx, lease, admissions, requests, basis, incarnation, worker.fwss,
+			[]byte(preconditions), true, call)
+	}
+	include := func(preconditions string, n uint64) (pgtype.UUID, txmanager.Receipt) {
+		t.Helper()
+		requireProofError(t, enqueue(claimWork(), preconditions))
 		claim, receipt := issueProofFixture(t, ctx, pool, requests, cfg, n)
 		var id pgtype.UUID
 		requireProofError(t, id.Scan(claim.ID))
@@ -121,4 +126,45 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(replacementAction), time.Hour))
 	record(client.requestID, client.receipt)
 	assertStatus("proof for the restored exact creation is usable again", oldProof)
+
+	// Seed accepted finality; Tx worker tests cover acquiring it from the chain.
+	_, err = pool.Exec(ctx, `UPDATE tx_requests SET receipt_finalized = true, due_at = NULL WHERE id = $1`, old)
+	requireProofError(t, err)
+	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
+	}))
+	record(client.requestID, client.receipt)
+	assertStatus("finalized proof remains applicable across a branch change", oldProof)
+
+	assertBlocked := func(lease Lease, outcome string) {
+		t.Helper()
+		if err := enqueue(lease, "next proof"); !errors.Is(err, ErrDatasetChanged) {
+			t.Fatalf("stale %s did not block enqueue: %v", outcome, err)
+		}
+	}
+	// Claim the stale cancellation first: the executor prioritizes stale
+	// receipts over the pending replacement action.
+	cancelClaim := claimRequest(newer)
+	reverted := replacementProof
+	reverted.BlockNumber = 45
+	reverted.BlockHash = common.BigToHash(uintArg(45)).Hex()
+	reverted.Success = false
+	record(replacementAction, reverted)
+	lease := claimWork()
+	assertBlocked(lease, "cancellation")
+	requireProofError(t, requests.RecordReceipt(ctx, cancelClaim, canceled, time.Hour))
+	requireProofError(t, enqueue(lease, "obsolete before issue"))
+	(&proofIssueChain{cancel: true}).reconcile(t, ctx, requests, cfg)
+
+	// Revalidate everything except the revert. Once it applies again,
+	// neither the stopped request nor either applicable failure may block.
+	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
+	}))
+	record(client.requestID, client.receipt)
+	record(newer, canceled)
+	lease = claimWork()
+	assertBlocked(lease, "revert")
+	record(replacementAction, reverted)
+	requireProofError(t, enqueue(lease, "next proof"))
 }

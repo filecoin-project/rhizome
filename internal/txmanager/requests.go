@@ -254,7 +254,7 @@ func readOutcome(ctx context.Context, row transactions.ReadRequestRow) Outcome {
 	if !row.BlockHash.Valid {
 		return o
 	}
-	if !row.ReceiptFinalized && row.ValidatedBranch.Int64 != row.Branch {
+	if !row.ReceiptApplies {
 		return Outcome{RevalidationRequired: true}
 	}
 	o.Canceled = row.State == "canceled"

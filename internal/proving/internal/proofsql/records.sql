@@ -29,8 +29,11 @@ WHERE dataset_id = sqlc.arg(dataset_id);
 UPDATE proof_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE dataset_id = $1;
 
 -- name: HasOutstandingAction :one
--- Unissued requests, escaped requests without a receipt, and stale receipts
--- all block new work, including older requests reopened after a fork.
+-- Pending requests and stale receipts block new work, including older
+-- requests reopened after a fork. Keep the tx_proof_unresolved predicate
+-- and range key: pending sorts at 0, before any valid branch. Receipts are
+-- stamped under the branch fence, and the branch only increases, so a
+-- validated branch can be stale only if it is less than the current branch.
 SELECT EXISTS (
     SELECT 1 FROM chain_networks b JOIN tx_requests t ON t.chain_id = b.chain_id
     WHERE b.chain_id = sqlc.arg(chain_id)::bigint AND t.wake_key = sqlc.arg(dataset_id)::uuid
@@ -58,11 +61,10 @@ JOIN client_dataset_creations c ON c.id = w.dataset_id AND c.chain_id = w.chain_
 JOIN LATERAL (
     SELECT a.verifier_dataset_id, mined.signed_hash AS tx_hash
     FROM proof_actions a
-    JOIN tx_requests t ON t.id = a.id
-    JOIN chain_networks b ON b.chain_id = t.chain_id AND (t.receipt_finalized OR b.branch = t.validated_branch)
+    JOIN tx_request_evidence t ON t.id = a.id
     JOIN tx_attempts mined ON mined.request_id = t.id AND mined.attempt_number = 1
     WHERE a.dataset_id = w.dataset_id AND a.is_proof
-      AND t.state = 'confirmed'
+      AND t.state = 'confirmed' AND t.receipt_applies
       -- Match the original creation, not another inclusion using the same numeric dataset ID.
       AND a.verifier_dataset_id = c.dataset_id AND a.creation_block_number = c.creation_block
       AND a.creation_block_hash = c.creation_hash AND a.creation_tx_hash = c.creation_tx

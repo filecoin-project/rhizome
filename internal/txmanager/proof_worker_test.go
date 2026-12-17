@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
@@ -187,6 +188,12 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 		}
 	}
 	assertReceipt(cancel.Hash, true)
+	requireError(t, pgx.BeginFunc(ctx, pools[0], func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, deployment.ChainID)
+	}), nil)
+	if r := must(first.GetRequest(ctx, id))(t); r.Outcome != (txmanager.Outcome{RevalidationRequired: true}) {
+		t.Fatalf("stale cancellation became a definitive outcome: %+v", r.Outcome)
+	}
 
 	// A fork removes the cancellation and the original wins. The current
 	// result revises, but the operation, alias and both attempts remain.

@@ -136,7 +136,7 @@ func TestPostgresProofActionHandoffSurvivesLeaseTakeover(t *testing.T) {
 }
 
 func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
-	ctx, pools := testdb.Postgres(t, 1)
+	ctx, pools := testdb.Postgres(t, 2)
 	pool := pools[0]
 	requireProofError(t, postgres.Migrate(ctx, pool))
 	cfg := evm.Config{ChainID: 314159, FWSS: common.HexToAddress("0x4"),
@@ -175,13 +175,15 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	requireProofError(t, enqueue(claimWork(), "new action"))
 	newer, newerReceipt := include(42)
 
+	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
+	}))
 	forceProofRequestDue(t, ctx, pool, old)
 	oldClaim, err := requests.ClaimDue(ctx, time.Minute)
 	requireProofError(t, err)
 	if oldClaim.ID != old.String() {
 		t.Fatalf("claimed %s, expected old proof %s", oldClaim.ID, old)
 	}
-	requireProofError(t, requests.ClearReceipt(ctx, oldClaim, time.Hour))
 	for range 2 {
 		claim, err := requests.ClaimDue(ctx, time.Minute)
 		requireProofError(t, err)
@@ -196,13 +198,25 @@ func TestPostgresProofReopenedActionBlocksNewWork(t *testing.T) {
 	}
 	lease := claimWork()
 	if err := enqueue(lease, "third action"); !errors.Is(err, ErrDatasetChanged) {
-		t.Fatalf("reopened historical action did not block a new action: %v", err)
+		t.Fatalf("retained stale historical receipt did not block a new action: %v", err)
 	}
-	worker := NewWorker(saved, admissions, nil, requests, nil, cfg, nil, nil)
+	_, err = pool.Exec(ctx, `UPDATE proof_dataset_work SET lease_until = '-infinity' WHERE dataset_id = $1`, client.datasetID)
+	requireProofError(t, err)
+	next := NewStore(pools[1])
+	lease, err = next.Claim(ctx, cfg.ChainID, time.Minute)
+	requireProofError(t, err)
+	worker := NewWorker(next, admissions, nil, requests, nil, cfg, nil, nil)
 	requireProofError(t, worker.advanceProving(ctx, lease))
-	if _, err := saved.Claim(ctx, cfg.ChainID, time.Minute); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("blocked dataset should wait for a request wake: %v", err)
+	if _, err := next.Claim(ctx, cfg.ChainID, time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("blocked dataset should wait for a request wake after takeover: %v", err)
 	}
+
+	requireProofError(t, requests.ClearReceipt(ctx, oldClaim, time.Hour))
+	lease = claimWork()
+	if err := enqueue(lease, "third action"); !errors.Is(err, ErrDatasetChanged) {
+		t.Fatalf("cleared historical receipt did not leave a pending blocker: %v", err)
+	}
+	requireProofError(t, worker.advanceProving(ctx, lease))
 
 	forceProofRequestDue(t, ctx, pool, old)
 	oldClaim, err = requests.ClaimDue(ctx, time.Minute)
@@ -466,12 +480,17 @@ func (c *proofIssueChain) ProofCancellation(context.Context, pgtype.UUID, txmana
 	return []byte{3}, 100_000, nil
 }
 
-func (c *proofIssueChain) issue(t *testing.T, ctx context.Context, requests *txmanager.Store, cfg evm.Config) {
+func (c *proofIssueChain) reconcile(t *testing.T, ctx context.Context, requests *txmanager.Store, cfg evm.Config) {
 	t.Helper()
 	obs, _, err := telemetry.New(ctx, slog.Default(), false)
 	requireProofError(t, err)
 	worker := txmanager.New(requests, c, cfg, obs, slog.Default(), c)
 	requireProofError(t, worker.ReconcileOne(ctx, ctx))
+}
+
+func (c *proofIssueChain) issue(t *testing.T, ctx context.Context, requests *txmanager.Store, cfg evm.Config) {
+	t.Helper()
+	c.reconcile(t, ctx, requests, cfg)
 	if !c.sent {
 		t.Fatalf("worker did not broadcast %s", c.signed.Hash)
 	}

@@ -34,9 +34,8 @@ func (q *Queries) TrackedCreationAttempt(ctx context.Context, id pgtype.UUID) (T
 const trackedCreationOutcome = `-- name: TrackedCreationOutcome :one
 SELECT coalesce(a.receipt_block_hash, '')::text AS block_hash, coalesce(a.receipt_block_number, 0)::uint64 AS block_number,
        (a.state = 'confirmed')::boolean AS success, a.receipt_dataset_id AS dataset_id
-FROM tx_requests a
-JOIN chain_networks b ON b.chain_id = a.chain_id AND (a.receipt_finalized OR b.branch = a.validated_branch)
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_block_hash IS NOT NULL
+FROM tx_request_evidence a
+WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_applies
 `
 
 type TrackedCreationOutcomeRow struct {
