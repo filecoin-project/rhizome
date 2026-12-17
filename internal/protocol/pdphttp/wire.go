@@ -88,7 +88,6 @@ type PreflightResponse struct {
 type HTTPError struct {
 	StatusCode int
 	Message    string
-	Header     http.Header
 }
 
 func (e *HTTPError) Error() string {

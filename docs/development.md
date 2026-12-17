@@ -21,7 +21,7 @@ bash dev/smoke.sh "$HOME/rhizome-smoke"
 
 The smoke checks protection at three distinct providers per piece, FWSS nonce audits, direct retrieval, and independent proofs. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
 
-The harness builds the [pinned Synapse revision](../dev/prepare.sh) with the [local Rhizome patch](../dev/synapse-rhizome.patch). The patched transport, not upstream Synapse, handles [same-prepared-append retry during creation publication lag](design/execution-and-integrations.md#sdk-transaction-waiting).
+The harness builds the [pinned Synapse revision](../dev/prepare.sh) with the [local Rhizome patch](../dev/synapse-rhizome.patch).
 
 The smoke uses Synapse's native PDP streaming upload directly to Skiff, not tus. Rhizome checks native pull completion and public retrieval by PieceCID over HTTP without connecting to Skiff's databases. The smoke assumes staging lasts through the run; it does not extend or verify retention. The prover derives witnesses from public test pieces, not Curio witness responses. This path does not validate the proposed production tus, refresh, pull authorization, or witness contracts.
 

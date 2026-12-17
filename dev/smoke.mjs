@@ -267,9 +267,9 @@ async function writeJSON(path, data) {
   })
 }
 
-function submit({ serviceURL, commit, uploadIds }, signal, retryCount = 0) {
+function submit({ serviceURL, commit, uploadIds }, signal) {
   assert.equal(serviceURL, rhizomeEndpoint, 'saved commit points to a different Rhizome deployment')
-  return SP.submitCommit(synapse.client, { serviceURL, commit, rhizome: { uploadIds }, retryCount, signal })
+  return SP.submitCommit(synapse.client, { serviceURL, commit, rhizome: { uploadIds }, retryCount: 0, signal })
 }
 
 async function replay(dir, phase, expected) {
@@ -425,8 +425,7 @@ async function runUpload(dir, phase, data, existing) {
     })
   const record = { serviceURL: rhizomeEndpoint, commit, uploadIds: [uploadId] }
   await writeJSON(join(dir, `${phase}-signed.json`), record)
-  // The SDK can observe creation on-chain before Rhizome publishes its outcome.
-  const submitted = await submit(record, signal, create ? 0 : 10)
+  const submitted = await submit(record, signal)
   const waitOptions = { ...submitted, client, payer: commit.payer, timeout: 120_000, signal }
   const outcome = await (create ? SP.waitForCreateDataSetAddPieces(waitOptions) : SP.waitForAddPieces(waitOptions))
   assert.equal(outcome.pieceIds.length, 1)
@@ -456,6 +455,15 @@ async function runUpload(dir, phase, data, existing) {
   await checkBytes(provider, expectedCID, data)
 
   await writeJSON(join(dir, `${phase}-receipt.json`), receipt)
+  if (create) {
+    const dataSetID = String(outcome.dataSetId)
+    const firstPieceID = String(pieceId)
+    await waitUntil('applicable client dataset creation before append', async () => {
+      const row = await storedReceipt(outcome.txHash)
+      return row?.state === 'confirmed' && row.blockHash === receipt.blockHash &&
+        row.memberships[0]?.dataSetId === dataSetID && row.memberships[0].pieceId === firstPieceID
+    })
+  }
   return { dataSetId: outcome.dataSetId, clientDataSetId: commit.clientDataSetId, pieceId, pieceCid: expectedCID,
     uploadId, uploadProviderId: provider.registryId, txHash: outcome.txHash, confirmedTxHash }
 }

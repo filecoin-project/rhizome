@@ -11,7 +11,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 )
@@ -20,7 +19,7 @@ type clientStore interface {
 	CreateDeploymentUpload(context.Context, Deployment, string, ProviderID, UploadConstraints) (Upload, error)
 	GetDeploymentUpload(context.Context, Deployment, string, string) (Upload, error)
 	findByNonce(context.Context, NonceKey) (admissionReplay, error)
-	TrackedCreation(context.Context, Deployment, string, string, uint256.Int, evm.View, admissionChain) (pgtype.UUID, *evm.Inclusion, string, error)
+	publishedAppendCreation(context.Context, appendRoute, uint64) (publishedCreation, error)
 	CurrentAdmissionBasis(context.Context, int64) (txmanager.Basis, error)
 	Accept(context.Context, Acceptance) (AcceptedAdmission, error)
 	FirstHash(context.Context, string) (string, error)
@@ -28,10 +27,9 @@ type clientStore interface {
 }
 
 type admissionChain interface {
-	VerifyAuthorizationAgainstChain(context.Context, evm.Request, evm.CreationLookup) (evm.Authorization, error)
+	VerifyAuthorizationAgainstChain(context.Context, evm.Request, *evm.AppendBinding) (evm.Authorization, error)
 	VerifySignedRequest(evm.Request, *uint256.Int) (evm.Authorization, error)
 	Canonical(context.Context, uint64, common.Hash) (bool, error)
-	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
 	EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error)
 }
 

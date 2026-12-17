@@ -20,7 +20,7 @@ func (a *Adapter) AppendCancellation(ctx context.Context, dataset uint64) (uint6
 		return 0, err
 	}
 	gas, err := a.EstimateGasLimit(ctx, AppendCancellationData(dataset), uint256.Int{}, view)
-	if err == ErrSimulationRejected {
+	if err == ErrSimulationRejected || err == ErrDataSetNotLive {
 		// The read can revert for a missing dataset; inclusion still consumes the nonce.
 		return 100_000_000, nil
 	}

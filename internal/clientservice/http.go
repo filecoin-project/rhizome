@@ -162,9 +162,8 @@ func admissionHTTPError(err error) error {
 		return apiError(http.StatusConflict, err.Error())
 	case errSimulation:
 		return apiError(http.StatusUnprocessableEntity, err.Error())
-	case txmanager.ErrCreationUnpublished:
-		return &pdphttp.HTTPError{StatusCode: http.StatusServiceUnavailable, Message: err.Error(),
-			Header: http.Header{"Retry-After": {"1"}, "Rhizome-Error": {"creation-unpublished"}}}
+	case ErrNotFound:
+		return apiError(http.StatusNotFound, err.Error())
 	case errUnavailable, errSourceUnconfirmed, errBackendFunds, errBackendSPs:
 		return apiError(http.StatusServiceUnavailable, err.Error())
 	default:

@@ -133,39 +133,3 @@ func (q *Queries) LockDatasetForAppend(ctx context.Context, arg LockDatasetForAp
 	err := row.Scan(&id)
 	return id, err
 }
-
-const managedCreation = `-- name: ManagedCreation :one
-SELECT a.id AS creation_request_id, d.required_profile
-FROM client_datasets d
-JOIN chain_networks n ON n.chain_id = d.chain_id
-JOIN client_admissions a ON (a.client_dataset_ref, a.chain_id) = (d.id, d.chain_id) AND a.create_nonce IS NOT NULL
-WHERE d.chain_id = $1::bigint AND d.payer = $2::text
-  AND d.client_dataset_id = $3::"numeric"
-  AND n.fwss = $4::text AND a.client = $5::text
-`
-
-type ManagedCreationParams struct {
-	ChainID         int64
-	Payer           string
-	ClientDatasetID uint256.Int
-	Fwss            string
-	Client          string
-}
-
-type ManagedCreationRow struct {
-	CreationRequestID pgtype.UUID
-	RequiredProfile   string
-}
-
-func (q *Queries) ManagedCreation(ctx context.Context, arg ManagedCreationParams) (ManagedCreationRow, error) {
-	row := q.db.QueryRow(ctx, managedCreation,
-		arg.ChainID,
-		arg.Payer,
-		arg.ClientDatasetID,
-		arg.Fwss,
-		arg.Client,
-	)
-	var i ManagedCreationRow
-	err := row.Scan(&i.CreationRequestID, &i.RequiredProfile)
-	return i, err
-}

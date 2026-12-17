@@ -58,27 +58,7 @@ func (a *Adapter) readAppendDataset(ctx context.Context, view View, datasetID ui
 	return clientID, nil
 }
 
-// CreationLookup resolves the tracked creation and its placement profile for
-// the client-chosen ID on the pinned view. A nil inclusion without an error
-// means there is no matching successful creation.
-type CreationLookup func(context.Context, View, uint256.Int) (*Inclusion, string, error)
-
-func (a *Adapter) resolveAppendCreation(ctx context.Context, view View, datasetID uint64, payer common.Address, clientID uint256.Int, lookup CreationLookup) (AppendBinding, string, error) {
-	creation, profile, err := lookup(ctx, view, clientID)
-	if err != nil {
-		return AppendBinding{}, "", err
-	}
-	if creation == nil || !creation.Success || creation.DataSetID == nil || *creation.DataSetID != datasetID {
-		return AppendBinding{}, "", fmt.Errorf("%w: no matching canonical local creation for append", ErrInvalidRequest)
-	}
-	// On the pinned branch the verifier does not reuse dataset IDs, so the
-	// correlated creation and the live route identify the same dataset.
-	return AppendBinding{DatasetID: datasetID, ClientDatasetID: clientID, Payer: payer, Payee: a.cfg.Payee,
-		Creation: View{BlockNumber: creation.BlockNumber, BlockHash: creation.BlockHash}}, profile, nil
-}
-
-// IsAncestor checks ancestry relative to the exact pinned canonical view.
-func (a *Adapter) IsAncestor(ctx context.Context, view, ancestor View) (bool, error) {
+func (a *Adapter) isAncestor(ctx context.Context, view, ancestor View) (bool, error) {
 	return chainevidence.IsAncestor(ctx, a.client.Client(), view, ancestor)
 }
 
@@ -95,7 +75,7 @@ func (a *Adapter) CheckAppend(ctx context.Context, pin AppendBinding) (bool, err
 	if view.BlockNumber < pin.Creation.BlockNumber {
 		return false, errors.New("chain view does not reach retained append creation")
 	}
-	ancestor, err := a.IsAncestor(ctx, view, pin.Creation)
+	ancestor, err := a.isAncestor(ctx, view, pin.Creation)
 	if err != nil || !ancestor {
 		return false, err
 	}
@@ -113,5 +93,5 @@ func (a *Adapter) CheckAppendInclusion(ctx context.Context, pin AppendBinding, i
 	if included.DataSetID == nil || *included.DataSetID != pin.DatasetID {
 		return false, errors.New("append receipt contradicts the retained dataset ID")
 	}
-	return a.IsAncestor(ctx, View{BlockNumber: included.BlockNumber, BlockHash: included.BlockHash}, pin.Creation)
+	return a.isAncestor(ctx, View{BlockNumber: included.BlockNumber, BlockHash: included.BlockHash}, pin.Creation)
 }

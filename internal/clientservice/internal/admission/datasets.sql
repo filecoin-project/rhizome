@@ -19,15 +19,6 @@ WHERE d.chain_id = sqlc.arg(chain_id)::bigint AND d.payer = sqlc.arg(payer)::tex
   AND a.id = sqlc.arg(creation_request_id)::uuid
 FOR NO KEY UPDATE OF d;
 
--- name: ManagedCreation :one
-SELECT a.id AS creation_request_id, d.required_profile
-FROM client_datasets d
-JOIN chain_networks n ON n.chain_id = d.chain_id
-JOIN client_admissions a ON (a.client_dataset_ref, a.chain_id) = (d.id, d.chain_id) AND a.create_nonce IS NOT NULL
-WHERE d.chain_id = sqlc.arg(chain_id)::bigint AND d.payer = sqlc.arg(payer)::text
-  AND d.client_dataset_id = sqlc.arg(client_dataset_id)::"numeric"
-  AND n.fwss = sqlc.arg(fwss)::text AND a.client = sqlc.arg(client)::text;
-
 -- name: LockDataset :one
 SELECT id FROM client_datasets
 WHERE id = sqlc.arg(id)::uuid AND chain_id = sqlc.arg(chain_id)::bigint

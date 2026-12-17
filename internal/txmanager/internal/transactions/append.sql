@@ -1,22 +1,10 @@
--- name: TrackedCreationOutcome :one
-SELECT coalesce(a.receipt_block_hash, '')::text AS block_hash, coalesce(a.receipt_block_number, 0)::uint64 AS block_number,
-       (a.state = 'confirmed')::boolean AS success, a.receipt_dataset_id AS dataset_id
-FROM tx_request_evidence a
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.receipt_applies;
-
--- name: TrackedCreationMatches :one
-SELECT EXISTS (
-    SELECT 1 FROM tx_request_evidence a
-    JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id) AND c.create_nonce IS NOT NULL
-    JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
-    WHERE a.id = sqlc.arg(id)::uuid AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
-      AND a.chain_id = sqlc.arg(chain_id)::bigint AND a.fwss = sqlc.arg(fwss)::text
-      AND a.wake_key = sqlc.arg(wake_key)::uuid AND d.id = a.wake_key
-      AND a.sender = sqlc.arg(sender)::text AND a.target = sqlc.arg(target)::text
-      AND d.client_dataset_id = sqlc.arg(client_dataset_id)::"numeric"
-      AND d.payer = sqlc.arg(payer)::text AND d.payee = sqlc.arg(payee)::text
-      AND a.state = 'confirmed' AND a.receipt_applies
-      AND a.receipt_block_number = sqlc.arg(block_number)::uint64
-      AND a.receipt_block_hash = sqlc.arg(block_hash)::text
-      AND a.receipt_dataset_id = sqlc.arg(dataset_id)::uint64
-)::boolean;
+-- name: PublishedAppendCreation :many
+SELECT d.id AS dataset_ref, c.creation_request_id, c.creation_block::numeric AS creation_block,
+       c.creation_hash::text AS creation_hash, d.client_dataset_id, d.required_profile
+FROM client_dataset_creations c
+JOIN client_datasets d ON (d.id, d.chain_id) = (c.id, c.chain_id)
+WHERE c.chain_id = sqlc.arg(chain_id)::bigint AND c.dataset_id = sqlc.arg(dataset_id)::uint64
+  AND c.sender = sqlc.arg(sender)::text AND c.target = sqlc.arg(target)::text
+  AND d.payer = sqlc.arg(payer)::text AND d.payee = sqlc.arg(payee)::text
+  AND c.fwss = sqlc.arg(fwss)::text AND c.client = sqlc.arg(client)::text
+LIMIT 2;

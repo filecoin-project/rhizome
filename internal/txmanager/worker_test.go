@@ -21,7 +21,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestPostgresWorkersClaimOnlyTheirFWSS(t *testing.T) {
@@ -413,16 +412,6 @@ func TestPostgresWorkerRecoversOrphanedReceipt(t *testing.T) {
 	if incarnation.CreationHash != reincluded.BlockHash.Hex() || incarnation.CreationTx != signed.Hash.Hex() {
 		t.Fatalf("finalized creation changed across the fork: %+v", incarnation)
 	}
-	var requestID pgtype.UUID
-	requireError(t, requestID.Scan(admission.ID), nil)
-	chain.want = []string{"ancestor"}
-	creation := must(initialWork.ResolveCreation(ctx, requestID, evm.View{
-		BlockNumber: reincluded.BlockNumber, BlockHash: reincluded.BlockHash,
-	}, chain))(t)
-	chain.requireDone()
-	if creation == nil || creation.BlockHash != reincluded.BlockHash {
-		t.Fatalf("finalized tracked creation was not applicable: %+v", creation)
-	}
 	chain.receipt = func(_ context.Context, hash common.Hash, _ []byte, _ uint256.Int) *evm.Inclusion {
 		if hash.Hex() != laterSigned.Hash {
 			t.Fatalf("fork looked up %s, want only later original hash %s", hash, laterSigned.Hash)
@@ -479,11 +468,6 @@ func (c *takeoverChain) RecheckReceiptBlock(_ context.Context, number uint64, ha
 	c.step("canonical")
 	canonical := c.canonical(number, hash)
 	return canonical, canonical && hash == c.finalizedBlock, nil
-}
-
-func (c *takeoverChain) IsAncestor(_ context.Context, view, ancestor evm.View) (bool, error) {
-	c.step("ancestor")
-	return view == ancestor, nil
 }
 
 func (c *takeoverChain) SenderNonce(context.Context) (uint64, error) {

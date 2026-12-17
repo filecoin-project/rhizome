@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -75,10 +76,9 @@ func (req Request) ExtractAddNonce() (uint256.Int, error) {
 
 // VerifyAuthorizationAgainstChain checks an EOA-backed request against a pinned
 // chain view and resolves the inputs needed for preflight. It neither simulates
-// nor submits the call. Combined requests are authenticated before chain I/O.
-// For append, lookup supplies the managed creation applicable to the pinned
-// view and client-chosen ID resolved on chain.
-func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request, lookup CreationLookup) (Authorization, error) {
+// nor submits the call. For append, the caller supplies the managed creation
+// resolved from durable state; the adapter checks its ancestry on the pinned view.
+func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request, creation *AppendBinding) (Authorization, error) {
 	var auth Authorization
 	var err error
 	if req.DataSetID == nil {
@@ -86,8 +86,10 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 		if err != nil {
 			return Authorization{}, err
 		}
-	} else if *req.DataSetID == 0 || lookup == nil {
+	} else if *req.DataSetID == 0 {
 		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
+	} else if creation == nil || creation.DatasetID != *req.DataSetID || creation.Payer != req.Payer || creation.Payee != a.cfg.Payee {
+		return Authorization{}, ErrDataSetNotLive
 	}
 
 	view, err := a.latestView(ctx)
@@ -106,19 +108,21 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 		}
 		auth.Value = value
 	} else {
-		clientID, err := a.readAppendDataset(ctx, view, *req.DataSetID, req.Payer)
+		applicable, err := a.isAncestor(ctx, view, creation.Creation)
+		if errors.Is(err, chainevidence.ErrViewNotCanonical) {
+			return Authorization{}, ErrDataSetNotLive
+		}
 		if err != nil {
 			return Authorization{}, err
 		}
-		auth, err = a.VerifySignedRequest(req, &clientID)
+		if !applicable {
+			return Authorization{}, ErrDataSetNotLive
+		}
+		auth, err = a.VerifySignedRequest(req, &creation.ClientDatasetID)
 		if err != nil {
 			return Authorization{}, err
 		}
-		creation, profile, err := a.resolveAppendCreation(ctx, view, *req.DataSetID, req.Payer, clientID, lookup)
-		if err != nil {
-			return Authorization{}, err
-		}
-		auth.RequiredProfile, auth.Append = profile, &creation
+		auth.Append = creation
 	}
 	auth.View = view
 	return auth, nil

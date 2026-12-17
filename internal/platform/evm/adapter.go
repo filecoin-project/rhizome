@@ -24,6 +24,7 @@ import (
 var (
 	ErrInvalidRequest     = errors.New("invalid FWSS authorization")
 	ErrSimulationRejected = errors.New("verifier rejected the exact call")
+	ErrDataSetNotLive     = errors.New("append dataset is not live")
 )
 
 type Config struct {
@@ -111,6 +112,9 @@ func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value u
 	block := rpc.BlockNumberOrHashWithHash(view.BlockHash, true)
 	var gas hexutil.Uint64
 	if err := a.client.Client().CallContext(ctx, &gas, "eth_estimateGas", call, block); err != nil {
+		if dataSetNotLive(err) {
+			return 0, ErrDataSetNotLive
+		}
 		if isExecutionRevert(err) {
 			return 0, ErrSimulationRejected
 		}

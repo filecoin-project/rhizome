@@ -18,7 +18,6 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
-	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 )
 
@@ -29,7 +28,7 @@ type testChain struct {
 	value        *big.Int
 	reject       error
 	listenerErr  error
-	datasetID    *big.Int
+	calls        []string
 	historic     *chainevidence.Block
 	other        *chainevidence.Block
 	finalized    *chainevidence.Block
@@ -91,124 +90,53 @@ func (s *testChain) GetBlockByHash(_ context.Context, hash common.Hash, full boo
 	return nil, nil
 }
 
-type fixtureCreation struct {
-	Signed
-	Calldata []byte
-	Value    uint256.Int
-}
-
-func (s *testChain) retainCreation(t *testing.T, a *Adapter, block *chainevidence.Block) fixtureCreation {
-	t.Helper()
-	auth := mustVerifyCreation(t, a, s.cfg)
-	value := uint256.FromUint64(1000)
-	signed, err := a.Sign(t.Context(), 12, auth.Calldata, value, 1500)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block.Transactions = []common.Hash{signed.Hash}
-	s.loadReceipt(t, creationReceipt(t, s.cfg, block, signed.Hash, auth, 42, 1))
-	return fixtureCreation{Signed: signed, Calldata: auth.Calldata, Value: value}
-}
-
-func retainedCreation(a *Adapter, attempt *fixtureCreation) CreationLookup {
-	return func(ctx context.Context, view View, id uint256.Int) (*Inclusion, string, error) {
-		if id != uint256.FromUint64(12345) {
-			return nil, "", errors.New("unexpected client dataset ID")
-		}
-		if attempt == nil {
-			return nil, "", nil
-		}
-		inclusion, err := a.Receipt(ctx, attempt.Signed, 12, attempt.Calldata, attempt.Value)
-		if err != nil || inclusion == nil {
-			return nil, "", err
-		}
-		applies, err := a.IsAncestor(ctx, view, View{BlockNumber: inclusion.BlockNumber, BlockHash: inclusion.BlockHash})
-		if err != nil || !applies {
-			return nil, "", err
-		}
-		return inclusion, placementprofile.Standard, nil
-	}
-}
-
-func TestAppendRejectsExternalCreation(t *testing.T) {
-	cfg := fixtureConfig()
-	stub := &testChain{cfg: cfg, block: fixtureBlock()}
-	a := newTestAdapter(t, stub)
-	stub.retainCreation(t, a, stub.block)
-	if _, err := a.VerifyAuthorizationAgainstChain(t.Context(), sdkAppend(t, cfg), retainedCreation(a, nil)); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("external dataset with the same payer and provider route was not rejected: %v", err)
-	}
-}
-
 func TestAppendCreationCannotBeRetargetedOnFork(t *testing.T) {
 	cfg := fixtureConfig()
-	stub := &testChain{cfg: cfg, block: fixtureBlock()}
-	a, ctx := newTestAdapter(t, stub), t.Context()
-	req := sdkAppend(t, cfg)
-	attempt := stub.retainCreation(t, a, stub.block)
-	lookup := retainedCreation(a, &attempt)
-	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, lookup)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := *auth.Append
-	if valid, err := a.CheckAppend(ctx, pin); !valid || err != nil {
-		t.Fatalf("correct original route not usable: valid=%t error=%v", valid, err)
-	}
-	stub.block.Hash = common.HexToHash("0x2222")
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, lookup); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("an orphaned local receipt authorized a new append: %v", err)
-	}
-	if valid, err := a.CheckAppend(ctx, pin); valid || err != nil {
-		t.Fatalf("allowed issue onto another creation with identical IDs and route: valid=%t error=%v", valid, err)
-	}
-	inclusion := &Inclusion{BlockNumber: 37, BlockHash: stub.block.Hash, DataSetID: req.DataSetID, Success: true}
-	if valid, err := a.CheckAppendInclusion(ctx, pin, inclusion); valid || err != nil {
-		t.Fatalf("correlated an escaped receipt to the replacement creation: valid=%t error=%v", valid, err)
-	}
-}
-
-func TestAppendUsesExactRetainedCreationReceipt(t *testing.T) {
-	cfg := fixtureConfig()
-	head, creation := hexutil.Uint64(8772), hexutil.Uint64(8771)
+	head, height := hexutil.Uint64(8772), hexutil.Uint64(8771)
 	historic := common.HexToHash("0x0456")
 	stub := &testChain{cfg: cfg,
 		block:    &chainevidence.Block{Hash: common.HexToHash("0x0123"), ParentHash: historic, Number: &head},
-		historic: &chainevidence.Block{Hash: historic, Number: &creation}}
+		historic: &chainevidence.Block{Hash: historic, Number: &height}}
 	a, ctx := newTestAdapter(t, stub), t.Context()
-	attempt := stub.retainCreation(t, a, stub.historic)
 	req := sdkAppend(t, cfg)
-	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &attempt))
-	if err != nil || auth.Append == nil ||
-		auth.Append.Creation != (View{BlockNumber: uint64(creation), BlockHash: stub.historic.Hash}) ||
-		auth.RequiredProfile != placementprofile.Standard {
-		t.Fatalf("exact retained receipt did not authorize append: pin=%+v err=%v", auth.Append, err)
+	pin := AppendBinding{DatasetID: *req.DataSetID, ClientDatasetID: uint256.FromUint64(12345),
+		Payer: req.Payer, Payee: cfg.Payee, Creation: View{BlockNumber: uint64(height), BlockHash: historic}}
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, &pin)
+	if err != nil || auth.Append == nil || *auth.Append != pin {
+		t.Fatalf("applicable retained creation did not authorize append: pin=%+v err=%v", auth.Append, err)
 	}
-	if valid, err := a.CheckAppend(ctx, *auth.Append); err != nil || !valid {
+	if len(stub.calls) != 0 {
+		t.Fatalf("admission read dataset identity: %v", stub.calls)
+	}
+	if valid, err := a.CheckAppend(ctx, pin); err != nil || !valid {
 		t.Fatalf("older anchored creation should allow issue: valid=%t err=%v", valid, err)
 	}
-	savedHead := stub.block
-	stub.other = &chainevidence.Block{Hash: common.HexToHash("0x0789"), Number: &creation}
+	if !slices.Equal(stub.calls, []string{"getDataSetListener", "getDataSet", "getDataSetStorageProvider"}) {
+		t.Fatalf("worker did not check the full live route: %v", stub.calls)
+	}
+	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
+	if valid, err := a.CheckAppend(ctx, pin); valid || err != nil {
+		t.Fatalf("deleted worker dataset must be invalid: valid=%t err=%v", valid, err)
+	}
+	stub.listenerErr = errors.New("upstream unavailable")
+	if valid, err := a.CheckAppend(ctx, pin); valid || err == nil {
+		t.Fatalf("worker liveness uncertainty must not be definitive: valid=%t err=%v", valid, err)
+	}
+	stub.listenerErr = nil
+	stub.calls = nil
+	stub.other = &chainevidence.Block{Hash: common.HexToHash("0x0789"), Number: &height}
 	stub.block = &chainevidence.Block{Hash: common.HexToHash("0x078a"), ParentHash: stub.other.Hash, Number: &head}
 	// The separate EVM height read still returns the original creation.
 	// Following the head's parent identifies the replacement.
-	if valid, err := a.CheckAppend(ctx, *auth.Append); err != nil || valid {
+	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, &pin); !errors.Is(err, ErrDataSetNotLive) || len(stub.calls) != 0 {
+		t.Fatalf("orphaned creation: err=%v identity calls=%v", err, stub.calls)
+	}
+	if valid, err := a.CheckAppend(ctx, pin); err != nil || valid {
 		t.Fatalf("issue accepted unrelated canonical height evidence: valid=%t err=%v", valid, err)
 	}
 	inclusion := &Inclusion{BlockNumber: uint64(head), BlockHash: stub.block.Hash, Success: true, DataSetID: req.DataSetID}
-	if valid, err := a.CheckAppendInclusion(ctx, *auth.Append, inclusion); err != nil || valid {
+	if valid, err := a.CheckAppendInclusion(ctx, pin, inclusion); err != nil || valid {
 		t.Fatalf("receipt accepted unrelated canonical height evidence: valid=%t err=%v", valid, err)
-	}
-	stub.block = savedHead
-	wrong := attempt
-	wrong.Value = uint256.FromUint64(999)
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &wrong)); err == nil {
-		t.Fatal("receipt authorized append despite a different retained creation call")
-	}
-	stub.loadReceipt(t, creationReceipt(t, cfg, stub.historic, attempt.Hash,
-		mustVerifyCreation(t, a, cfg), 43, 1))
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, req, retainedCreation(a, &attempt)); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("receipt for a different verifier dataset authorized append: %v", err)
 	}
 }
 
@@ -230,31 +158,31 @@ func (s *testChain) Call(_ context.Context, call callArgs, at rpc.BlockNumberOrH
 	if call.To == s.cfg.Verifier && bytes.Equal(call.Data, deposit.ID) && call.Value == nil {
 		return deposit.Outputs.Pack(s.value)
 	}
+	setID := big.NewInt(42)
 	listener := pdp.Methods["getDataSetListener"]
-	if call.To == s.cfg.Verifier && bytes.HasPrefix(call.Data, listener.ID) && call.Value == nil {
+	if call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetListener(setID)) && call.Value == nil {
+		s.calls = append(s.calls, listener.Name)
 		if s.listenerErr != nil {
 			return nil, s.listenerErr
 		}
 		return listener.Outputs.Pack(s.cfg.FWSS)
 	}
 	provider := pdp.Methods["getDataSetStorageProvider"]
-	if call.To == s.cfg.Verifier && bytes.HasPrefix(call.Data, provider.ID) && call.Value == nil {
+	if call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetStorageProvider(setID)) && call.Value == nil {
+		s.calls = append(s.calls, provider.Name)
 		return provider.Outputs.Pack(s.cfg.Sender, common.Address{})
 	}
-	fwss := contractevents.FWSSABI
-	dataset := fwss.Methods["getDataSet"]
-	if call.To == s.cfg.FWSS && bytes.HasPrefix(call.Data, dataset.ID) && call.Value == nil {
+	dataset := contractevents.FWSSABI.Methods["getDataSet"]
+	if call.To == s.cfg.FWSS && bytes.Equal(call.Data, contractevents.FWSS.PackGetDataSet(setID)) && call.Value == nil {
+		s.calls = append(s.calls, dataset.Name)
 		zero := big.NewInt(0)
-		setID := s.datasetID
-		if setID == nil {
-			setID = big.NewInt(42)
-		}
-		return dataset.Outputs.Pack(contractevents.DataSetInfoView{
+		info := contractevents.DataSetInfoView{
 			PdpRailId: big.NewInt(1), CacheMissRailId: zero, CdnRailId: zero,
 			Payer: s.cfg.Sender, Payee: s.cfg.Payee, ServiceProvider: s.cfg.Sender,
 			CommissionBps: zero, ClientDataSetId: big.NewInt(12345), PdpEndEpoch: zero, ProviderId: big.NewInt(1),
 			PendingOneTimePayments: zero, LifecycleReserveBalance: zero, DataSetId: setID,
-		})
+		}
+		return dataset.Outputs.Pack(info)
 	}
 	return nil, errors.New("unexpected eth_call")
 }
@@ -308,26 +236,69 @@ func TestEstimateGasLimitUsesTheExactPinnedCall(t *testing.T) {
 	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); err == nil || errors.Is(err, ErrSimulationRejected) {
 		t.Fatalf("uncertainty misclassified as revert: %v", err)
 	}
+}
 
-	attempt := stub.retainCreation(t, a, stub.block)
-	lookup := retainedCreation(a, &attempt)
-	auth, err = a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup)
-	if err != nil || !auth.Value.IsZero() || auth.ClientDataSetID != uint256.FromUint64(12345) || auth.DataSetID == nil || *auth.DataSetID != 42 ||
-		auth.RequiredProfile != placementprofile.Standard || auth.Append == nil || auth.Append.Creation != auth.View {
-		t.Fatalf("append did not use the configured FWSS dataset relation or zero value: %+v, %v", auth, err)
+func TestAppendPreflightRequiresApplicableManagedIdentity(t *testing.T) {
+	cfg := fixtureConfig()
+	stub := &testChain{cfg: cfg, block: fixtureBlock()}
+	a, req := newTestAdapter(t, stub), sdkAppend(t, cfg)
+	view := View{BlockNumber: uint64(*stub.block.Number), BlockHash: stub.block.Hash}
+	pin := AppendBinding{DatasetID: *req.DataSetID, ClientDatasetID: uint256.FromUint64(12345),
+		Payer: req.Payer, Payee: cfg.Payee, Creation: view}
+	for _, tc := range []struct {
+		name      string
+		creation  *AppendBinding
+		wantError error
+	}{
+		{"missing managed creation", nil, ErrDataSetNotLive},
+		{"different assigned ID", new(AppendBinding{DatasetID: pin.DatasetID + 1, Payer: pin.Payer, Payee: pin.Payee, Creation: view}), ErrDataSetNotLive},
+		{"wrong retained client ID", new(AppendBinding{DatasetID: pin.DatasetID, Payer: pin.Payer, Payee: pin.Payee, Creation: view}), ErrInvalidRequest},
+		{"unavailable ancestry", new(AppendBinding{DatasetID: pin.DatasetID, Payer: pin.Payer, Payee: pin.Payee,
+			Creation: View{BlockNumber: view.BlockNumber - 2, BlockHash: common.HexToHash("0xff")}}), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := a.VerifyAuthorizationAgainstChain(t.Context(), req, tc.creation)
+			if tc.wantError == nil {
+				if err == nil || errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrDataSetNotLive) {
+					t.Fatalf("unavailable ancestry must remain uncertain: %v", err)
+				}
+			} else if !errors.Is(err, tc.wantError) {
+				t.Fatalf("want %v, got %v", tc.wantError, err)
+			}
+			if len(stub.calls) != 0 {
+				t.Fatalf("admission read dataset identity: %v", stub.calls)
+			}
+		})
 	}
-	stub.datasetID = new(big.Int).SetBit(big.NewInt(42), 64, 1)
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("accepted out-of-range FWSS dataset ID matching the requested low bits: %v", err)
+}
+
+func TestAppendEstimateDistinguishesDataSetNotLive(t *testing.T) {
+	cfg := fixtureConfig()
+	stub := &testChain{cfg: cfg, block: fixtureBlock(), value: new(big.Int)}
+	a := newTestAdapter(t, stub)
+	ctx := t.Context()
+	req := sdkAppend(t, cfg)
+	pin := AppendBinding{DatasetID: *req.DataSetID, ClientDatasetID: uint256.FromUint64(12345), Payer: req.Payer, Payee: cfg.Payee,
+		Creation: View{BlockNumber: uint64(*stub.block.Number), BlockHash: stub.block.Hash}}
+	auth, err := a.VerifyAuthorizationAgainstChain(ctx, req, &pin)
+	if err != nil {
+		t.Fatal(err)
 	}
-	stub.datasetID = nil
-	stub.listenerErr = rejected("0x5d946944") // DataSetNotLive()
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("deleted dataset must be invalid: %v", err)
+	stub.calldata = auth.Calldata
+
+	stub.reject = rejected("0x5d946944") // DataSetNotLive()
+	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); !errors.Is(err, ErrDataSetNotLive) {
+		t.Fatalf("deleted append dataset was not classified as not live: %v", err)
 	}
-	stub.listenerErr = errors.New("upstream unavailable")
-	if _, err := a.VerifyAuthorizationAgainstChain(ctx, sdkAppend(t, cfg), lookup); err == nil || errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("unavailable dataset relation misclassified as invalid: %v", err)
+	stub.reject = rejected("0x5d94694400")
+	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); err != ErrSimulationRejected {
+		t.Fatalf("unrecognized revert was not classified as generic rejection: %v", err)
+	}
+
+	stub.reject = rejected("0x5d946944")
+	stub.calldata = AppendCancellationData(*auth.DataSetID)
+	if gas, err := a.AppendCancellation(ctx, *auth.DataSetID); gas == 0 || err != nil {
+		t.Fatalf("reverting cancellation read could not consume the nonce: gas=%d err=%v", gas, err)
 	}
 }
 
