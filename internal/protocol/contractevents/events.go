@@ -12,7 +12,7 @@ import (
 // contracts.json is refreshed by dev/gen-contract-abi.sh from the published
 // filecoin-services ABIs at the deployment revision in dev/fwss.rev.
 //
-//go:generate go run github.com/ethereum/go-ethereum/cmd/abigen@v1.17.1 --v2 --combined-json contracts.json --pkg contractevents --out events_gen.go
+//go:generate go run github.com/ethereum/go-ethereum/cmd/abigen@v1.17.11 --v2 --combined-json contracts.json --pkg contractevents --out events_gen.go
 
 var (
 	PDP      = NewPDPVerifier()

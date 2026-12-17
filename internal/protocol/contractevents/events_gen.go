@@ -75,6 +75,11 @@ type PDPVerifier struct {
 	abi abi.ABI
 }
 
+// GetABI returns the ABI associated with this contract binding.
+func (c *PDPVerifier) GetABI() abi.ABI {
+	return c.abi
+}
+
 // NewPDPVerifier creates a new instance of PDPVerifier.
 func NewPDPVerifier() *PDPVerifier {
 	parsed, err := PDPVerifierMetaData.ParseABI()
@@ -688,8 +693,11 @@ func (PDPVerifierDataSetCreated) ContractEventName() string {
 // Solidity: event DataSetCreated(uint256 indexed setId, address indexed storageProvider)
 func (pDPVerifier *PDPVerifier) UnpackDataSetCreatedEvent(log *types.Log) (*PDPVerifierDataSetCreated, error) {
 	event := "DataSetCreated"
-	if len(log.Topics) == 0 || log.Topics[0] != pDPVerifier.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != pDPVerifier.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(PDPVerifierDataSetCreated)
 	if len(log.Data) > 0 {
@@ -731,8 +739,11 @@ func (PDPVerifierNextProvingPeriod) ContractEventName() string {
 // Solidity: event NextProvingPeriod(uint256 indexed setId, uint256 challengeEpoch, uint256 leafCount)
 func (pDPVerifier *PDPVerifier) UnpackNextProvingPeriodEvent(log *types.Log) (*PDPVerifierNextProvingPeriod, error) {
 	event := "NextProvingPeriod"
-	if len(log.Topics) == 0 || log.Topics[0] != pDPVerifier.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != pDPVerifier.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(PDPVerifierNextProvingPeriod)
 	if len(log.Data) > 0 {
@@ -774,8 +785,11 @@ func (PDPVerifierPiecesAddedV2) ContractEventName() string {
 // Solidity: event PiecesAddedV2(uint256 indexed setId, uint256 firstPieceId, (bytes32,bytes32)[] pieceCids)
 func (pDPVerifier *PDPVerifier) UnpackPiecesAddedV2Event(log *types.Log) (*PDPVerifierPiecesAddedV2, error) {
 	event := "PiecesAddedV2"
-	if len(log.Topics) == 0 || log.Topics[0] != pDPVerifier.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != pDPVerifier.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(PDPVerifierPiecesAddedV2)
 	if len(log.Data) > 0 {
@@ -816,8 +830,11 @@ func (PDPVerifierPossessionProven) ContractEventName() string {
 // Solidity: event PossessionProven(uint256 indexed setId, (uint256,uint256)[] challenges)
 func (pDPVerifier *PDPVerifier) UnpackPossessionProvenEvent(log *types.Log) (*PDPVerifierPossessionProven, error) {
 	event := "PossessionProven"
-	if len(log.Topics) == 0 || log.Topics[0] != pDPVerifier.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != pDPVerifier.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(PDPVerifierPossessionProven)
 	if len(log.Data) > 0 {
@@ -858,8 +875,11 @@ func (PDPVerifierProofFeePaid) ContractEventName() string {
 // Solidity: event ProofFeePaid(uint256 indexed setId, uint256 fee)
 func (pDPVerifier *PDPVerifier) UnpackProofFeePaidEvent(log *types.Log) (*PDPVerifierProofFeePaid, error) {
 	event := "ProofFeePaid"
-	if len(log.Topics) == 0 || log.Topics[0] != pDPVerifier.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != pDPVerifier.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(PDPVerifierProofFeePaid)
 	if len(log.Data) > 0 {
@@ -921,6 +941,11 @@ var StateViewMetaData = bind.MetaData{
 // StateView is an auto generated Go binding around an Ethereum contract.
 type StateView struct {
 	abi abi.ABI
+}
+
+// GetABI returns the ABI associated with this contract binding.
+func (c *StateView) GetABI() abi.ABI {
+	return c.abi
 }
 
 // NewStateView creates a new instance of StateView.
@@ -1137,6 +1162,11 @@ type WarmStorage struct {
 	abi abi.ABI
 }
 
+// GetABI returns the ABI associated with this contract binding.
+func (c *WarmStorage) GetABI() abi.ABI {
+	return c.abi
+}
+
 // NewWarmStorage creates a new instance of WarmStorage.
 func NewWarmStorage() *WarmStorage {
 	parsed, err := WarmStorageMetaData.ParseABI()
@@ -1285,8 +1315,11 @@ func (WarmStorageDataSetCreated) ContractEventName() string {
 // Solidity: event DataSetCreated(uint256 indexed dataSetId, uint256 indexed providerId, uint256 pdpRailId, uint256 cacheMissRailId, uint256 cdnRailId, address payer, address serviceProvider, address payee, string[] metadataKeys, string[] metadataValues)
 func (warmStorage *WarmStorage) UnpackDataSetCreatedEvent(log *types.Log) (*WarmStorageDataSetCreated, error) {
 	event := "DataSetCreated"
-	if len(log.Topics) == 0 || log.Topics[0] != warmStorage.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != warmStorage.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(WarmStorageDataSetCreated)
 	if len(log.Data) > 0 {
@@ -1328,8 +1361,11 @@ func (WarmStorageFaultRecord) ContractEventName() string {
 // Solidity: event FaultRecord(uint256 indexed dataSetId, uint256 periodsFaulted, uint256 deadline)
 func (warmStorage *WarmStorage) UnpackFaultRecordEvent(log *types.Log) (*WarmStorageFaultRecord, error) {
 	event := "FaultRecord"
-	if len(log.Topics) == 0 || log.Topics[0] != warmStorage.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != warmStorage.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(WarmStorageFaultRecord)
 	if len(log.Data) > 0 {
@@ -1373,8 +1409,11 @@ func (WarmStoragePieceAdded) ContractEventName() string {
 // Solidity: event PieceAdded(uint256 indexed dataSetId, uint256 indexed pieceId, (bytes) pieceCid, string[] keys, string[] values)
 func (warmStorage *WarmStorage) UnpackPieceAddedEvent(log *types.Log) (*WarmStoragePieceAdded, error) {
 	event := "PieceAdded"
-	if len(log.Topics) == 0 || log.Topics[0] != warmStorage.abi.Events[event].ID {
-		return nil, errors.New("event signature mismatch")
+	if len(log.Topics) == 0 {
+		return nil, bind.ErrNoEventSignature
+	}
+	if log.Topics[0] != warmStorage.abi.Events[event].ID {
+		return nil, bind.ErrEventSignatureMismatch
 	}
 	out := new(WarmStoragePieceAdded)
 	if len(log.Data) > 0 {
