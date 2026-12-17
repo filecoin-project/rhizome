@@ -25,7 +25,7 @@ var (
 	addPiecesSelector  = [4]byte(contractevents.PDPABI.Methods["addPieces"].ID)
 	nextPeriodSelector = [4]byte(contractevents.PDPABI.Methods["nextProvingPeriod"].ID)
 	proveSelector      = [4]byte(contractevents.PDPABI.Methods["provePossession"].ID)
-	cancelSelector     = [4]byte(contractevents.PDPABI.Methods["getDataSetLeafCount"].ID)
+	cancelSelector     = [4]byte(contractevents.PDPABI.Methods["getChallengeFinality"].ID)
 )
 
 func (h *handler) checkTransactionCall(ctx context.Context, tx *types.Transaction) *rpcError {
@@ -35,6 +35,9 @@ func (h *handler) checkTransactionCall(ctx context.Context, tx *types.Transactio
 	}
 	selector := [4]byte(data[:4])
 	if selector == addPiecesSelector && h.permitsAddPieces(tx) {
+		return nil
+	}
+	if selector == cancelSelector && len(data) == 4 && tx.Value().Sign() == 0 && tx.Gas() <= maxCancellationGas {
 		return nil
 	}
 	if len(data) >= 36 {
@@ -52,12 +55,6 @@ func (h *handler) checkTransactionCall(ctx context.Context, tx *types.Transactio
 			case proveSelector:
 				if tx.Value().Cmp(h.maxProofFee) <= 0 && canonicalProofs(data[36:]) {
 					return h.checkDataset(ctx, dataSetID, nil, nil)
-				}
-			case cancelSelector:
-				// A possibly escaped proof may need its nonce consumed after the dataset
-				// ceases to exist. A revert is also sufficient, so don't require a live set.
-				if len(data) == 36 && tx.Value().Sign() == 0 && tx.Gas() <= maxCancellationGas {
-					return nil
 				}
 			}
 		}

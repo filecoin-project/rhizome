@@ -118,7 +118,7 @@ func (a *Adapter) EstimateGasLimit(ctx context.Context, calldata []byte, value u
 		if isExecutionRevert(err) {
 			return 0, ErrSimulationRejected
 		}
-		return 0, fmt.Errorf("estimate verifier addPieces gas: %w", err)
+		return 0, fmt.Errorf("estimate verifier call gas: %w", err)
 	}
 	if gas == 0 || gas > maxFEVMGas {
 		return 0, errors.New("invalid RPC gas estimate")
@@ -156,19 +156,6 @@ type Signed struct {
 // It never broadcasts; callers must make the returned hash and bytes durable.
 func (a *Adapter) Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (Signed, error) {
 	return a.signWithFees(ctx, nonce, calldata, value, gas, nil)
-}
-
-// SignReplacement builds a replacement in the same sender lane. The caller
-// owns the decision to replace the original, and persists both attempt hashes.
-func (a *Adapter) SignReplacement(ctx context.Context, original Signed, calldata []byte, gas uint64) (Signed, error) {
-	tx, err := original.decode()
-	if err != nil {
-		return Signed{}, err
-	}
-	if err := checkRoute(tx, a.cfg.ChainID, a.cfg.Sender, a.cfg.Verifier); err != nil {
-		return Signed{}, err
-	}
-	return a.signWithFees(ctx, tx.Nonce(), calldata, uint256.Int{}, gas, tx)
 }
 
 func (a *Adapter) signWithFees(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64, prior *types.Transaction) (Signed, error) {

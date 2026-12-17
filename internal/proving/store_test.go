@@ -428,12 +428,8 @@ func (valid proofValidity) CheckProof(context.Context, pgtype.UUID, txmanager.Ca
 	return bool(valid), nil
 }
 
-func (proofValidity) ProofReceipt(context.Context, pgtype.UUID, txmanager.Call, evm.Signed, uint64, bool) (*evm.Inclusion, error) {
+func (proofValidity) ProofReceipt(context.Context, pgtype.UUID, txmanager.Call, evm.Signed, uint64) (*evm.Inclusion, error) {
 	return nil, nil
-}
-
-func (proofValidity) ProofCancellation(context.Context, pgtype.UUID, txmanager.Call) ([]byte, uint64, error) {
-	return []byte{3}, 100_000, nil
 }
 
 func issueProofFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, requests *txmanager.Store,

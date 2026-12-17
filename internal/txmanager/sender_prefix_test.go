@@ -117,16 +117,16 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
 	policy := &proofPolicyFixture{t: t, id: lower, call: call, valid: true, original: older, nonce: 31}
 	want := older
-	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 31}}
+	chain := &takeoverChain{t: t, nonce: 31}
 	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 		if want.Hash == newer.Hash && nonce != 32 {
 			t.Fatalf("takeover signed nonce %d, want reserved nonce 32", nonce)
 		}
 		return want
 	}
-	chain.replace = func(raw, _ []byte, _ uint64) evm.Signed {
-		if !bytes.Equal(raw, newer.Raw) {
-			t.Fatalf("replacement used wrong original: %x", raw)
+	chain.replace = func(attempt evm.Signed) evm.Signed {
+		if attempt.Hash != newer.Hash || !bytes.Equal(attempt.Raw, newer.Raw) {
+			t.Fatalf("replacement used wrong original: %+v", attempt)
 		}
 		return cancel
 	}
@@ -165,7 +165,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 
 	// The first owner reserved, then stopped before signing.
 	policy.id, _ = enqueueProof(t, ctx, pools[0], requests)
-	policy.original, policy.cancel, policy.nonce = newer, cancel, 32
+	policy.original, policy.nonce = newer, 32
 	reserved := txfixture.Claim(t, ctx, requests, proofConfig(call), policy.id.String())
 	if nonce := must(requests.AssignNonce(ctx, reserved, 31))(t); nonce != 32 {
 		t.Fatalf("reserved nonce %d, want 32", nonce)

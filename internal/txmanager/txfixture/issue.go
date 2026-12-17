@@ -51,7 +51,7 @@ func (c *Issuer) Sign(_ context.Context, nonce uint64, data []byte, value uint25
 	return c.Attempt, nil
 }
 
-func (c *Issuer) SignReplacement(context.Context, evm.Signed, []byte, uint64) (evm.Signed, error) {
+func (c *Issuer) SignCancellation(context.Context, evm.Signed) (evm.Signed, error) {
 	if !c.Replacement || c.signed {
 		c.t.Fatal("unexpected replacement signing")
 	}

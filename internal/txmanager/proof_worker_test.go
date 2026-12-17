@@ -97,10 +97,10 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
-	fixture := &proofPolicyFixture{t: t, id: id, call: call, valid: true, original: original, cancel: cancel, nonce: 31}
+	fixture := &proofPolicyFixture{t: t, id: id, call: call, valid: true, original: original, nonce: 31}
 	drain, loseOwner := context.WithCancel(ctx)
 	defer loseOwner()
-	chain := &proofTransportFixture{takeoverChain: &takeoverChain{
+	chain := &takeoverChain{
 		t: t, nonce: 31,
 		sign: func(nonce uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
 			if nonce != 31 || !bytes.Equal(data, call.Data) || value != call.Value || gas != call.GasLimit {
@@ -118,15 +118,26 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 			loseOwner()
 			return errors.New("broadcast response lost")
 		},
-	}, replace: func(raw, data []byte, gas uint64) evm.Signed {
-		if !slices.Equal(fixture.lookups, []common.Hash{original.Hash}) {
-			t.Fatalf("signed cancellation before reconciling the original: %v", fixture.lookups)
-		}
-		if !bytes.Equal(raw, original.Raw) || !bytes.Equal(data, []byte{5, 6, 7, 8}) || gas != 105_000 {
-			t.Fatalf("replacement did not use the saved transaction and inert call: %x %x %d", raw, data, gas)
-		}
-		return cancel
-	}}
+		replace: func(attempt evm.Signed) evm.Signed {
+			if !slices.Equal(fixture.lookups, []common.Hash{original.Hash}) {
+				t.Fatalf("signed cancellation before reconciling the original: %v", fixture.lookups)
+			}
+			if attempt.Hash != original.Hash || !bytes.Equal(attempt.Raw, original.Raw) {
+				t.Fatalf("replacement did not use the saved transaction: %+v", attempt)
+			}
+			return cancel
+		},
+		cancellationReceipt: func(_ context.Context, attempt evm.Signed, nonce uint64) *evm.Inclusion {
+			if attempt.Hash != cancel.Hash || !bytes.Equal(attempt.Raw, cancel.Raw) || nonce != fixture.nonce {
+				t.Fatalf("wrong retained cancellation %s (%x), nonce %d", attempt.Hash, attempt.Raw, nonce)
+			}
+			fixture.lookups = append(fixture.lookups, attempt.Hash)
+			if attempt.Hash != fixture.mined {
+				return nil
+			}
+			return &evm.Inclusion{BlockHash: fixture.block, BlockNumber: 100, Success: false}
+		},
+	}
 	owner := txmanager.New(first, chain, cfg, obs, logger, fixture)
 	takeover := txmanager.New(next, chain, cfg, obs, logger, fixture)
 	pass := func(worker *txmanager.Worker, drain context.Context, calls ...string) {
@@ -160,7 +171,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 
 	fixture.lookups = nil
 	due()
-	pass(owner, ctx, "broadcast")
+	pass(owner, ctx, "cancellation receipt", "broadcast")
 	if !slices.Equal(fixture.lookups, []common.Hash{original.Hash, cancel.Hash}) {
 		t.Fatalf("rebroadcast without reconciling both saved attempts: %v", fixture.lookups)
 	}
@@ -170,7 +181,7 @@ func TestPostgresProofWorkerRecoversEscapedOriginalAndCancellation(t *testing.T)
 	fixture.block = common.HexToHash("0x11")
 	fixture.lookups = nil
 	due()
-	pass(takeover, ctx)
+	pass(takeover, ctx, "cancellation receipt")
 	if !slices.Equal(fixture.lookups, []common.Hash{original.Hash, cancel.Hash}) {
 		t.Fatalf("worker did not check both attempts in original-first order: %v", fixture.lookups)
 	}
@@ -282,16 +293,6 @@ func proofConfig(call txmanager.Call) evm.Config {
 	return evm.Config{ChainID: call.ChainID, Sender: common.HexToAddress(call.Sender), Verifier: common.HexToAddress(call.Target), FWSS: common.HexToAddress(deployment.FWSS)}
 }
 
-type proofTransportFixture struct {
-	*takeoverChain
-	replace func([]byte, []byte, uint64) evm.Signed
-}
-
-func (c *proofTransportFixture) SignReplacement(_ context.Context, original evm.Signed, data []byte, gas uint64) (evm.Signed, error) {
-	c.step("replace")
-	return c.replace(original.Raw, data, gas), nil
-}
-
 type proofPolicyFixture struct {
 	t            *testing.T
 	id           pgtype.UUID
@@ -301,7 +302,6 @@ type proofPolicyFixture struct {
 	lookups      []common.Hash
 	originalErr  error
 	original     evm.Signed
-	cancel       evm.Signed
 	nonce        uint64
 }
 
@@ -318,26 +318,17 @@ func (p *proofPolicyFixture) CheckProof(_ context.Context, id pgtype.UUID, call 
 	return p.valid, nil
 }
 
-func (p *proofPolicyFixture) ProofReceipt(_ context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64, replacement bool) (*evm.Inclusion, error) {
+func (p *proofPolicyFixture) ProofReceipt(_ context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64) (*evm.Inclusion, error) {
 	p.assertAction(id, call)
-	want := p.original
-	if replacement {
-		want = p.cancel
-	}
-	if attempt.Hash != want.Hash || !bytes.Equal(attempt.Raw, want.Raw) || nonce != p.nonce {
-		p.t.Fatalf("wrong retained receipt attempt %s (%x), nonce %d, replacement=%v", attempt.Hash, attempt.Raw, nonce, replacement)
+	if attempt.Hash != p.original.Hash || !bytes.Equal(attempt.Raw, p.original.Raw) || nonce != p.nonce {
+		p.t.Fatalf("wrong retained original receipt attempt %s (%x), nonce %d", attempt.Hash, attempt.Raw, nonce)
 	}
 	p.lookups = append(p.lookups, attempt.Hash)
-	if !replacement && p.originalErr != nil {
+	if p.originalErr != nil {
 		return nil, p.originalErr
 	}
 	if attempt.Hash != p.mined {
 		return nil, nil
 	}
-	return &evm.Inclusion{BlockHash: p.block, BlockNumber: 100, Success: !replacement}, nil
-}
-
-func (p *proofPolicyFixture) ProofCancellation(_ context.Context, id pgtype.UUID, call txmanager.Call) ([]byte, uint64, error) {
-	p.assertAction(id, call)
-	return []byte{5, 6, 7, 8}, 105_000, nil
+	return &evm.Inclusion{BlockHash: p.block, BlockNumber: 100, Success: true}, nil
 }

@@ -294,12 +294,6 @@ func TestAppendEstimateDistinguishesDataSetNotLive(t *testing.T) {
 	if _, err := a.EstimateGasLimit(ctx, auth.Calldata, auth.Value, auth.View); err != ErrSimulationRejected {
 		t.Fatalf("unrecognized revert was not classified as generic rejection: %v", err)
 	}
-
-	stub.reject = rejected("0x5d946944")
-	stub.calldata = AppendCancellationData(*auth.DataSetID)
-	if gas, err := a.AppendCancellation(ctx, *auth.DataSetID); gas == 0 || err != nil {
-		t.Fatalf("reverting cancellation read could not consume the nonce: gas=%d err=%v", gas, err)
-	}
 }
 
 func (s *testChain) GasPrice(context.Context) (*hexutil.Big, error) {
@@ -406,8 +400,9 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if tx.Value().Cmp(fullValue) != 0 {
 		t.Fatalf("signed value = %s; want %s", tx.Value(), fullValue)
 	}
-	cancelData := AppendCancellationData(44)
-	replacement, err := a.SignReplacement(ctx, signed, cancelData, 1600)
+	cancelData := contractevents.PDP.PackGetChallengeFinality()
+	stub.calldata, stub.value = cancelData, new(big.Int)
+	replacement, err := a.SignCancellation(ctx, signed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,17 +410,22 @@ func TestSignedAttemptReceiptRequiresOrderedCanonicalEvidence(t *testing.T) {
 	if err := canceled.UnmarshalBinary(replacement.Raw); err != nil {
 		t.Fatal(err)
 	}
-	if canceled.Nonce() != tx.Nonce() || canceled.Value().Sign() != 0 || !bytes.Equal(canceled.Data(), cancelData) {
+	if canceled.Nonce() != tx.Nonce() || canceled.Value().Sign() != 0 || canceled.Gas() != 1500 || !bytes.Equal(canceled.Data(), cancelData) {
 		t.Fatalf("replacement did not use the original nonce and exact cancellation call")
 	}
 	stub.block.Transactions = []common.Hash{common.HexToHash("0xff"), replacement.Hash}
 	for _, status := range []uint64{types.ReceiptStatusFailed, types.ReceiptStatusSuccessful} {
 		stub.loadReceipt(t, &types.Receipt{TxHash: replacement.Hash, TransactionIndex: 1, Status: status, Logs: []*types.Log{},
 			BlockHash: stub.block.Hash, BlockNumber: new(big.Int).SetUint64(uint64(*stub.block.Number))})
-		got, err := a.Receipt(ctx, replacement, 12, cancelData, uint256.Int{})
+		got, err := a.CancellationReceipt(ctx, replacement, 12)
 		if err != nil || got == nil || got.Success != (status == types.ReceiptStatusSuccessful) || got.DataSetID != nil {
 			t.Fatalf("canonical cancellation status %d: %+v, %v", status, got, err)
 		}
+	}
+	stub.receipt["logs"] = []*types.Log{{Address: cfg.Verifier, Data: []byte{}, Topics: []common.Hash{}, TxHash: replacement.Hash,
+		BlockHash: stub.block.Hash, BlockNumber: uint64(*stub.block.Number), TxIndex: 1}}
+	if got, err := a.CancellationReceipt(ctx, replacement, 12); got != nil || err == nil {
+		t.Fatalf("accepted cancellation with a canonical log: %+v, %v", got, err)
 	}
 	stub.block.Transactions = []common.Hash{signed.Hash}
 	set := common.BigToHash(big.NewInt(44))

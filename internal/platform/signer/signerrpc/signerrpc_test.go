@@ -81,6 +81,8 @@ func TestSignTransaction(t *testing.T) {
 	noDeposit.Value = big.NewInt(0)
 	wrongDeposit.Value = new(big.Int).Add(deposit, big.NewInt(1))
 	wrongListener.Data = addPiecesData(0, other)
+	wrongCancellationTarget := wrongTarget
+	wrongCancellationTarget.Data = contractevents.PDP.PackGetChallengeFinality()
 	legacy := types.NewTx(&types.LegacyTx{
 		GasPrice: dynamic.GasFeeCap, Gas: dynamic.Gas, To: &cfg.Verifier, Data: dynamic.Data,
 	})
@@ -98,6 +100,7 @@ func TestSignTransaction(t *testing.T) {
 		{"nonempty access list", types.NewTx(&withAccessList), chain},
 		{"tip above fee cap", types.NewTx(&excessiveTip), chain},
 		{"unexpected recipient", types.NewTx(&wrongTarget), chain},
+		{"cancellation at unexpected recipient", types.NewTx(&wrongCancellationTarget), chain},
 		{"contract creation", types.NewTx(&creation), chain},
 		{"append with value", types.NewTx(&sendsValue), chain},
 		{"append with listener", types.NewTx(&appendListener), chain},
