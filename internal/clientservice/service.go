@@ -44,9 +44,6 @@ type Config struct {
 	GrantSigner      *staging.Signer
 	GrantTTL         time.Duration
 	MinimumRetention time.Duration
-	// BackendEvidence reads an already available, scoped view. Missing, stale
-	// and incomplete evidence is unknown. The callback must not probe or do RPC.
-	BackendEvidence func() BackendEvidence
 	// HasEnoughEligibleDestinations checks Storage's destination requirement for the verified profile.
 	HasEnoughEligibleDestinations func(context.Context, string) (bool, error)
 }
@@ -60,18 +57,6 @@ type UploadProvider struct {
 	MaxSize      uint64
 	NativeDevnet bool
 	Refresh      func(context.Context, staging.RefreshRequest) (staging.RefreshResult, error)
-}
-
-type EvidenceState string
-
-const (
-	Unknown        EvidenceState = "unknown"
-	Sufficient     EvidenceState = "sufficient"
-	KnownShortfall EvidenceState = "shortfall"
-)
-
-type BackendEvidence struct {
-	Funding, Capacity EvidenceState
 }
 
 type service struct {
