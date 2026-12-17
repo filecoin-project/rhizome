@@ -210,13 +210,8 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission
 		if err := claimNonces(ctx, tx, admissionID, a); err != nil {
 			return err
 		}
-		var precondition *txmanager.AppendPrecondition
-		if a.AppendCreation != nil {
-			precondition = &txmanager.AppendPrecondition{Creation: *a.AppendCreation, ClientDatasetID: a.ClientDatasetID,
-				Payer: common.HexToAddress(a.AddNonce.Payer), Payee: common.HexToAddress(a.Payee)}
-		}
 		return s.transactions.EnqueueClient(ctx, tx, admissionID, datasetRef,
-			a.Call, a.FWSS, int32(n), a.DatasetID, precondition)
+			a.Call, a.FWSS, int32(n), a.DatasetID, a.AppendCreation)
 	})
 	if errors.Is(err, ErrConflict) {
 		// Resolve exact replay first; it does not depend on the current publication.

@@ -12,8 +12,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const boundAdmissionClient = `-- name: BoundAdmissionClient :one
-SELECT a.client FROM client_admissions a
+const boundAdmissionRoute = `-- name: BoundAdmissionRoute :one
+SELECT a.client, d.payer, d.payee FROM client_admissions a
+JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
 JOIN chain_networks n ON n.chain_id = a.chain_id
 WHERE a.id = $1
   AND a.chain_id = $2::bigint AND n.fwss = $3::text
@@ -21,7 +22,7 @@ WHERE a.id = $1
   AND (a.create_nonce IS NULL) = $5::boolean
 `
 
-type BoundAdmissionClientParams struct {
+type BoundAdmissionRouteParams struct {
 	ID       pgtype.UUID
 	ChainID  int64
 	Fwss     string
@@ -29,17 +30,23 @@ type BoundAdmissionClientParams struct {
 	IsAppend bool
 }
 
-func (q *Queries) BoundAdmissionClient(ctx context.Context, arg BoundAdmissionClientParams) (string, error) {
-	row := q.db.QueryRow(ctx, boundAdmissionClient,
+type BoundAdmissionRouteRow struct {
+	Client string
+	Payer  string
+	Payee  string
+}
+
+func (q *Queries) BoundAdmissionRoute(ctx context.Context, arg BoundAdmissionRouteParams) (BoundAdmissionRouteRow, error) {
+	row := q.db.QueryRow(ctx, boundAdmissionRoute,
 		arg.ID,
 		arg.ChainID,
 		arg.Fwss,
 		arg.WakeKey,
 		arg.IsAppend,
 	)
-	var client string
-	err := row.Scan(&client)
-	return client, err
+	var i BoundAdmissionRouteRow
+	err := row.Scan(&i.Client, &i.Payer, &i.Payee)
+	return i, err
 }
 
 const claimFWSS = `-- name: ClaimFWSS :execrows
