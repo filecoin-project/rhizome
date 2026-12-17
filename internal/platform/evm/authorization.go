@@ -75,26 +75,22 @@ func (req Request) ExtractAddNonce() (uint256.Int, error) {
 
 // VerifyAuthorizationAgainstChain checks an EOA-backed request against a pinned
 // chain view and resolves the inputs needed for preflight. It neither simulates
-// nor submits the call. For append, lookup supplies the managed creation
-// applicable to the pinned view and client-chosen ID resolved on chain.
+// nor submits the call. Combined requests are authenticated before chain I/O.
+// For append, lookup supplies the managed creation applicable to the pinned
+// view and client-chosen ID resolved on chain.
 func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Request, lookup CreationLookup) (Authorization, error) {
-	if req.DataSetID != nil && (*req.DataSetID == 0 || lookup == nil) {
-		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
-	}
-	view, err := a.latestView(ctx)
-	if err != nil {
-		return Authorization{}, err
-	}
-	var clientID *uint256.Int
-	if req.DataSetID != nil {
-		id, err := a.readAppendDataset(ctx, view, *req.DataSetID, req.Payer)
+	var auth Authorization
+	var err error
+	if req.DataSetID == nil {
+		auth, err = a.VerifySignedRequest(req, nil)
 		if err != nil {
 			return Authorization{}, err
 		}
-		clientID = &id
+	} else if *req.DataSetID == 0 || lookup == nil {
+		return Authorization{}, fmt.Errorf("%w: invalid append dataset ID", ErrInvalidRequest)
 	}
 
-	auth, err := a.VerifySignedRequest(req, clientID)
+	view, err := a.latestView(ctx)
 	if err != nil {
 		return Authorization{}, err
 	}
@@ -110,7 +106,15 @@ func (a *Adapter) VerifyAuthorizationAgainstChain(ctx context.Context, req Reque
 		}
 		auth.Value = value
 	} else {
-		creation, profile, err := a.resolveAppendCreation(ctx, view, *req.DataSetID, req.Payer, *clientID, lookup)
+		clientID, err := a.readAppendDataset(ctx, view, *req.DataSetID, req.Payer)
+		if err != nil {
+			return Authorization{}, err
+		}
+		auth, err = a.VerifySignedRequest(req, &clientID)
+		if err != nil {
+			return Authorization{}, err
+		}
+		creation, profile, err := a.resolveAppendCreation(ctx, view, *req.DataSetID, req.Payer, clientID, lookup)
 		if err != nil {
 			return Authorization{}, err
 		}
