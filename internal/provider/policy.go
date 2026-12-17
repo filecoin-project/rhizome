@@ -16,11 +16,10 @@ type Configured struct {
 // in configuration order and finish before the policy is used concurrently.
 // Its zero value represents an empty configuration.
 type Policy struct {
-	configuredReplicaCount int
-	replicaEligible        map[ID]struct{}
-	uploadCandidates       []ID
-	hasEndorsedUpload      bool
-	sequence               atomic.Uint64
+	replicaEligible   map[ID]struct{}
+	uploadCandidates  []ID
+	hasEndorsedUpload bool
+	sequence          atomic.Uint64
 }
 
 // AddConfigured records a provider and returns whether it can be considered
@@ -32,7 +31,6 @@ func (p *Policy) AddConfigured(c Configured) (replicaEligible bool) {
 			p.replicaEligible = make(map[ID]struct{})
 		}
 		p.replicaEligible[c.ID] = struct{}{}
-		p.configuredReplicaCount++
 	}
 	if !c.HasCreationEndpoint {
 		return replicaEligible
@@ -49,10 +47,6 @@ func (p *Policy) AddConfigured(c Configured) (replicaEligible bool) {
 	}
 	return replicaEligible
 }
-
-// ConfiguredReplicaCount is an upper bound, not an observation of usable
-// replicas, funding, or provider health.
-func (p *Policy) ConfiguredReplicaCount() int { return p.configuredReplicaCount }
 
 // EligibleReplica reports configured eligibility for new replicas, not health
 // or capacity. Existing work remains valid when eligibility changes.

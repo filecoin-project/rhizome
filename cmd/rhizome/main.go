@@ -172,7 +172,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
-	clientCfg.EligibleDestinations = protection.EligibleDestinations
+	clientCfg.HasEnoughEligibleDestinations = protection.HasEnoughEligibleDestinations
 	for _, client := range cfg.clients {
 		clientSigner := signer.Bind(signerScope(client))
 		chain, err := evm.Dial(startup, client.rpcURL, client.chain, clientSigner)
