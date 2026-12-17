@@ -27,7 +27,6 @@ type backendWork struct {
 	dataset, profile, payee                   string
 	statusHash                                string
 	keys                                      [][]byte
-	prepared                                  []byte
 	issued, abandoned                         bool
 	targetApplies, confirmed, statusDisagrees bool
 	firstID                                   uint64
@@ -41,7 +40,7 @@ func (s *Store) readBackendWork(ctx context.Context, id string) (backendWork, er
 	if err != nil {
 		return work, err
 	}
-	work.dataset, work.statusHash, work.prepared = row.Dataset, row.StatusHash, row.Prepared
+	work.dataset, work.statusHash = row.Dataset, row.StatusHash
 	work.issued, work.abandoned, work.targetApplies = row.Issued, row.Abandoned, row.TargetApplies
 	work.profile, work.payee = row.RequiredProfile, row.Payee
 	work.checkedAt, work.planUntil, work.trackUntil = row.CheckedAt.Time, row.PlanUntil.Time, row.TrackUntil.Time
@@ -107,7 +106,7 @@ func (w *Worker) advanceBackend(ctx context.Context, c ioClaim) error {
 		return w.submitBackend(ctx, c, work, ops)
 	}
 
-	observed, err := ops.Observe(ctx, work.prepared, work.statusHash)
+	observed, err := ops.Observe(ctx, work.intent.Creation.DataSetID, len(work.keys), work.statusHash)
 	if err != nil {
 		return err
 	}
@@ -282,14 +281,14 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 		}
 		work.intent.PieceCIDs[j] = piece.String()
 	}
-	request, err := ops.Prepare(ctx, work.intent)
+	body, err := ops.Prepare(ctx, work.intent)
 	if errors.Is(err, ErrDatasetCreationLost) {
 		return w.publishDatasetLoss(ctx, c, work)
 	}
 	if err != nil {
 		return err
 	}
-	assert.That(ctx, len(request) > 0, "successful backend preparation returns an exact request", "batch_id", c.id)
+	assert.That(ctx, len(body) > 0, "successful backend preparation returns a signed body", "batch_id", c.id)
 	var canSubmit bool
 	if err := w.store.begin(ctx, func(tx pgx.Tx) error {
 		var err error
@@ -297,14 +296,14 @@ func (w *Worker) submitBackend(ctx context.Context, c ioClaim, work backendWork,
 		if err != nil || !canSubmit {
 			return err
 		}
-		if err := storagesql.New(tx).MarkBackendIssued(ctx, storagesql.MarkBackendIssuedParams{ID: c.id, Prepared: request}); err != nil {
+		if err := storagesql.New(tx).MarkBackendIssued(ctx, storagesql.MarkBackendIssuedParams{ID: c.id, SignedBody: body}); err != nil {
 			return err
 		}
 		return fenceIO(ctx, tx, c)
 	}); err != nil || !canSubmit {
 		return err
 	}
-	hash, err := ops.Submit(ctx, request)
+	hash, err := ops.Submit(ctx, work.intent.Creation.DataSetID, body)
 	if err != nil {
 		return err
 	}

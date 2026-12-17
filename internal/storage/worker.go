@@ -34,16 +34,16 @@ const (
 // Operations executes exact provider effects and observes their attributed
 // outcomes. Pull and Refresh may replay the same stable identity and exact
 // request. Prepare verifies the destination and signs without issuing; on
-// success it returns a nonempty exact request. Submit sends that persisted
-// request unchanged at most once and on success returns a valid status hash.
-// Observe uses the saved provider status handle, not the chain. Unknown does
-// not prove loss.
+// success it returns a nonempty signed body. Submit sends that persisted body
+// unchanged to the frozen dataset at most once and returns a valid status hash
+// on success. Observe correlates the saved handle to the frozen dataset and
+// entry count, without reading the signed body or the chain.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
 	Refresh(context.Context, RefreshRequest) (RefreshResult, error)
 	Prepare(context.Context, Intent) ([]byte, error)
-	Submit(ctx context.Context, request []byte) (string, error)
-	Observe(ctx context.Context, request []byte, originalHash string) (Observation, error)
+	Submit(ctx context.Context, datasetID uint64, body []byte) (string, error)
+	Observe(ctx context.Context, datasetID uint64, pieceCount int, originalHash string) (Observation, error)
 }
 
 type Provider struct {

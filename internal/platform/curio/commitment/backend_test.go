@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base32"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -116,21 +115,20 @@ func TestAppendUsesFinalizedRegisteredCreation(t *testing.T) {
 	chain.mu.Lock()
 	chain.head, chain.orphan, chain.missing, chain.clientID, chain.listenerErr = createHeight+2, 0, 0, registrationClientID, nil
 	chain.mu.Unlock()
-	appendOp, err := client.PrepareAdd(ctx, created, addNonce, ordered)
+	body, err := client.PrepareAdd(ctx, created, addNonce, ordered)
 	must(t, err)
 	if signer.add.Payer != cfg.Payer || (*big.Int)(signer.add.DataSetID).Cmp(uintBig(dataset)) != 0 ||
 		(*big.Int)(signer.add.ClientDataSetID).Cmp(registrationClientID.Big()) != 0 || (*big.Int)(signer.add.Nonce).Cmp(uintBig(addNonce)) != 0 ||
 		len(signer.add.PieceData) != 2 || !bytes.Equal(signer.add.PieceData[0], rawA) || !bytes.Equal(signer.add.PieceData[1], rawB) {
 		t.Fatalf("wrong typed append intent: %+v", signer.add)
 	}
-	serialized, err := json.Marshal(appendOp)
+	extra, err := contractevents.FWSSAdd.Pack(uintBig(addNonce), [][]string(nil), [][]string(nil), fixtureSignature())
 	must(t, err)
-	var frozen Operation
-	must(t, json.Unmarshal(serialized, &frozen))
+	wantBody := fmt.Sprintf(`{"pieces":[{"pieceCid":%q,"subPieces":[{"subPieceCid":%q}]},{"pieceCid":%q,"subPieces":[{"subPieceCid":%q}]}],"extraData":%q}`, pieceA, pieceA, pieceB, pieceB, hexutil.Encode(extra))
 	httpOnly := &Client{base: client.base, http: client.http}
-	hash, err := httpOnly.Submit(ctx, frozen)
+	hash, err := httpOnly.Submit(ctx, dataset, body)
 	must(t, err)
-	if p := <-posts; hash != addOriginal || p.path != "/pdp/data-sets/42/pieces" || !bytes.Equal(p.body, appendOp.Body) {
+	if p := <-posts; hash != addOriginal || p.path != "/pdp/data-sets/42/pieces" || string(p.body) != wantBody {
 		t.Fatalf("wrong append status key or submitted wire intent: %s %s %s", hash, p.path, p.body)
 	}
 }
@@ -141,7 +139,6 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 	terminal := fmt.Sprintf(`{"txHash":%q,"txStatus":"failed","dataSetId":42,"pieceCount":2,"addMessageOk":false,"piecesAdded":false}`, original.Hex())
 	revert := fmt.Sprintf(`{"txHash":%q,"confirmedTxHash":%q,"txStatus":"confirmed","dataSetId":42,"pieceCount":2,"addMessageOk":false,"piecesAdded":false}`, original.Hex(), replacement.Hex())
 	stale := fmt.Sprintf(`{"txHash":%q,"confirmedTxHash":%q,"dataSetId":42,"pieceCount":2,"addMessageOk":true,"piecesAdded":true,`, original.Hex(), replacement.Hex())
-	op := Operation{DataSetID: 42, PieceCount: 2, Body: []byte("{}")}
 	assigned := Observation{TxHash: replacement}
 
 	for _, tc := range []struct {
@@ -197,7 +194,7 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 				httpClient.Timeout = 50 * time.Millisecond
 			}
 			client := &Client{base: provider.URL, http: httpClient}
-			got, err := client.Observe(t.Context(), op, original)
+			got, err := client.Observe(t.Context(), 42, 2, original)
 			if tc.timeout && !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("observation error = %v, want deadline exceeded", err)
 			}
@@ -210,7 +207,7 @@ func TestAddStatusCorrelatesOriginalTargetAndOrderedAssignments(t *testing.T) {
 
 func TestSubmitRequiresCreatedLocationForExactStatusRoute(t *testing.T) {
 	hash := common.HexToHash("0xc42")
-	op := Operation{DataSetID: 42, PieceCount: 1, Body: []byte("{}")}
+	location := "/pdp/data-sets/42/pieces/added/"
 	for _, tc := range []struct {
 		name      string
 		status    int
@@ -218,8 +215,8 @@ func TestSubmitRequiresCreatedLocationForExactStatusRoute(t *testing.T) {
 	}{
 		{name: "missing", status: http.StatusCreated},
 		{name: "wrong route", status: http.StatusCreated, locations: []string{"/pdp/data-sets/41/pieces/added/" + hash.Hex()}},
-		{name: "ambiguous", status: http.StatusCreated, locations: []string{op.statusPath(hash), op.statusPath(common.HexToHash("0xd"))}},
-		{name: "wrong HTTP status", status: http.StatusOK, locations: []string{op.statusPath(hash)}},
+		{name: "ambiguous", status: http.StatusCreated, locations: []string{location + hash.Hex(), location + common.HexToHash("0xd").Hex()}},
+		{name: "wrong HTTP status", status: http.StatusOK, locations: []string{location + hash.Hex()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -235,7 +232,7 @@ func TestSubmitRequiresCreatedLocationForExactStatusRoute(t *testing.T) {
 			}))
 			t.Cleanup(provider.Close)
 			c := &Client{base: provider.URL, http: provider.Client()}
-			if got, err := c.Submit(t.Context(), op); got != (common.Hash{}) || err == nil || posts.Load() != 1 {
+			if got, err := c.Submit(t.Context(), 42, []byte("{}")); got != (common.Hash{}) || err == nil || posts.Load() != 1 {
 				t.Fatalf("submission = %s, %v (%d requests)", got, err, posts.Load())
 			}
 		})

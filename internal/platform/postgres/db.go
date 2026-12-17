@@ -23,7 +23,7 @@ var storageSchema string
 //go:embed networks.sql
 var networkSchema string
 
-const schemaVersion = 23
+const schemaVersion = 24
 
 var errNotInstalled = errors.New("database schema is not installed")
 

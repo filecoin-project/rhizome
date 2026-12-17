@@ -73,14 +73,6 @@ func (cfg Config) validBinding() bool {
 // Close releases only the Curio HTTP transport.
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 
-// Operation freezes the exact AddPieces request and its expected status
-// identity. Persist it before allowing the request to escape.
-type Operation struct {
-	DataSetID  uint64
-	PieceCount int
-	Body       []byte
-}
-
 // Inclusion describes a registered dataset creation.
 type Inclusion struct {
 	TxHash, BlockHash      common.Hash
@@ -106,15 +98,16 @@ var ErrDatasetNotReady = errors.New("backend dataset creation is not confirmed, 
 // creation was orphaned or the dataset no longer exists on chain.
 var ErrDatasetCreationLost = errors.New("registered backend dataset creation is no longer applicable")
 
-func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint64, pieceCIDs []string) (Operation, error) {
+// PrepareAdd signs and encodes the exact body to persist before issuing AddPieces.
+func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint64, pieceCIDs []string) ([]byte, error) {
 	if !dataset.isRegisteredCreation() {
-		return Operation{}, ErrDatasetNotReady
+		return nil, ErrDatasetNotReady
 	}
 	if nonce == 0 || uint256.FromUint64(nonce) == dataset.ClientDataSetID || len(pieceCIDs) == 0 || len(pieceCIDs) > maxCalldata/128 {
-		return Operation{}, errors.New("backend append needs a distinct nonzero nonce and a bounded, nonempty piece list")
+		return nil, errors.New("backend append needs a distinct nonzero nonce and a bounded, nonempty piece list")
 	}
 	if err := c.checkCreation(ctx, dataset); err != nil {
-		return Operation{}, err
+		return nil, err
 	}
 	pieces := make([]pdphttp.Piece, len(pieceCIDs))
 	cids := make([]contractevents.CidsCid, len(pieceCIDs))
@@ -123,11 +116,11 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 	for i, text := range pieceCIDs {
 		piece, err := piececid.ParseText(text)
 		if err != nil {
-			return Operation{}, fmt.Errorf("backend piece %d: %w", i, err)
+			return nil, fmt.Errorf("backend piece %d: %w", i, err)
 		}
 		root := piece.Root()
 		if _, exists := roots[root]; exists {
-			return Operation{}, errors.New("Curio add does not accept duplicate subpiece commitments in a batch")
+			return nil, errors.New("Curio add does not accept duplicate subpiece commitments in a batch")
 		}
 		roots[root] = struct{}{}
 		pieces[i] = pdphttp.Piece{PieceCID: text, SubPieces: []pdphttp.SubPiece{{SubPieceCID: text}}}
@@ -142,19 +135,15 @@ func (c *Client) PrepareAdd(ctx context.Context, dataset *Inclusion, nonce uint6
 		PieceData:       pieceData,
 	})
 	if err != nil {
-		return Operation{}, fmt.Errorf("sign backend add authorization: %w", err)
+		return nil, fmt.Errorf("sign backend add authorization: %w", err)
 	}
 	extra, err := contractevents.FWSSAdd.Pack(nonceBig, [][]string(nil), [][]string(nil), sig)
 	assert.That(ctx, err == nil, "FWSS backend add authorization must pack with the checked-in ABI", "dataset_id", dataset.DataSetID, "piece_count", len(pieceCIDs))
 	calldata := contractevents.PDP.PackAddPieces(uintBig(dataset.DataSetID), common.Address{}, cids, extra)
 	if len(calldata) > maxCalldata {
-		return Operation{}, errors.New("backend add exceeds the Filecoin message limit")
+		return nil, errors.New("backend add exceeds the Filecoin message limit")
 	}
-	body, err := json.Marshal(pdphttp.AddRequest{Pieces: pieces, ExtraData: hexutil.Encode(extra)})
-	if err != nil {
-		return Operation{}, err
-	}
-	return Operation{DataSetID: dataset.DataSetID, PieceCount: len(pieceCIDs), Body: body}, nil
+	return json.Marshal(pdphttp.AddRequest{Pieces: pieces, ExtraData: hexutil.Encode(extra)})
 }
 
 func uintBig(n uint64) *big.Int { return new(big.Int).SetUint64(n) }
