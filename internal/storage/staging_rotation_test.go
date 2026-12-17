@@ -32,9 +32,9 @@ func TestPostgresCommittedPullRouteRotation(t *testing.T) {
 			destination := &protectionSP{id: "B", pulls: make(map[string]PullRequest)}
 			worker := func(store *Store, base string) *Worker {
 				t.Helper()
-				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit, Providers: []Provider{
-					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
-					{ID: "B", Payee: testProviderPayee("B"), RetrievalURL: "https://b.test/piece", Operations: destination},
+				w, err := NewWorker(store, Config{Binding: f.first.binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp, ReplicaEligible: true},
+					{ID: "B", Payee: testProviderPayee("B"), RetrievalURL: "https://b.test/piece", Operations: destination, ReplicaEligible: true},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -124,9 +124,9 @@ func TestPostgresCommittedPullFailureDoesNotStrandProtection(t *testing.T) {
 			destination := &routeRecoverySP{protectionSP: protectionSP{id: "B", dataset: 22}}
 			worker := func(store *Store, base string) *Worker {
 				t.Helper()
-				w, err := NewWorker(store, Config{Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit, Providers: []Provider{
-					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp},
-					{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
+				w, err := NewWorker(store, Config{Binding: f.first.binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+					{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: base, Operations: f.sp, ReplicaEligible: true},
+					{ID: "B", Payee: testProviderPayee("B"), Operations: destination, ReplicaEligible: true},
 				}})
 				if err != nil {
 					t.Fatal(err)

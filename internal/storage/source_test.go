@@ -61,7 +61,7 @@ func TestPostgresWitnessSourcesRankCurrentDistinctRoutes(t *testing.T) {
 	for _, source := range sources {
 		providers[source.ProviderID] = Provider{ID: source.ProviderID}
 	}
-	reader := &Worker{store: second, bindings: projectProviderSQLBindings(providers, testAssessment())}
+	reader := &Worker{store: second, bindings: projectProviderSQLBindings(providers)}
 	got, err := reader.WitnessSources(ctx, text)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("witness routes = %v, %v; want %v", got, err, want)
@@ -204,10 +204,10 @@ func TestPostgresRestrictedStageCannotSatisfyPublicDemand(t *testing.T) {
 	f.exec(`UPDATE storage_staged_sources SET access_mode = 'restricted', access_scope = 'tenant-a'`)
 	registerTestDataset(t, f.ctx, f.first.store, "B", 22)
 	w, err := NewWorker(f.second.store, Config{
-		Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit,
+		Binding: f.first.binding, AuditBatch: matchBatchAudit,
 		Providers: []Provider{
-			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
-			{ID: "B", Payee: testProviderPayee("B"), Operations: new(protectionSP)},
+			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp, ReplicaEligible: true},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: new(protectionSP), ReplicaEligible: true},
 		},
 	})
 	if err != nil {
@@ -233,10 +233,10 @@ func TestPostgresStagedSourceLossVetoesFirstPullIssue(t *testing.T) {
 		return PullResult{DefinitiveFailure: true}, nil
 	}}
 	w, err := NewWorker(f.second.store, Config{
-		Binding: f.first.binding, Assessment: testAssessment("A", "B"), AuditBatch: matchBatchAudit,
+		Binding: f.first.binding, AuditBatch: matchBatchAudit,
 		Providers: []Provider{
-			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
-			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
+			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp, ReplicaEligible: true},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: destination, ReplicaEligible: true},
 		},
 	})
 	if err != nil {
@@ -328,9 +328,8 @@ func TestPostgresRefreshUnknownAndLateLossPreserveCurrentSource(t *testing.T) {
 	}}
 	cfg := Config{
 		Binding:    binding,
-		Assessment: testAssessment("A"),
 		AuditBatch: matchBatchAudit,
-		Providers:  []Provider{{ID: "A", Payee: testProviderPayee("A"), Operations: operations}},
+		Providers:  []Provider{{ID: "A", Payee: testProviderPayee("A"), Operations: operations, ReplicaEligible: true}},
 	}
 	worker, err := NewWorker(first, cfg)
 	if err != nil {

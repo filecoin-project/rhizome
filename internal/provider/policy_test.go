@@ -24,12 +24,6 @@ func TestConfiguredProviderEligibility(t *testing.T) {
 			if got := policy.AddConfigured(tc.provider); got != tc.replica {
 				t.Fatalf("eligible for new replicas = %t, want %t", got, tc.replica)
 			}
-			if got := policy.EligibleReplica(tc.provider.ID); got != tc.replica {
-				t.Fatalf("EligibleReplica(%q) = %t, want %t", tc.provider.ID, got, tc.replica)
-			}
-			if policy.EligibleReplica("unknown") {
-				t.Fatal("unknown provider eligible for replicas")
-			}
 			id, ok := policy.SelectUpload()
 			if ok != tc.upload || ok && id != tc.provider.ID {
 				t.Fatalf("SelectUpload() = %q, %t, want eligibility %t", id, ok, tc.upload)
@@ -64,9 +58,6 @@ func TestUploadSelectionAfterLossOfEndorsement(t *testing.T) {
 	var after Policy
 	for _, c := range []Configured{previous, withoutEndpoint, fallback} {
 		after.AddConfigured(c)
-	}
-	if !after.EligibleReplica(previous.ID) {
-		t.Fatal("loss of endorsement made a still-approved provider ineligible for replicas")
 	}
 	requireUploadSequence(t, &after, fallback.ID, fallback.ID)
 

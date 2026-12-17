@@ -16,7 +16,6 @@ type Configured struct {
 // in configuration order and finish before the policy is used concurrently.
 // Its zero value represents an empty configuration.
 type Policy struct {
-	replicaEligible   map[ID]struct{}
 	uploadCandidates  []ID
 	hasEndorsedUpload bool
 	sequence          atomic.Uint64
@@ -24,14 +23,8 @@ type Policy struct {
 
 // AddConfigured records a provider and returns whether it can be considered
 // for new replicas. Ineligibility does not invalidate existing work.
-func (p *Policy) AddConfigured(c Configured) (replicaEligible bool) {
-	replicaEligible = c.Approved || c.Endorsed
-	if replicaEligible {
-		if p.replicaEligible == nil {
-			p.replicaEligible = make(map[ID]struct{})
-		}
-		p.replicaEligible[c.ID] = struct{}{}
-	}
+func (p *Policy) AddConfigured(c Configured) bool {
+	replicaEligible := c.Approved || c.Endorsed
 	if !c.HasCreationEndpoint {
 		return replicaEligible
 	}
@@ -46,13 +39,6 @@ func (p *Policy) AddConfigured(c Configured) (replicaEligible bool) {
 		p.uploadCandidates = append(p.uploadCandidates, c.ID)
 	}
 	return replicaEligible
-}
-
-// EligibleReplica reports configured eligibility for new replicas, not health
-// or capacity. Existing work remains valid when eligibility changes.
-func (p *Policy) EligibleReplica(id ID) bool {
-	_, ok := p.replicaEligible[id]
-	return ok
 }
 
 // SelectUpload selects the next candidate from the highest eligible tier.

@@ -45,12 +45,11 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		return id
 	}
 	providers := map[string]Provider{
-		"A": {ID: "A", Payee: address("5")},
-		"B": {ID: "B", Payee: address("6")},
-		"C": {ID: "C", Payee: address("7")},
+		"A": {ID: "A", Payee: address("5"), ReplicaEligible: true},
+		"B": {ID: "B", Payee: address("6"), ReplicaEligible: true},
+		"C": {ID: "C", Payee: address("7"), ReplicaEligible: true},
 	}
-	assessment := testAssessment("A", "B", "C")
-	reader := &Worker{store: other, bindings: projectProviderSQLBindings(providers, assessment)}
+	reader := &Worker{store: other, bindings: projectProviderSQLBindings(providers)}
 	requireCapacity := func(w *Worker, profile string, want bool) {
 		t.Helper()
 		got, err := w.HasEnoughEligibleDestinations(ctx, profile)
@@ -95,9 +94,9 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	requireCapacity(reader, "different-profile", false)
 	mismatched := &Worker{store: other, bindings: projectProviderSQLBindings(map[string]Provider{
 		"A": providers["A"],
-		"B": {ID: "B", Payee: providers["C"].Payee},
-		"C": {ID: "C", Payee: providers["B"].Payee},
-	}, assessment)}
+		"B": {ID: "B", Payee: providers["C"].Payee, ReplicaEligible: true},
+		"C": {ID: "C", Payee: providers["B"].Payee, ReplicaEligible: true},
+	})}
 	requireCapacity(mismatched, r.Profile, false)
 
 	canceled, cancel := context.WithCancel(ctx)
@@ -158,10 +157,10 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 
 func TestConfiguredDestinationShortfallDoesNotNeedDatabase(t *testing.T) {
 	w := &Worker{bindings: projectProviderSQLBindings(map[string]Provider{
-		"A": {ID: "A"},
-		"B": {ID: "B"},
+		"A": {ID: "A", ReplicaEligible: true},
+		"B": {ID: "B", ReplicaEligible: true},
 		"C": {ID: "C"},
-	}, testAssessment("A", "A", "B"))}
+	})}
 	if enough, err := w.HasEnoughEligibleDestinations(context.Background(), placementprofile.Standard); err != nil || enough {
 		t.Fatalf("two eligible providers among three configured = %t, %v; want known shortfall", enough, err)
 	}

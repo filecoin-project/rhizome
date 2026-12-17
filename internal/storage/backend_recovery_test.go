@@ -72,8 +72,8 @@ func newBackendTest(t *testing.T) *backendTest {
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	sp := &backendTestSP{protectionSP: protectionSP{id: "A", dataset: math.MaxUint64}}
-	cfg := Config{Binding: binding, Assessment: testAssessment("A"), AuditBatch: matchBatchAudit, Providers: []Provider{
-		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp},
+	cfg := Config{Binding: binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp, ReplicaEligible: true},
 	}}
 	first, err := NewWorker(New(pools[0]), cfg)
 	if err != nil {

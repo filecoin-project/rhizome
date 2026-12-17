@@ -17,7 +17,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
-	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -127,14 +126,6 @@ func testPiece(t *testing.T, root byte) string {
 	return piece.String()
 }
 
-func testAssessment(ids ...string) *provider.Policy {
-	policy := new(provider.Policy)
-	for _, id := range ids {
-		policy.AddConfigured(provider.Configured{ID: provider.ID(id), Approved: true})
-	}
-	return policy
-}
-
 func installTestDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, binding Binding) {
 	t.Helper()
 	testdb.Deployments(t, ctx, pool, chainevidence.Deployment{
@@ -242,10 +233,10 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	registerTestDataset(t, ctx, left, "A", a.dataset)
 	bDataset := registerTestDataset(t, ctx, left, "B", b.dataset)
 	registerTestDataset(t, ctx, left, "C", c.dataset)
-	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), AuditBatch: matchBatchAudit, Providers: []Provider{
-		{ID: "A", Payee: testProviderPayee("A"), Operations: a, RetrievalURL: "https://a.test/piece"},
-		{ID: "B", Payee: testProviderPayee("B"), Operations: b, RetrievalURL: "https://b.test/piece"},
-		{ID: "C", Payee: testProviderPayee("C"), Operations: c, RetrievalURL: "https://c.test/piece"},
+	cfg := Config{Binding: binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+		{ID: "A", Payee: testProviderPayee("A"), Operations: a, RetrievalURL: "https://a.test/piece", ReplicaEligible: true},
+		{ID: "B", Payee: testProviderPayee("B"), Operations: b, RetrievalURL: "https://b.test/piece", ReplicaEligible: true},
+		{ID: "C", Payee: testProviderPayee("C"), Operations: c, RetrievalURL: "https://c.test/piece", ReplicaEligible: true},
 	}}
 	w, err := NewWorker(left, cfg)
 	if err != nil {
@@ -472,8 +463,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	// lost, D can repair directly from a remaining committed copy.
 	d := &protectionSP{id: "D", dataset: 24, pulls: make(map[string]PullRequest)}
 	registerTestDataset(t, ctx, right, "D", d.dataset)
-	cfg.Assessment = testAssessment("A", "B", "C", "D")
-	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Payee: testProviderPayee("D"), Operations: d, RetrievalURL: "https://d.test/piece"})
+	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Payee: testProviderPayee("D"), Operations: d, RetrievalURL: "https://d.test/piece", ReplicaEligible: true})
 	future, err := NewWorker(right, cfg)
 	if err != nil {
 		t.Fatal(err)

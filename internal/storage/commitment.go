@@ -257,7 +257,7 @@ func (w *Worker) issueContext(ctx context.Context, tx pgx.Tx, c ioClaim, work ba
 	if state.Closed {
 		return false, errLostClaim
 	}
-	if !target.AcceptsAdditions || !w.isEligible(work.intent.ProviderID) {
+	if !target.AcceptsAdditions || !w.providers[work.intent.ProviderID].ReplicaEligible {
 		return false, abandonBackend(ctx, tx, c, work, backendUnavailable)
 	}
 	if state.Expired {
