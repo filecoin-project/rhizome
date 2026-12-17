@@ -79,16 +79,105 @@ func (q *Queries) InsertRegistration(ctx context.Context, arg InsertRegistration
 	return err
 }
 
-const markRegistrationLost = `-- name: MarkRegistrationLost :execrows
+const lockLossBatches = `-- name: LockLossBatches :many
+SELECT id::text FROM storage_batches
+WHERE dataset_id = $1::text::uuid
+    AND (id = nullif($2::text, '')::uuid OR (issued_at IS NULL AND abandoned_at IS NULL))
+ORDER BY storage_batches.id FOR UPDATE
+`
+
+type LockLossBatchesParams struct {
+	DatasetID string
+	Reporter  string
+}
+
+func (q *Queries) LockLossBatches(ctx context.Context, arg LockLossBatchesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockLossBatches, arg.DatasetID, arg.Reporter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockLossIO = `-- name: LockLossIO :exec
+SELECT id FROM storage_io WHERE id IN (SELECT unnest($1::text[])::uuid)
+ORDER BY id FOR UPDATE
+`
+
+func (q *Queries) LockLossIO(ctx context.Context, batchIds []string) error {
+	_, err := q.db.Exec(ctx, lockLossIO, batchIds)
+	return err
+}
+
+const lockLossProtection = `-- name: LockLossProtection :many
+SELECT locked.batch_id::text AS batch_id FROM (
+    SELECT b.id AS batch_id
+    FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+    JOIN storage_batch_entries e ON e.batch_id = b.id
+    JOIN piece_work p ON (p.piece_cid, p.required_profile) = (e.piece_cid, d.profile)
+    WHERE b.dataset_id = $1::text::uuid
+        AND (b.id = nullif($2::text, '')::uuid OR (b.issued_at IS NULL AND b.abandoned_at IS NULL))
+    ORDER BY p.piece_cid, p.required_profile FOR UPDATE OF p
+) locked GROUP BY locked.batch_id ORDER BY locked.batch_id
+`
+
+type LockLossProtectionParams struct {
+	DatasetID string
+	Reporter  string
+}
+
+// Only the reporter and unissued batches are mutated. Other placements stop
+// counting through the registration and retain their own reconciliation work.
+func (q *Queries) LockLossProtection(ctx context.Context, arg LockLossProtectionParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockLossProtection, arg.DatasetID, arg.Reporter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var batch_id string
+		if err := rows.Scan(&batch_id); err != nil {
+			return nil, err
+		}
+		items = append(items, batch_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockRegistration = `-- name: LockRegistration :one
+SELECT id::text FROM storage_datasets WHERE id = $1::text::uuid FOR UPDATE
+`
+
+func (q *Queries) LockRegistration(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, lockRegistration, id)
+	var id_2 string
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const markRegistrationLost = `-- name: MarkRegistrationLost :exec
 UPDATE storage_datasets SET eligible = false, lost_at = coalesce(lost_at, clock_timestamp()) WHERE id = $1::text::uuid
 `
 
-func (q *Queries) MarkRegistrationLost(ctx context.Context, id string) (int64, error) {
-	result, err := q.db.Exec(ctx, markRegistrationLost, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) MarkRegistrationLost(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, markRegistrationLost, id)
+	return err
 }
 
 const registrationID = `-- name: RegistrationID :one

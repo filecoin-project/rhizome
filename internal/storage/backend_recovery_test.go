@@ -296,6 +296,233 @@ func TestPostgresBackendTakeoverFencesPossiblyIssuedPOST(t *testing.T) {
 	}
 }
 
+func (f *backendTest) holdPlanningKey(piece string) pgx.Tx {
+	f.t.Helper()
+	tx, err := f.second.store.pool.Begin(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = tx.Rollback(f.ctx) })
+	keys, err := protectionKeys([]string{piece})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := lockProtection(f.ctx, tx, keys, placementprofile.Standard); err != nil {
+		f.t.Fatal(err)
+	}
+	return tx
+}
+
+func (f *backendTest) waitForLossLock(tx pgx.Tx, done <-chan error) {
+	f.t.Helper()
+	wait, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	pid := int32(tx.Conn().PgConn().PID())
+	for {
+		var blocked bool
+		err := f.second.store.pool.QueryRow(wait, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND $1::integer = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+		select {
+		case err := <-done:
+			f.t.Fatalf("loss publication did not wait for the planning key: %v", err)
+		case <-ticker.C:
+		case <-wait.Done():
+			f.t.Fatal(wait.Err())
+		}
+	}
+}
+
+func TestPostgresBackendDatasetLossDuringBatchChanges(t *testing.T) {
+	t.Run("operator after disable", func(t *testing.T) {
+		f := newBackendTest(t)
+		f.newBatch()
+		key := f.holdPlanningKey(f.piece)
+		done := make(chan error, 1)
+		go func() { done <- f.first.store.MarkDatasetLost(f.ctx, f.dataset) }()
+		f.waitForLossLock(key, done)
+		if err := f.second.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := key.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := f.second.store.SetDatasetEligible(f.ctx, f.dataset, true); err == nil {
+			t.Fatal("concurrent disable prevented positive loss from retiring the registration")
+		}
+	})
+
+	for _, actor := range []string{"operator", "prepare"} {
+		t.Run(actor+" during freeze", func(t *testing.T) {
+			f := newBackendTest(t)
+			first := f.newBatch()
+			piece := f.addPiece(2)
+			publish := func() error { return f.first.store.MarkDatasetLost(f.ctx, f.dataset) }
+			var prepares int
+			if actor == "prepare" {
+				claim := f.claim(first)
+				f.sp.onPrepare = func(Intent) error {
+					prepares++
+					return ErrDatasetCreationLost
+				}
+				publish = func() error { return f.first.advanceBackend(f.ctx, claim) }
+			}
+			key := f.holdPlanningKey(f.piece)
+			done := make(chan error, 1)
+			go func() { done <- publish() }()
+			f.waitForLossLock(key, done)
+
+			// Freeze another batch after publication has selected its keys.
+			second := f.newBatch()
+			added := f.holdPlanningKey(piece)
+			if err := key.Commit(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.waitForLossLock(added, done)
+			// The retry must release the registration before taking new keys.
+			if _, err := added.Exec(f.ctx, `SELECT id FROM storage_datasets WHERE id = $1::text::uuid FOR UPDATE NOWAIT`, f.dataset); err != nil {
+				t.Fatal(err)
+			}
+			if err := added.Commit(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if actor == "prepare" && prepares != 1 {
+				t.Fatalf("loss publication prepared %d times", prepares)
+			}
+			var retired int
+			err := f.second.store.pool.QueryRow(f.ctx, `SELECT count(*) FROM storage_batches b
+				JOIN storage_datasets d ON d.id = b.dataset_id JOIN storage_io w ON w.id = b.id
+				WHERE b.id IN ($1::text::uuid, $2::text::uuid) AND d.lost_at IS NOT NULL
+				AND b.abandoned_at IS NOT NULL AND b.issued_at IS NULL AND w.claim_at IS NULL`, first, second).Scan(&retired)
+			if err != nil || retired != 2 {
+				t.Fatalf("loss retired %d batches, want both: %v", retired, err)
+			}
+		})
+	}
+}
+
+func TestPostgresBackendFencesDatasetLoss(t *testing.T) {
+	for _, stage := range []string{"prepare", "audit"} {
+		for _, owner := range []string{"expired", "takeover"} {
+			t.Run(stage+"/"+owner, func(t *testing.T) {
+				f := newBackendTest(t)
+				id := f.newBatch()
+				f.advance(f.first, id)
+				f.advance(f.first, id)
+				if stage == "prepare" {
+					f.addPiece(2)
+					id = f.newBatch()
+				}
+				siblingPiece := f.addPiece(3)
+				sibling := f.newBatch()
+				f.assertTarget(sibling, f.dataset)
+
+				entered, release := make(chan struct{}), make(chan struct{}, 1)
+				defer close(release)
+				pause := func() {
+					close(entered)
+					select {
+					case <-release:
+					case <-f.ctx.Done():
+					}
+				}
+				if stage == "prepare" {
+					f.sp.onPrepare = func(Intent) error {
+						pause()
+						return ErrDatasetCreationLost
+					}
+				} else {
+					f.first.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
+						pause()
+						return AuditDatasetLost, nil
+					}
+				}
+				c := f.claim(id)
+				done := make(chan error, 1)
+				go func() { done <- f.first.advanceBackend(f.ctx, c) }()
+				select {
+				case <-entered:
+				case err := <-done:
+					t.Fatalf("adapter not reached: %v", err)
+				case <-f.ctx.Done():
+					t.Fatal(f.ctx.Err())
+				}
+
+				var key pgx.Tx
+				if owner == "expired" {
+					key = f.holdPlanningKey(siblingPiece)
+					release <- struct{}{}
+					f.waitForLossLock(key, done)
+				}
+				f.exec(`UPDATE storage_io SET lease_until = statement_timestamp() - interval '1 day'
+					WHERE id = $1::text::uuid`, id)
+				current := c
+				if owner == "takeover" {
+					var err error
+					current, err = f.second.store.claimIO(f.ctx)
+					if err != nil || current.id != id || current.generation <= c.generation {
+						t.Fatalf("takeover = %+v, %v", current, err)
+					}
+				}
+				f.exec(`UPDATE storage_io SET due_at = statement_timestamp() WHERE id = $1::text::uuid`, id)
+				if owner == "takeover" {
+					release <- struct{}{}
+				} else if err := key.Commit(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; !errors.Is(err, errLostClaim) {
+					t.Fatalf("late loss returned %v, want lost claim", err)
+				}
+				f.progress([]string{"A"}, nil)
+				var intact bool
+				err := f.second.store.pool.QueryRow(f.ctx, `SELECT d.accepts_additions AND b.abandoned_at IS NULL
+					AND sibling.due_at IS NOT NULL AND r.abandoned_at IS NULL AND reporter.generation = $3
+					AND (reporter.lease_until > clock_timestamp()) = $4 AND reporter.due_at <= clock_timestamp()
+					FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+					JOIN storage_io sibling ON sibling.id = b.id JOIN storage_batches r ON r.id = $1::text::uuid
+					JOIN storage_io reporter ON reporter.id = r.id
+					WHERE b.id = $2::text::uuid`, id, sibling, current.generation, owner == "takeover").Scan(&intact)
+				if err != nil || !intact {
+					t.Fatalf("stale loss changed registration, sibling, lease or pending wake: %v, %v", intact, err)
+				}
+				if owner == "expired" {
+					return
+				}
+
+				f.sp.onPrepare = func(Intent) error { return ErrDatasetCreationLost }
+				f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) { return AuditDatasetLost, nil }
+				if err := f.second.advanceBackend(f.ctx, current); err != nil {
+					t.Fatal(err)
+				}
+				f.progress(nil, nil)
+				var retired bool
+				err = f.second.store.pool.QueryRow(f.ctx, `SELECT d.lost_at IS NOT NULL AND NOT d.eligible
+					AND b.abandoned_at IS NOT NULL AND b.issued_at IS NULL AND sibling.claim_at IS NULL
+					AND r.abandoned_at IS NOT NULL AND reporter.lease_until IS NULL AND reporter.due_at <= clock_timestamp()
+					FROM storage_batches b JOIN storage_datasets d ON d.id = b.dataset_id
+					JOIN storage_io sibling ON sibling.id = b.id JOIN storage_batches r ON r.id = $1::text::uuid
+					JOIN storage_io reporter ON reporter.id = r.id WHERE b.id = $2::text::uuid`, id, sibling).Scan(&retired)
+				if err != nil || !retired || len(f.sp.adds) != 1 {
+					t.Fatalf("current loss: retired=%v, POSTs=%d, err=%v", retired, len(f.sp.adds), err)
+				}
+			})
+		}
+	}
+}
+
 func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f := newBackendTest(t)
 	old := f.newBatch()
@@ -478,8 +705,10 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 	}
 
 	audits := 0
+	var deferred time.Time
 	f.second.auditBatch = func(_ context.Context, req BatchAudit) (AuditResult, error) {
 		audits++
+		deferred = req.NotBefore
 		if req.DatasetID != f.sp.dataset || req.CreationHash != f.sp.adds[0].Creation.BlockHash || req.NotBefore.IsZero() {
 			t.Fatalf("audit lost the exact recorded creation: %+v", req)
 		}
@@ -490,8 +719,26 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 	if audits != 1 {
 		t.Fatalf("expected one deferred audit, saw %d", audits)
 	}
-	f.second.auditBatch = matchBatchAudit
-	f.advance(f.second, first)
+	// Advance only an existing retry, never manufacture a new wake or lease.
+	tag, err := f.second.store.pool.Exec(f.ctx, `UPDATE storage_io SET due_at = statement_timestamp() - interval '1 second'
+		WHERE id = $1::text::uuid AND due_at > statement_timestamp() AND lease_until IS NULL`, first)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("unknown audit did not leave a delayed retry: %v, %v", tag, err)
+	}
+	retry, err := f.second.store.claimIO(f.ctx)
+	if err != nil || retry.id != first {
+		t.Fatalf("unknown audit not scheduled for retry: %+v, %v", retry, err)
+	}
+	f.second.auditBatch = func(_ context.Context, req BatchAudit) (AuditResult, error) {
+		audits++
+		if !req.NotBefore.Equal(deferred) {
+			t.Fatalf("retry changed audit request from %v to %v", deferred, req.NotBefore)
+		}
+		return AuditMatch, nil
+	}
+	if err := f.second.advanceBackend(f.ctx, retry); err != nil || audits != 2 {
+		t.Fatalf("retry of unknown audit: audits=%d, err=%v", audits, err)
+	}
 	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
 		return AuditUnknown, errors.New("matching assignment was unexpectedly audited again")
 	}
@@ -514,19 +761,39 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 		return AuditMatch, nil
 	}
 	f.advance(f.second, first)
-	if audits != 2 {
+	if audits != 3 {
 		t.Fatal("renewed Curio disagreement did not cause an audit")
 	}
 
 	if err := f.first.store.ScheduleBatchAudit(f.ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) { return AuditDatasetLost, nil }
+	var superseded time.Time
+	f.second.auditBatch = func(ctx context.Context, req BatchAudit) (AuditResult, error) {
+		superseded = req.NotBefore
+		return AuditDatasetLost, f.first.store.ScheduleBatchAudit(ctx, first)
+	}
 	f.advance(f.second, first)
+	f.progress([]string{"A"}, nil)
+	next, err := f.first.store.claimIO(f.ctx)
+	if err != nil || next.id != first {
+		t.Fatalf("superseding audit not due: %+v, %v", next, err)
+	}
+	f.first.auditBatch = func(_ context.Context, req BatchAudit) (AuditResult, error) {
+		if !req.NotBefore.After(superseded) {
+			t.Fatalf("expected a newer audit than %v, got %v", superseded, req.NotBefore)
+		}
+		return AuditDatasetLost, nil
+	}
+	if err := f.first.advanceBackend(f.ctx, next); err != nil {
+		t.Fatal(err)
+	}
 	f.progress(nil, nil)
 	if got, err := f.second.Progress(f.ctx, otherPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
 		t.Fatalf("creation loss affected a different registered dataset: %+v, %v", got, err)
 	}
+	f.plan()
+	f.assertTarget(f.newBatch(), alternate)
 }
 
 func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
