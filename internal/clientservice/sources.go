@@ -44,33 +44,33 @@ func (a *service) minimumSourceDeadline() time.Time {
 	return time.Now().UTC().Add(a.cfg.MinimumRetention + commitWait + retentionClockMargin)
 }
 
-func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string, minimumUntil time.Time) ([]Entry, SourceEvidence, error) {
+func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids []string, minimumUntil time.Time) ([]AcceptanceEntry, error) {
 	assert.That(ctx, len(pieces) == len(ids), "verified pieces and upload IDs have matching counts",
 		"piece_count", len(pieces), "upload_id_count", len(ids))
 	if a.cfg.LookupUpload == nil || a.cfg.MinimumRetention <= 0 {
-		return nil, SourceEvidence{}, errSourceUnconfirmed
+		return nil, errSourceUnconfirmed
 	}
-	entries := make([]Entry, len(pieces))
-	uploads := make(map[string]Upload, len(pieces))
+	entries := make([]AcceptanceEntry, len(pieces))
+	uploads := make(map[string]Upload)
 	targets := make(map[ProviderID]UploadProvider)
 	// Resolve every retained binding before contacting any source in the batch.
 	for i, piece := range pieces {
 		size := uint64(piece.RawSize())
 		if size < 127 || size > devnetwitness.MaxRawSize {
-			return nil, SourceEvidence{}, errPieceSize
+			return nil, errPieceSize
 		}
 		if len(ids[i]) != 36 {
-			return nil, SourceEvidence{}, errUploadID
+			return nil, errUploadID
 		}
 		upload, ok := uploads[ids[i]]
 		if !ok {
 			var err error
 			upload, err = a.db.GetDeploymentUpload(ctx, a.deployment, a.client, ids[i])
 			if errors.Is(err, ErrNotFound) {
-				return nil, SourceEvidence{}, errUnknownUpload
+				return nil, errUnknownUpload
 			}
 			if err != nil {
-				return nil, SourceEvidence{}, errUnavailable
+				return nil, errUnavailable
 			}
 			uploads[ids[i]] = upload
 		}
@@ -78,52 +78,50 @@ func (a *service) checkSources(ctx context.Context, pieces []piececid.Piece, ids
 		if !ok {
 			target, ok = a.cfg.LookupUpload(provider.ID(upload.ProviderID))
 			if !ok || target.ID != upload.ProviderID || target.Refresh == nil {
-				return nil, SourceEvidence{}, errSourceUnconfirmed
+				return nil, errSourceUnconfirmed
 			}
 			targets[upload.ProviderID] = target
 		}
 		bound := upload.Constraints
 		if size > bound.MaxSize || (bound.PieceCID != "" && bound.PieceCID != piece.String()) || (bound.Size != nil && *bound.Size != size) {
-			return nil, SourceEvidence{}, errUploadConstraints
+			return nil, errUploadConstraints
 		}
-		entries[i] = Entry{UploadID: upload.ID, PieceCID: piece.Bytes}
+		entries[i].Entry = Entry{UploadID: upload.ID, PieceCID: piece.Bytes}
 	}
 
 	type sourceKey struct {
 		provider ProviderID
 		cid      string
 	}
-	checked := make(map[sourceKey]int, len(pieces))
-	evidence := SourceEvidence{ForEntry: make([]int, len(entries))}
+	checked := make(map[sourceKey]*storage.StagedSource)
 	for i, piece := range pieces {
 		key := sourceKey{uploads[ids[i]].ProviderID, piece.String()}
-		if index, ok := checked[key]; ok {
-			evidence.ForEntry[i] = index
+		if source := checked[key]; source != nil {
+			entries[i].Source = source
 			continue
 		}
 		target := targets[key.provider]
 		source, err := a.pieceSource(target.RetrievalURL)
 		if err != nil {
-			return nil, SourceEvidence{}, errSourceUnconfirmed
+			return nil, errSourceUnconfirmed
 		}
 		observedAt := time.Now().UTC()
 		retrievalURL, err := source.Head(ctx, key.cid, uint64(piece.RawSize()))
 		if errors.Is(err, pdphttp.ErrPieceSizeMismatch) {
-			return nil, SourceEvidence{}, errSourceLength
+			return nil, errSourceLength
 		}
 		if err != nil {
-			return nil, SourceEvidence{}, errSourceUnconfirmed
+			return nil, errSourceUnconfirmed
 		}
 		result, err := target.Refresh(ctx, staging.RefreshRequest{PieceCID: key.cid, RetainUntil: minimumUntil})
 		if err != nil || result.PieceCID != key.cid || !result.WitnessReady || result.RetainedUntil.Before(minimumUntil) {
-			return nil, SourceEvidence{}, errSourceUnconfirmed
+			return nil, errSourceUnconfirmed
 		}
-		checked[key] = len(evidence.Sources)
-		evidence.ForEntry[i] = len(evidence.Sources)
-		evidence.Sources = append(evidence.Sources, storage.StagedSource{
+		entries[i].Source = &storage.StagedSource{
 			PieceCID: piece.Bytes, ProviderID: string(key.provider), RetrievalURL: retrievalURL,
 			AccessMode: storage.PublicSource, ObservedAt: observedAt, RetainedUntil: result.RetainedUntil.UTC(),
-		})
+		}
+		checked[key] = entries[i].Source
 	}
-	return entries, evidence, nil
+	return entries, nil
 }

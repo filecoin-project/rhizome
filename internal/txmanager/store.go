@@ -207,15 +207,7 @@ func (s *Store) issueFirst(ctx context.Context, c Claim, signed SignedTx) error 
 		if w.Signed {
 			return ErrConflict
 		}
-		if err := checkSenderPrefix(ctx, q, c); err != nil {
-			return err
-		}
-		count, err := q.InsertOriginal(ctx, transactions.InsertOriginalParams{ID: w.id, Hash: hash, Raw: signed.Raw})
-		if err != nil {
-			return err
-		}
-		assert.That(ctx, count == 1, "first signed attempt is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
-		return nil
+		return persistAttempt(ctx, q, c, transactions.InsertAttemptParams{ID: w.id, AttemptNumber: 1, Hash: hash, Raw: signed.Raw})
 	})
 }
 
@@ -241,16 +233,21 @@ func (s *Store) issueCancellation(ctx context.Context, c Claim, signed SignedTx)
 		if (w.CallerModule != CallerProving && c.appendBinding == nil) || w.SenderNonce == nil || !w.Signed || w.HasCancellation || w.ReceiptBlockHash.Valid {
 			return ErrInvalid
 		}
-		if err := checkSenderPrefix(ctx, q, c); err != nil {
-			return err
-		}
-		count, err := q.SaveCancellation(ctx, transactions.SaveCancellationParams{ID: w.id, Hash: hash, Raw: signed.Raw})
-		if err != nil {
-			return err
-		}
-		assert.That(ctx, count == 1, "signed cancellation is persisted for its locked request", "operation_id", c.ID, "affected_rows", count)
-		return nil
+		return persistAttempt(ctx, q, c, transactions.InsertAttemptParams{ID: w.id, AttemptNumber: 2, Hash: hash, Raw: signed.Raw})
 	})
+}
+
+func persistAttempt(ctx context.Context, q *transactions.Queries, c Claim, attempt transactions.InsertAttemptParams) error {
+	if err := checkSenderPrefix(ctx, q, c); err != nil {
+		return err
+	}
+	count, err := q.InsertAttempt(ctx, attempt)
+	if err != nil {
+		return err
+	}
+	assert.That(ctx, count == 1, "signed attempt is persisted for its locked request",
+		"operation_id", c.ID, "attempt_number", attempt.AttemptNumber, "affected_rows", count)
+	return nil
 }
 
 func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {

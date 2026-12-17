@@ -184,7 +184,7 @@ func TestPostgresStagedSourceCurrentGuaranteeVetoesAcceptance(t *testing.T) {
 					if err := acceptor.ScheduleProtection(ctx, tx, [][]byte{observation.PieceCID}, placementprofile.Standard); err != nil {
 						return err
 					}
-					return acceptor.AcceptStagedSources(ctx, tx, []StagedSource{observation}, now.Add(30*time.Minute))
+					return acceptor.AcceptStagedSources(ctx, tx, []*StagedSource{&observation}, now.Add(30*time.Minute))
 				})
 			}
 			if err := accept(stale); !errors.Is(err, ErrStagedSourceUnavailable) {

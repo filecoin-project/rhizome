@@ -135,27 +135,24 @@ func lockProtection(ctx context.Context, tx pgx.Tx, keys [][]byte, profile strin
 	})
 }
 
-func wakeProtectionKeys(ctx context.Context, tx pgx.Tx, keys [][]byte, profile string) error {
-	return storagesql.New(tx).WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
-		PieceCids: keys, RequiredProfile: profile,
-	})
-}
-
 // RecordStagedSources durably publishes observations for the next piece-key revisit.
 func (s *Store) RecordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource) error {
-	return recordStagedSources(ctx, tx, sources, nil)
+	ordered := make([]*StagedSource, len(sources))
+	for i := range sources {
+		ordered[i] = &sources[i]
+	}
+	return recordStagedSources(ctx, tx, ordered, nil)
 }
 
 // AcceptStagedSources merges observations under the exact source locks and
 // checks the current guarantee before Client publishes demand in the same transaction.
-func (s *Store) AcceptStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource, minimumRetainedUntil time.Time) error {
+// It reorders the caller's scratch slice of nonnil observations in place.
+func (s *Store) AcceptStagedSources(ctx context.Context, tx pgx.Tx, sources []*StagedSource, minimumRetainedUntil time.Time) error {
 	return recordStagedSources(ctx, tx, sources, &minimumRetainedUntil)
 }
 
-func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource, minimum *time.Time) error {
-	ordered := make([]*StagedSource, len(sources))
-	for i := range sources {
-		source := &sources[i]
+func recordStagedSources(ctx context.Context, tx pgx.Tx, ordered []*StagedSource, minimum *time.Time) error {
+	for _, source := range ordered {
 		if _, err := piececid.ParseBinary(source.PieceCID); err != nil {
 			return err
 		}
@@ -167,7 +164,6 @@ func recordStagedSources(ctx context.Context, tx pgx.Tx, sources []StagedSource,
 		if minimum != nil && source.AccessMode != PublicSource {
 			return ErrStagedSourceUnavailable
 		}
-		ordered[i] = source
 	}
 	// Lock exact sources in batch order. Merge oldest first within a source
 	// so a newer observation can retain an earlier, longer guarantee.

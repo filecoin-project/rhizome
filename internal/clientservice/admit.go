@@ -23,18 +23,12 @@ var (
 	errBackendSPs    = errors.New("insufficient eligible backend providers; retry later")
 )
 
-type acceptedOperation struct {
-	id     string
-	hash   string
-	signed bool
-}
-
 // A nonce lookup locates a prior admission; the request's signed authorization
 // must still match it.
-func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string) (acceptedOperation, error) {
+func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string) (AcceptedAdmission, error) {
 	nonce, err := req.ExtractAddNonce()
 	if err != nil {
-		return acceptedOperation{}, errSignedPayload
+		return AcceptedAdmission{}, errSignedPayload
 	}
 	key := a.nonceKey(nonce)
 
@@ -49,10 +43,10 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 		stepDone(err)
 		switch {
 		case err == nil:
-			return acceptedIdentity(op), nil
+			return op, nil
 		case errors.Is(err, ErrConflict):
 			// Accept already compared the winner after rolling back the write.
-			return acceptedOperation{}, errNonceConflict
+			return AcceptedAdmission{}, errNonceConflict
 		case errors.Is(err, storage.ErrStagedSourceUnavailable):
 			failure = errSourceUnconfirmed
 		default:
@@ -64,7 +58,7 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 	// caller authenticates the same request.
 	prior, err := a.recoverAccepted(ctx, req, key)
 	if errors.Is(err, ErrNotFound) {
-		return acceptedOperation{}, failure
+		return AcceptedAdmission{}, failure
 	}
 	return prior, err
 }
@@ -88,7 +82,7 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 
 	stepCtx, stepDone = a.obs.StartStep(ctx, "verify_source")
 	minimumUntil := a.minimumSourceDeadline()
-	entries, sources, err := a.checkSources(stepCtx, intent.Pieces, uploadIDs, minimumUntil)
+	entries, err := a.checkSources(stepCtx, intent.Pieces, uploadIDs, minimumUntil)
 	stepDone(err)
 	if err != nil {
 		return Acceptance{}, err
@@ -112,12 +106,12 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 	accept := Acceptance{
 		AdmissionData: AdmissionData{
 			Client: a.client, FWSS: a.deployment.FWSS, Payee: a.cfg.Chain.Payee.Hex(), ClientDatasetID: intent.ClientDataSetID,
-			AddNonce: key, Binding: intent.Binding, Entries: entries, DatasetID: req.DataSetID,
+			AddNonce: key, Binding: intent.Binding, DatasetID: req.DataSetID,
 			RequiredProfile: intent.RequiredProfile,
 			Call: txmanager.Call{ChainID: key.ChainID, Sender: a.cfg.Chain.Sender.Hex(), Target: a.cfg.Chain.Verifier.Hex(),
 				Value: intent.Value, Data: intent.Calldata, GasLimit: gas},
 		},
-		Evidence: sources, MinimumSourceUntil: minimumUntil, observedBasis: basis,
+		Entries: entries, MinimumSourceUntil: minimumUntil, observedBasis: basis,
 	}
 	if intent.CreateNonce != nil {
 		createKey := a.nonceKey(*intent.CreateNonce)
@@ -131,15 +125,6 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 		}
 	}
 	return accept, nil
-}
-
-func acceptedIdentity(op Admission) acceptedOperation {
-	accepted := acceptedOperation{id: op.ID}
-	if op.Signed != nil {
-		accepted.hash = op.Signed.Hash
-		accepted.signed = true
-	}
-	return accepted
 }
 
 func (a *service) nonceKey(nonce uint256.Int) NonceKey {
@@ -191,10 +176,10 @@ func (a *service) verifyAuthorizationAgainstChain(ctx context.Context, req evm.R
 	return intent, requestID, err
 }
 
-func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key NonceKey) (acceptedOperation, error) {
+func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key NonceKey) (AcceptedAdmission, error) {
 	prior, err := a.db.FindByNonce(ctx, key)
 	if errors.Is(err, ErrNotFound) {
-		return acceptedOperation{}, err
+		return AcceptedAdmission{}, err
 	}
 	if errors.Is(err, ErrConflict) {
 		// A Storage claim has no retained client dataset ID. Authenticate the
@@ -205,12 +190,12 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 			_, _, err = a.verifyAuthorizationAgainstChain(ctx, req)
 		}
 		if err != nil {
-			return acceptedOperation{}, classifyChainError(err)
+			return AcceptedAdmission{}, classifyChainError(err)
 		}
-		return acceptedOperation{}, errNonceConflict
+		return AcceptedAdmission{}, errNonceConflict
 	}
 	if err != nil {
-		return acceptedOperation{}, errUnavailable
+		return AcceptedAdmission{}, errUnavailable
 	}
 	var retained *uint256.Int
 	if req.DataSetID != nil {
@@ -223,12 +208,12 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 		intent, _, err = a.verifyAuthorizationAgainstChain(ctx, req)
 	}
 	if err != nil {
-		return acceptedOperation{}, classifyChainError(err)
+		return AcceptedAdmission{}, classifyChainError(err)
 	}
 	if prior.Client != a.client || prior.FWSS != a.deployment.FWSS || prior.AddNonce.Nonce != key.Nonce || !bytes.Equal(prior.Binding, intent.Binding) {
-		return acceptedOperation{}, errNonceConflict
+		return AcceptedAdmission{}, errNonceConflict
 	}
-	return acceptedIdentity(prior), nil
+	return prior.accepted(), nil
 }
 
 func classifyChainError(err error) error {

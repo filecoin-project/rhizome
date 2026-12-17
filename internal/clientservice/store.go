@@ -27,7 +27,7 @@ var (
 // in the Client acceptance transaction.
 type Storage interface {
 	ScheduleProtection(context.Context, pgx.Tx, [][]byte, string) error
-	AcceptStagedSources(context.Context, pgx.Tx, []storage.StagedSource, time.Time) error
+	AcceptStagedSources(context.Context, pgx.Tx, []*storage.StagedSource, time.Time) error
 }
 
 type Store struct {

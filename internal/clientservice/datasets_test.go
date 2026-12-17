@@ -37,7 +37,7 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	requireError(t, err, txmanager.ErrNotFound)
 
 	hash := "0x" + strings.Repeat("b", 64)
-	claim := issueAdmission(t, ctx, writer, created, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim := issueAdmission(t, ctx, writer, created.ID, create.AdmissionData, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	wrong := appendIntent
 	wrong.AppendCreation = new(*appendIntent.AppendCreation)
 	wrong.AppendCreation.RequestID = unknown
@@ -46,8 +46,9 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
 	// The caller verified the exact creation on chain. It need not wait for
 	// the transaction receipt observer.
-	appended := must(reader.Accept(ctx, appendIntent))(t)
-	if appended.DatasetRef != created.DatasetRef || *appended.AppendCreation != *appendIntent.AppendCreation {
+	accepted := must(reader.Accept(ctx, appendIntent))(t)
+	appended := must(writer.GetAdmission(ctx, accepted.ID))(t)
+	if appended.DatasetRef != created.DatasetRef || appended.AppendCreation == nil || *appended.AppendCreation != *appendIntent.AppendCreation {
 		t.Fatalf("append did not retain the provisional creation: %+v", appended)
 	}
 	if _, err := reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef); err != ErrNotFound {
@@ -66,7 +67,7 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
 	input := withCreate(acceptance(upload, "72"), uint256.FromUint64(54))
-	source := &input.Evidence.Sources[0]
+	source := input.Entries[0].Source
 	source.ObservedAt = source.ObservedAt.Add(-time.Minute)
 	cutoff := source.ObservedAt.Add(time.Second)
 	_, err := writer.pool.Exec(ctx, `INSERT INTO storage_staged_sources
@@ -87,13 +88,6 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 			t.Fatal("source veto left a dataset, planning key or another piece's staged source")
 		}
 	}
-	// An unbound fresh observation of the same key must not clear the loss
-	// for the stale observations that actually cover the signed entries.
-	unbound := input
-	fresh := *source
-	fresh.ObservedAt = cutoff.Add(time.Second)
-	unbound.Evidence.Sources = append(input.Evidence.Sources, fresh)
-	reject(unbound, ErrInvalid)
 	reject(input, storage.ErrStagedSourceUnavailable)
 	// A newer live observation also wins over stale preflight, even if its
 	// guarantee does not reach the deadline.
@@ -102,10 +96,10 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 	requireError(t, err, nil)
 	reject(input, storage.ErrStagedSourceUnavailable)
 
-	source.ObservedAt = fresh.ObservedAt
+	source.ObservedAt = cutoff.Add(time.Second)
 	accepted := must(reader.Accept(ctx, input))(t)
 	requireAcceptanceWrites(t, ctx, writer, 1, 3, 2)
-	requireSameAdmission(t, must(writer.GetAdmission(ctx, accepted.ID))(t), accepted)
+	requireAcceptedAdmission(t, must(writer.GetAdmission(ctx, accepted.ID))(t), accepted, input)
 }
 
 func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {
@@ -130,7 +124,7 @@ func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {
 	requireAcceptanceWrites(t, ctx, writer, 2, 2, 3)
 }
 
-func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Upload, dataset uint64, delay time.Duration) (Admission, txmanager.AppendCreation, txmanager.Receipt) {
+func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Upload, dataset uint64, delay time.Duration) (AcceptedAdmission, txmanager.AppendCreation, txmanager.Receipt) {
 	t.Helper()
 	create := withCreate(acceptance(upload, "71", testPieceA), uint256.FromUint64(54))
 	created := must(writer.Accept(ctx, create))(t)
@@ -139,7 +133,7 @@ func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Up
 	pin := txmanager.AppendCreation{RequestID: admissionID,
 		Block: evm.View{BlockNumber: 2, BlockHash: common.HexToHash("0x" + strings.Repeat("3", 64))}}
 	hash := "0x" + strings.Repeat("4", 64)
-	claim := issueAdmission(t, ctx, writer, created, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim := issueAdmission(t, ctx, writer, created.ID, create.AdmissionData, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
 		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, receipt, delay), nil)

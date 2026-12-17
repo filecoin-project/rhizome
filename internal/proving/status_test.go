@@ -14,6 +14,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -40,12 +41,7 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	claimRequest := func(id pgtype.UUID) txmanager.Claim {
 		t.Helper()
 		forceProofRequestDue(t, ctx, pool, id)
-		claim, err := requests.ClaimDue(ctx, time.Minute)
-		requireProofError(t, err)
-		if claim.ID != id.String() {
-			t.Fatalf("claimed %s, expected %s", claim.ID, id)
-		}
-		return claim
+		return txfixture.Claim(t, ctx, requests, id.String())
 	}
 	record := func(id pgtype.UUID, receipt txmanager.Receipt) {
 		t.Helper()
@@ -92,9 +88,13 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		t.Fatalf("status on chain %d includes proofs from chain %d: %+v", otherCfg.ChainID, cfg.ChainID, otherStatus.Proofs)
 	}
 
-	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
-	}))
+	advanceBasis := func() {
+		t.Helper()
+		requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
+		}))
+	}
+	advanceBasis()
 	record(client.requestID, client.receipt)
 	assertStatus("neither proof is validated on the current branch")
 	record(old, oldReceipt)
@@ -102,8 +102,9 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 
 	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(newer), 0))
 	cancelHash := common.BigToHash(uintArg(43))
-	chain := &proofIssueChain{cancel: true, signed: evm.Signed{Hash: cancelHash, Raw: cancelHash[:]}}
-	chain.issue(t, ctx, requests, cfg)
+	chain := &txfixture.Issuer{Replacement: true, Attempt: evm.Signed{Hash: cancelHash, Raw: cancelHash[:]}}
+	chain.Reconcile(t, ctx, requests, cfg, proofValidity(false))
+	chain.RequireBroadcast(t)
 	canceled := txmanager.Receipt{TxHash: cancelHash.Hex(), BlockHash: cancelHash.Hex(), BlockNumber: 43, Success: true}
 	record(newer, canceled)
 	assertStatus("a successful cancellation is not a proof", oldProof)
@@ -130,41 +131,34 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	// Seed accepted finality; Tx worker tests cover acquiring it from the chain.
 	_, err = pool.Exec(ctx, `UPDATE tx_requests SET receipt_finalized = true, due_at = NULL WHERE id = $1`, old)
 	requireProofError(t, err)
-	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
-	}))
-	record(client.requestID, client.receipt)
-	assertStatus("finalized proof remains applicable across a branch change", oldProof)
-
-	assertBlocked := func(lease Lease, outcome string) {
-		t.Helper()
-		if err := enqueue(lease, "next proof"); !errors.Is(err, ErrDatasetChanged) {
-			t.Fatalf("stale %s did not block enqueue: %v", outcome, err)
-		}
-	}
-	// Claim the stale cancellation first: the executor prioritizes stale
-	// receipts over the pending replacement action.
-	cancelClaim := claimRequest(newer)
 	reverted := replacementProof
 	reverted.BlockNumber = 45
 	reverted.BlockHash = common.BigToHash(uintArg(45)).Hex()
 	reverted.Success = false
 	record(replacementAction, reverted)
-	lease := claimWork()
-	assertBlocked(lease, "cancellation")
-	requireProofError(t, requests.RecordReceipt(ctx, cancelClaim, canceled, time.Hour))
-	requireProofError(t, enqueue(lease, "obsolete before issue"))
-	(&proofIssueChain{cancel: true}).reconcile(t, ctx, requests, cfg)
 
-	// Revalidate everything except the revert. Once it applies again,
-	// neither the stopped request nor either applicable failure may block.
-	requireProofError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return chainevidence.AdvanceBasis(ctx, tx, cfg.ChainID)
-	}))
+	resolveBlocker := func(outcome string, id pgtype.UUID, receipt txmanager.Receipt) Lease {
+		t.Helper()
+		lease := claimWork()
+		if err := enqueue(lease, "next proof"); !errors.Is(err, ErrDatasetChanged) {
+			t.Fatalf("stale %s did not block enqueue: %v", outcome, err)
+		}
+		record(id, receipt)
+		return lease
+	}
+
+	advanceBasis()
+	record(client.requestID, client.receipt)
+	assertStatus("finalized proof remains applicable across a branch change", oldProof)
+	record(replacementAction, reverted)
+	requireProofError(t, enqueue(resolveBlocker("cancellation", newer, canceled), "obsolete before issue"))
+	stopping := &txfixture.Issuer{Nonce: 1}
+	stopping.Reconcile(t, ctx, requests, cfg, proofValidity(false))
+	stopping.RequireNotSigned(t)
+
+	// Once the revert applies again, neither failure nor the stopped request may block.
+	advanceBasis()
 	record(client.requestID, client.receipt)
 	record(newer, canceled)
-	lease = claimWork()
-	assertBlocked(lease, "revert")
-	record(replacementAction, reverted)
-	requireProofError(t, enqueue(lease, "next proof"))
+	requireProofError(t, enqueue(resolveBlocker("revert", replacementAction, reverted), "next proof"))
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
+	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
@@ -32,7 +33,14 @@ type Entry struct {
 	PieceCID []byte // Canonical binary PieceCIDv2, read-only.
 }
 
-// AdmissionData is the durable part of an accepted request.
+// AcceptanceEntry pairs a signed occurrence with its direct upload observation.
+// Occurrences of the same piece at one provider can share an observation.
+type AcceptanceEntry struct {
+	Entry
+	Source *storage.StagedSource
+}
+
+// AdmissionData holds the request data shared by acceptance and recovery.
 type AdmissionData struct {
 	Client          string
 	FWSS            string
@@ -47,21 +55,28 @@ type AdmissionData struct {
 	// signatures and transport-only upload IDs. Call retains the exact first calldata.
 	Binding []byte
 
-	Entries []Entry
-	Call    txmanager.Call
+	Call txmanager.Call
 }
 
 type Acceptance struct {
 	AdmissionData
-	Evidence           SourceEvidence
+	Entries            []AcceptanceEntry
 	MinimumSourceUntil time.Time
 	observedBasis      *txmanager.Basis
+}
+
+// AcceptedAdmission identifies durable work. FirstHash is empty until signing commits.
+type AcceptedAdmission struct {
+	ID         string
+	DatasetRef pgtype.UUID
+	FirstHash  string
 }
 
 type Admission struct {
 	ID         string
 	DatasetRef pgtype.UUID
 	AdmissionData
+	Entries []Entry
 	Signed  *txmanager.SignedTx
 	Receipt *txmanager.Receipt
 }
@@ -87,24 +102,32 @@ func (s *Store) findByNonce(ctx context.Context, key NonceKey) (Admission, error
 	return s.readAdmission(ctx, id)
 }
 
-func (s *Store) lookupAcceptance(ctx context.Context, a AdmissionData) (Admission, error) {
+func (s *Store) lookupAcceptance(ctx context.Context, a AdmissionData, pieces [][]byte) (AcceptedAdmission, error) {
 	saved, err := s.findByNonce(ctx, a.AddNonce)
 	if err != nil {
-		return Admission{}, err
+		return AcceptedAdmission{}, err
 	}
 	if saved.Client != a.Client || saved.FWSS != a.FWSS || saved.Payee != a.Payee || saved.ClientDatasetID != a.ClientDatasetID ||
 		!sameDataset(saved.DatasetID, a.DatasetID) || saved.AddNonce != a.AddNonce ||
 		!sameCreateNonce(saved.CreateNonce, a.CreateNonce) || !bytes.Equal(saved.Binding, a.Binding) ||
 		saved.Call.ChainID != a.Call.ChainID || saved.Call.Target != a.Call.Target || saved.Call.Value != a.Call.Value ||
-		len(saved.Entries) != len(a.Entries) {
-		return Admission{}, ErrConflict
+		len(saved.Entries) != len(pieces) {
+		return AcceptedAdmission{}, ErrConflict
 	}
 	for i, entry := range saved.Entries {
-		if !bytes.Equal(entry.PieceCID, a.Entries[i].PieceCID) {
-			return Admission{}, ErrConflict
+		if !bytes.Equal(entry.PieceCID, pieces[i]) {
+			return AcceptedAdmission{}, ErrConflict
 		}
 	}
-	return saved, nil
+	return saved.accepted(), nil
+}
+
+func (a Admission) accepted() AcceptedAdmission {
+	out := AcceptedAdmission{ID: a.ID, DatasetRef: a.DatasetRef}
+	if a.Signed != nil {
+		out.FirstHash = a.Signed.Hash
+	}
+	return out
 }
 
 func sameCreateNonce(a, b *NonceKey) bool {
@@ -123,17 +146,18 @@ func sameDataset(a, b *uint64) bool {
 
 // Accept is database-only. Callers validate authority, admission policy, and
 // source evidence before calling it. An equivalent replay retains the original intent.
-func (s *Store) Accept(ctx context.Context, input Acceptance) (Admission, error) {
-	a, err := input.AdmissionData.normalize()
+func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission, error) {
+	n := len(input.Entries)
+	a, err := input.AdmissionData.normalize(n)
 	if err != nil {
-		return Admission{}, err
+		return AcceptedAdmission{}, err
 	}
 	if a.Call.GasLimit == 0 || len(a.Call.Data) == 0 || input.MinimumSourceUntil.IsZero() {
-		return Admission{}, fmt.Errorf("%w: accepted intent requires gas, calldata and a staged-source deadline", ErrInvalid)
+		return AcceptedAdmission{}, fmt.Errorf("%w: accepted intent requires gas, calldata and a staged-source deadline", ErrInvalid)
 	}
-	entries, err := input.Evidence.bindEntries(a.Entries)
+	entries, sources, err := acceptanceEntries(input.Entries)
 	if err != nil {
-		return Admission{}, err
+		return AcceptedAdmission{}, err
 	}
 	var admissionID, datasetRef pgtype.UUID
 	err = s.begin(ctx, func(tx pgx.Tx) error {
@@ -170,13 +194,13 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (Admission, error)
 		if err != nil {
 			return err
 		}
-		if count != int64(len(a.Entries)) {
+		if count != int64(n) {
 			return ErrNotFound
 		}
 		if err := s.storage.ScheduleProtection(ctx, tx, entries.PieceCids, a.RequiredProfile); err != nil {
 			return err
 		}
-		if err := s.storage.AcceptStagedSources(ctx, tx, input.Evidence.Sources, input.MinimumSourceUntil); err != nil {
+		if err := s.storage.AcceptStagedSources(ctx, tx, sources, input.MinimumSourceUntil); err != nil {
 			return err
 		}
 		if err := claimNonces(ctx, tx, admissionID, a); err != nil {
@@ -188,7 +212,7 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (Admission, error)
 				Payer: common.HexToAddress(a.AddNonce.Payer), Payee: common.HexToAddress(a.Payee)}
 		}
 		if err := s.transactions.EnqueueClient(ctx, tx, admissionID, datasetRef,
-			a.Call, a.FWSS, int32(len(a.Entries)), a.DatasetID, precondition); err != nil {
+			a.Call, a.FWSS, int32(n), a.DatasetID, precondition); err != nil {
 			return err
 		}
 		if a.CreateNonce != nil && s.registerProofWork != nil {
@@ -199,16 +223,43 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (Admission, error)
 	if errors.Is(err, ErrConflict) {
 		// A uniqueness conflict rolled back all attempted claims and entries. Read
 		// the winner in a new snapshot, treating a create-only collision as conflict.
-		saved, lookupErr := s.lookupAcceptance(ctx, a)
+		saved, lookupErr := s.lookupAcceptance(ctx, a, entries.PieceCids)
 		if errors.Is(lookupErr, ErrNotFound) {
-			return Admission{}, ErrConflict
+			return AcceptedAdmission{}, ErrConflict
 		}
 		return saved, lookupErr
 	}
 	if err != nil {
-		return Admission{}, err
+		return AcceptedAdmission{}, err
 	}
-	return Admission{ID: admissionID.String(), DatasetRef: datasetRef, AdmissionData: a}, nil
+	return AcceptedAdmission{ID: admissionID.String(), DatasetRef: datasetRef}, nil
+}
+
+func acceptanceEntries(entries []AcceptanceEntry) (admission.CreateEntriesParams, []*storage.StagedSource, error) {
+	rows := admission.CreateEntriesParams{
+		UploadIds: make([]pgtype.UUID, len(entries)), PieceCids: make([][]byte, len(entries)),
+		ProviderIds: make([]string, len(entries)),
+	}
+	var sources []*storage.StagedSource
+	seen := make(map[*storage.StagedSource]struct{})
+	for i, entry := range entries {
+		if err := rows.UploadIds[i].Scan(entry.UploadID); err != nil || rows.UploadIds[i].String() != entry.UploadID {
+			return rows, nil, ErrNotFound
+		}
+		source := entry.Source
+		if source == nil || !bytes.Equal(entry.PieceCID, source.PieceCID) || source.Reference != "" ||
+			source.ObservedAt.IsZero() || !source.RetainedUntil.After(source.ObservedAt) {
+			return rows, nil, fmt.Errorf("%w: entry %d lacks matching direct-upload evidence", ErrInvalid, i)
+		}
+		// CreateEntries joins each upload against this provider, client and chain.
+		rows.ProviderIds[i], rows.PieceCids[i] = source.ProviderID, entry.PieceCID
+		// Different observations of the same key can carry different guarantees.
+		if _, ok := seen[source]; !ok {
+			seen[source] = struct{}{}
+			sources = append(sources, source)
+		}
+	}
+	return rows, sources, nil
 }
 
 func (s *Store) CurrentAdmissionBasis(ctx context.Context, chainID int64) (txmanager.Basis, error) {
@@ -349,8 +400,8 @@ func (k NonceKey) normalize() (NonceKey, error) {
 	return k, nil
 }
 
-func (a AdmissionData) normalize() (AdmissionData, error) {
-	if a.Client == "" || len(a.Binding) == 0 || len(a.Entries) == 0 || len(a.Entries) > math.MaxInt32 {
+func (a AdmissionData) normalize(entryCount int) (AdmissionData, error) {
+	if a.Client == "" || len(a.Binding) == 0 || entryCount == 0 || entryCount > math.MaxInt32 {
 		return a, fmt.Errorf("%w: acceptance needs a client, binding and supported entry count", ErrInvalid)
 	}
 	var err error
