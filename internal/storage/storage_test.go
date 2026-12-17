@@ -17,7 +17,6 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
-	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -76,42 +75,30 @@ func (p *protectionSP) Prepare(_ context.Context, intent Intent) ([]byte, error)
 	return json.Marshal(intent)
 }
 
-func (p *protectionSP) Submit(_ context.Context, request []byte) (string, error) {
+func (p *protectionSP) Submit(_ context.Context, datasetID uint64, body []byte) (string, error) {
 	var intent Intent
-	if err := json.Unmarshal(request, &intent); err != nil {
+	if err := json.Unmarshal(body, &intent); err != nil {
 		return "", err
+	}
+	if datasetID != intent.Creation.DataSetID {
+		return "", errors.New("AddPieces submitted to the wrong dataset")
 	}
 	p.adds = append(p.adds, intent)
 	if p.loseNextAdd {
 		p.loseNextAdd = false
 		return "", errLostProviderResponse
 	}
-	return hash(intent.Creation.DataSetID*100 + uint64(len(p.adds))), nil
+	return hash(datasetID*100 + uint64(len(p.adds))), nil
 }
 
-func (p *protectionSP) Observe(_ context.Context, request []byte, submitted string) (Observation, error) {
-	var intent Intent
-	if err := json.Unmarshal(request, &intent); err != nil {
-		return Observation{}, err
-	}
-	if submitted == "" {
-		return Observation{}, errors.New("observed backend operation without a saved status handle")
-	}
-	var batch int
+func (p *protectionSP) Observe(_ context.Context, datasetID uint64, pieceCount int, submitted string) (Observation, error) {
 	for i, add := range p.adds {
-		if add.ID == intent.ID {
-			batch = i + 1
-			break
+		batch := i + 1
+		if datasetID == add.Creation.DataSetID && pieceCount == len(add.PieceCIDs) && submitted == hash(datasetID*100+uint64(batch)) {
+			return Observation{TxHash: submitted, FirstID: testPieceIDBase + uint64(100*batch)}, nil
 		}
 	}
-	if batch == 0 {
-		return Observation{}, errors.New("no frozen AddPieces submitted")
-	}
-	block := intent.Creation.DataSetID*100 + uint64(batch)
-	if submitted != hash(block) {
-		return Observation{}, errors.New("observed a different AddPieces status resource")
-	}
-	return Observation{TxHash: submitted, FirstID: testPieceIDBase + uint64(100*batch)}, nil
+	return Observation{}, errors.New("observed a different AddPieces status resource")
 }
 
 func hash(n uint64) string { return fmt.Sprintf("0x%064x", n) }
@@ -125,14 +112,6 @@ func testPiece(t *testing.T, root byte) string {
 		t.Fatal(err)
 	}
 	return piece.String()
-}
-
-func testAssessment(ids ...string) *provider.Policy {
-	policy := new(provider.Policy)
-	for _, id := range ids {
-		policy.AddConfigured(provider.Configured{ID: provider.ID(id), Approved: true})
-	}
-	return policy
 }
 
 func installTestDeployment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, binding Binding) {
@@ -242,10 +221,10 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	registerTestDataset(t, ctx, left, "A", a.dataset)
 	bDataset := registerTestDataset(t, ctx, left, "B", b.dataset)
 	registerTestDataset(t, ctx, left, "C", c.dataset)
-	cfg := Config{Binding: binding, Assessment: testAssessment("A", "B", "C"), AuditBatch: matchBatchAudit, Providers: []Provider{
-		{ID: "A", Payee: testProviderPayee("A"), Operations: a, RetrievalURL: "https://a.test/piece"},
-		{ID: "B", Payee: testProviderPayee("B"), Operations: b, RetrievalURL: "https://b.test/piece"},
-		{ID: "C", Payee: testProviderPayee("C"), Operations: c, RetrievalURL: "https://c.test/piece"},
+	cfg := Config{Binding: binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+		{ID: "A", Payee: testProviderPayee("A"), Operations: a, RetrievalURL: "https://a.test/piece", ReplicaEligible: true},
+		{ID: "B", Payee: testProviderPayee("B"), Operations: b, RetrievalURL: "https://b.test/piece", ReplicaEligible: true},
+		{ID: "C", Payee: testProviderPayee("C"), Operations: c, RetrievalURL: "https://c.test/piece", ReplicaEligible: true},
 	}}
 	w, err := NewWorker(left, cfg)
 	if err != nil {
@@ -472,8 +451,7 @@ func TestPostgresProtectionReconcilesSharedDemandAndExactOutcomes(t *testing.T) 
 	// lost, D can repair directly from a remaining committed copy.
 	d := &protectionSP{id: "D", dataset: 24, pulls: make(map[string]PullRequest)}
 	registerTestDataset(t, ctx, right, "D", d.dataset)
-	cfg.Assessment = testAssessment("A", "B", "C", "D")
-	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Payee: testProviderPayee("D"), Operations: d, RetrievalURL: "https://d.test/piece"})
+	cfg.Providers = append(cfg.Providers, Provider{ID: "D", Payee: testProviderPayee("D"), Operations: d, RetrievalURL: "https://d.test/piece", ReplicaEligible: true})
 	future, err := NewWorker(right, cfg)
 	if err != nil {
 		t.Fatal(err)

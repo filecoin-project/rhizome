@@ -77,8 +77,8 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		close(returned)
 		return resultFor(req, "stale"), nil
 	}}
-	cfg := Config{Binding: binding, Assessment: testAssessment("B"), AuditBatch: matchBatchAudit, Providers: []Provider{
-		{ID: "B", Payee: testProviderPayee("B"), Operations: held},
+	cfg := Config{Binding: binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+		{ID: "B", Payee: testProviderPayee("B"), Operations: held, ReplicaEligible: true},
 		{ID: "A", Payee: testProviderPayee("A"), Operations: new(protectionSP)},
 	}}
 	worker, err := NewWorker(left, cfg)
@@ -178,10 +178,11 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 		t.Fatalf("stale pull must leave the new lease untouched and the backend operation unclaimed: untouched=%t queued=%t, %v", untouched, queued, err)
 	}
 
-	// Issued work remains recoverable even after the destination loses eligibility.
+	// Issued work remains recoverable even after both the dataset and provider become ineligible.
 	if _, err := right.pool.Exec(ctx, `UPDATE storage_datasets SET eligible = false WHERE id = $1::text::uuid`, datasetID); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Providers[0].ReplicaEligible = false
 	cfg.Providers[0].Operations = &controlledPullSP{protectionSP: protectionSP{id: "B"}, pull: func(_ context.Context, req PullRequest) (PullResult, error) {
 		if req != original {
 			return PullResult{}, errors.New("takeover changed the issued pull request")
@@ -215,10 +216,10 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 		return PullResult{PieceCID: req.PieceCID, StagingReference: req.ID,
 			RetrievalURL: "https://b.test/piece/" + req.PieceCID, RetainedUntil: time.Now().Add(time.Hour)}, nil
 	}}
-	w, err := NewWorker(f.second.store, Config{Binding: f.first.binding, Assessment: testAssessment("B"), AuditBatch: matchBatchAudit,
+	w, err := NewWorker(f.second.store, Config{Binding: f.first.binding, AuditBatch: matchBatchAudit,
 		Providers: []Provider{
 			{ID: "A", Payee: testProviderPayee("A"), Operations: f.sp},
-			{ID: "B", Payee: testProviderPayee("B"), Operations: destination},
+			{ID: "B", Payee: testProviderPayee("B"), Operations: destination, ReplicaEligible: true},
 		}})
 	if err != nil {
 		t.Fatal(err)

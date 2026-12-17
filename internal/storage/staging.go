@@ -56,7 +56,7 @@ func (w *Worker) advancePull(ctx context.Context, c ioClaim) error {
 			issuedAt = state.IssuedAt.Time
 			return fenceIO(ctx, tx, c)
 		}
-		if !state.CanIssue || sourceProvider.Operations == nil || !w.isEligible(pull.ProviderID) {
+		if !state.CanIssue || sourceProvider.Operations == nil || !provider.ReplicaEligible {
 			if err := q.FinishPull(ctx, storagesql.FinishPullParams{ID: c.id}); err != nil {
 				return err
 			}

@@ -32,7 +32,7 @@ func TestSignVerifierProofAndCancellation(t *testing.T) {
 	id, epoch := big.NewInt(7), big.NewInt(100)
 	advance := pdp.PackNextProvingPeriod(id, epoch, nil)
 	possess := pdp.PackProvePossession(id, proofs)
-	cancel := pdp.PackGetDataSetLeafCount(big.NewInt(12)) // No live dataset is needed to consume its nonce.
+	cancel := pdp.PackGetChallengeFinality()
 	aliased := bytes.Clone(possess)
 	copy(aliased[4+4*32:4+5*32], aliased[4+3*32:4+4*32])
 	overdeep := append([]contractevents.IPDPTypesProof(nil), proofs...)
@@ -66,7 +66,7 @@ func TestSignVerifierProofAndCancellation(t *testing.T) {
 		{"cancel", cancel, 0, 1_000_000_000, 0},
 		{"cancel with excessive gas", cancel, 0, 1_000_000_001, -32602},
 		{"cancel with value", cancel, 1, 250_000, -32602},
-		{"cancel with invalid ID", pdp.PackGetDataSetLeafCount(new(big.Int).Lsh(big.NewInt(1), 64)), 0, 250_000, -32602},
+		{"old cancellation selector", pdp.PackGetDataSetLeafCount(id), 0, 250_000, -32602},
 		{"cancel with trailing bytes", append(bytes.Clone(cancel), 0), 0, 250_000, -32602},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

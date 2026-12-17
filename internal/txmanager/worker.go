@@ -27,20 +27,19 @@ type transactionChain interface {
 	RecheckReceiptBlock(ctx context.Context, blockNumber uint64, blockHash common.Hash) (canonical, finalized bool, err error)
 	SenderNonce(ctx context.Context) (uint64, error)
 	Sign(ctx context.Context, nonce uint64, calldata []byte, value uint256.Int, gas uint64) (evm.Signed, error)
-	SignReplacement(ctx context.Context, original evm.Signed, calldata []byte, gas uint64) (evm.Signed, error)
+	SignCancellation(ctx context.Context, original evm.Signed) (evm.Signed, error)
 	Broadcast(ctx context.Context, attempt evm.Signed) error
 	Receipt(ctx context.Context, attempt evm.Signed, nonce uint64, calldata []byte, value uint256.Int) (*evm.Inclusion, error)
+	CancellationReceipt(ctx context.Context, attempt evm.Signed, nonce uint64) (*evm.Inclusion, error)
 	CheckAppend(context.Context, evm.AppendBinding) (bool, error)
 	CheckAppendInclusion(context.Context, evm.AppendBinding, *evm.Inclusion) (bool, error)
-	AppendCancellation(context.Context, uint64) (uint64, error)
 }
 
 // ProofPolicy interprets retained Proving actions. All calls run outside
 // database transactions; the executor owns the signed attempts and nonce.
 type ProofPolicy interface {
 	CheckProof(context.Context, pgtype.UUID, Call) (valid bool, err error)
-	ProofReceipt(context.Context, pgtype.UUID, Call, evm.Signed, uint64, bool) (*evm.Inclusion, error)
-	ProofCancellation(context.Context, pgtype.UUID, Call) (data []byte, gas uint64, err error)
+	ProofReceipt(context.Context, pgtype.UUID, Call, evm.Signed, uint64) (*evm.Inclusion, error)
 }
 
 type Worker struct {
@@ -228,26 +227,10 @@ func (a *Worker) checkValidity(ctx context.Context, claim Claim) (bool, error) {
 }
 
 func (a *Worker) cancelObsolete(ctx context.Context, claim Claim) error {
-	if claim.proof {
-		data, gas, err := a.proof.ProofCancellation(ctx, claim.requestID, claim.Call)
-		if err != nil {
-			return err
-		}
-		return a.issueCancellation(ctx, claim, data, gas)
-	}
-	dataset := claim.appendBinding.DatasetID
-	gas, err := a.chain.AppendCancellation(ctx, dataset)
-	if err != nil {
-		return err
-	}
-	return a.issueCancellation(ctx, claim, evm.AppendCancellationData(dataset), gas)
-}
-
-func (a *Worker) issueCancellation(ctx context.Context, claim Claim, data []byte, gas uint64) error {
 	if err := a.db.fenceAssignedNonce(ctx, claim); err != nil {
 		return err
 	}
-	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), data, gas)
+	signed, err := a.chain.SignCancellation(ctx, claim.Signed.evmAttempt())
 	if err != nil {
 		return err
 	}
@@ -296,10 +279,10 @@ func (a *Worker) reconcileReceipts(ctx context.Context, claim Claim) (found bool
 		var included *evm.Inclusion
 		var err error
 		switch {
-		case claim.proof:
-			included, err = a.proof.ProofReceipt(receiptCtx, claim.requestID, claim.Call, attempt, nonce, cancellation)
 		case cancellation:
-			included, err = a.chain.Receipt(receiptCtx, attempt, nonce, evm.AppendCancellationData(claim.appendBinding.DatasetID), uint256.Int{})
+			included, err = a.chain.CancellationReceipt(receiptCtx, attempt, nonce)
+		case claim.proof:
+			included, err = a.proof.ProofReceipt(receiptCtx, claim.requestID, claim.Call, attempt, nonce)
 		default:
 			included, err = a.chain.Receipt(receiptCtx, attempt, nonce, claim.Call.Data, claim.Call.Value)
 		}

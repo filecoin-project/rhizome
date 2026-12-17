@@ -1,5 +1,5 @@
 -- name: ReadBackendWork :one
-SELECT d.provider_id, d.payee, b.nonce, b.prepared,
+SELECT d.provider_id, d.payee, b.nonce,
     (b.issued_at IS NOT NULL)::boolean AS issued,
     coalesce(b.status_hash, '')::text AS status_hash, (b.abandoned_at IS NOT NULL)::boolean AS abandoned,
     b.plan_until, b.track_until, clock_timestamp()::timestamptz AS checked_at,
@@ -44,7 +44,7 @@ SELECT NOT EXISTS (
     ));
 
 -- name: MarkBackendIssued :exec
-UPDATE storage_batches SET issued_at = clock_timestamp(), prepared = sqlc.arg(prepared)::bytea
+UPDATE storage_batches SET issued_at = clock_timestamp(), signed_body = sqlc.arg(signed_body)::bytea
 WHERE id = sqlc.arg(id)::text::uuid;
 
 -- name: SaveBackendStatus :exec

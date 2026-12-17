@@ -11,6 +11,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
+	"github.com/filecoin-project/rhizome/internal/proving/proofwork"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -33,19 +34,13 @@ var (
 
 var errStaleObservation = errors.New("txmanager: chain branch changed during observation")
 
-// Wakes schedules the Client dataset without taking its domain lock.
-type Wakes struct {
-	Dataset func(ctx context.Context, tx pgx.Tx, datasetID pgtype.UUID) error
-}
-
 type Store struct {
-	pool  *pgxpool.Pool
-	q     *transactions.Queries
-	wakes Wakes
+	pool *pgxpool.Pool
+	q    *transactions.Queries
 }
 
-func NewStore(pool *pgxpool.Pool, wakes Wakes) *Store {
-	return &Store{pool: pool, q: transactions.New(pool), wakes: wakes}
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, q: transactions.New(pool)}
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -246,7 +241,7 @@ func (s *Store) stopBeforeIssue(ctx context.Context, c Claim) error {
 		if err := q.StopBeforeIssue(ctx, w.id); err != nil {
 			return err
 		}
-		return s.wake(ctx, w)
+		return w.wake(ctx)
 	})
 }
 
@@ -340,7 +335,7 @@ func (s *Store) RecordReceipt(ctx context.Context, c Claim, receipt Receipt, rec
 			return ErrConflict
 		}
 		if changed {
-			return s.wake(ctx, w)
+			return w.wake(ctx)
 		}
 		return nil
 	})
@@ -362,7 +357,7 @@ func (s *Store) ClearReceipt(ctx context.Context, c Claim, delay time.Duration) 
 		if err := q.ClearReceipt(ctx, transactions.ClearReceiptParams{ID: w.id, DelayUs: delay.Microseconds()}); err != nil {
 			return err
 		}
-		return s.wake(ctx, w)
+		return w.wake(ctx)
 	})
 }
 
@@ -378,7 +373,7 @@ func (s *Store) validateReceiptBranch(ctx context.Context, c Claim, finalized bo
 		if w.ValidatedBranch.Int64 == c.branch {
 			return nil
 		}
-		return s.wake(ctx, w)
+		return w.wake(ctx)
 	})
 }
 
@@ -396,12 +391,8 @@ type lockedWork struct {
 	tx pgx.Tx
 }
 
-func (s *Store) wake(ctx context.Context, w lockedWork) error {
-	if s.wakes.Dataset != nil {
-		return s.wakes.Dataset(ctx, w.tx, w.WakeKey)
-	}
-	assert.That(ctx, w.CallerModule != CallerProving, "proof dataset wake callback is configured", "operation_id", w.id)
-	return nil
+func (w lockedWork) wake(ctx context.Context) error {
+	return proofwork.WakeDataset(ctx, w.tx, w.WakeKey, w.ChainID)
 }
 
 func (s *Store) withClaimLocks(ctx context.Context, c Claim, sender bool, basis branchLock, apply func(*transactions.Queries, lockedWork) error) error {

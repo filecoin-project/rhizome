@@ -7,10 +7,8 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/filecoin-project/rhizome/internal/clientservice"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/protocol/contractevents"
@@ -50,61 +48,6 @@ func (a *Adapter) Receipt(ctx context.Context, attempt evm.Signed, chainID int64
 		return nil, err
 	}
 	return out, nil
-}
-
-// Cancellation prepares an inert same-nonce replacement against a fresh
-// canonical view. This call has no state effect whether it succeeds or reverts.
-func (a *Adapter) Cancellation(ctx context.Context, dataset uint64) ([]byte, uint64, error) {
-	data, err := cancellationData(dataset)
-	if err != nil {
-		return nil, 0, err
-	}
-	view, err := a.latest(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	selector := rpc.BlockNumberOrHashWithHash(view.BlockHash, true)
-	gas, err := a.estimate(ctx, call{From: a.cfg.Sender, To: a.cfg.Verifier, Data: data}, selector)
-	if err != nil && dataSetNotLive(err) {
-		// getDataSetLeafCount rejects with this selector before doing any
-		// work beyond its liveness check. A revert consumes the replacement
-		// nonce as well; eth_estimateGas cannot estimate reverting calls.
-		return data, 100_000_000, nil
-	}
-	return data, gas, err
-}
-
-func dataSetNotLive(err error) bool {
-	var rpcErr rpc.Error
-	var dataErr rpc.DataError
-	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != 3 || !errors.As(err, &dataErr) {
-		return false
-	}
-	selector := contractevents.PDPVerifierDataSetNotLiveErrorID()
-	return dataErr.ErrorData() == hexutil.Encode(selector[:4])
-}
-
-func cancellationData(dataset uint64) ([]byte, error) {
-	if dataset == 0 {
-		return nil, errors.New("a verifier dataset ID is required")
-	}
-	return pdp.PackGetDataSetLeafCount(uintArg(dataset)), nil
-}
-
-// ReceiptCancellation treats both statuses as canonical nonce consumption.
-func (a *Adapter) ReceiptCancellation(ctx context.Context, attempt evm.Signed, chainID int64, nonce, dataset uint64) (*evm.Inclusion, error) {
-	data, err := cancellationData(dataset)
-	if err != nil {
-		return nil, err
-	}
-	receipt, err := attempt.ReadReceipt(ctx, a.client, chainID, a.cfg.Sender, a.cfg.Verifier, nonce, data, uint256.Int{})
-	if err != nil || receipt == nil {
-		return nil, err
-	}
-	if len(receipt.Logs) != 0 {
-		return nil, errors.New("inert cancellation emitted logs")
-	}
-	return &evm.Inclusion{BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber, DataSetID: &dataset, Success: receipt.Success}, nil
 }
 
 func (a *Adapter) proofEffect(ctx context.Context, view evm.View, e expected, value uint256.Int, logs []*types.Log) (bool, error) {

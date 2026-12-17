@@ -1,7 +1,3 @@
--- name: RegisterDataset :exec
-INSERT INTO proof_dataset_work (dataset_id, chain_id) VALUES ($1, $2)
-ON CONFLICT (dataset_id) DO NOTHING;
-
 -- name: ClaimDataset :one
 WITH due AS (
     SELECT w.dataset_id FROM proof_dataset_work w
@@ -25,8 +21,9 @@ UPDATE proof_dataset_work SET lease_until = NULL,
         THEN clock_timestamp() + (sqlc.arg(delay_us)::bigint * interval '1 microsecond') END)
 WHERE dataset_id = sqlc.arg(dataset_id);
 
--- name: WakeDataset :execrows
-UPDATE proof_dataset_work SET due_at = least(due_at, clock_timestamp()) WHERE dataset_id = $1;
+-- name: WakeDataset :exec
+INSERT INTO proof_dataset_work (dataset_id, chain_id) VALUES ($1, $2)
+ON CONFLICT (dataset_id) DO UPDATE SET due_at = least(proof_dataset_work.due_at, excluded.due_at);
 
 -- name: HasOutstandingAction :one
 -- Pending requests and stale receipts block new work, including older

@@ -15,27 +15,18 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
-const dataSetsPath = "/pdp/data-sets"
-
-func (op Operation) valid() bool {
-	return op.DataSetID != 0 && len(op.Body) != 0 && op.PieceCount > 0 && op.PieceCount <= maxCalldata/128
-}
-
-func (op Operation) submitPath() string {
-	return dataSetsPath + "/" + strconv.FormatUint(op.DataSetID, 10) + "/pieces"
-}
-
-func (op Operation) statusPath(hash common.Hash) string {
-	return op.submitPath() + "/added/" + hash.Hex()
+func piecesPath(datasetID uint64) string {
+	return "/pdp/data-sets/" + strconv.FormatUint(datasetID, 10) + "/pieces"
 }
 
 // Submit issues one POST of the persisted body and returns the status key
 // from its 201 Location. Only the caller decides when to issue the request.
-func (c *Client) Submit(ctx context.Context, op Operation) (common.Hash, error) {
-	if !op.valid() {
+func (c *Client) Submit(ctx context.Context, datasetID uint64, body []byte) (common.Hash, error) {
+	if datasetID == 0 || len(body) == 0 {
 		return common.Hash{}, errors.New("invalid frozen backend operation")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+op.submitPath(), bytes.NewReader(op.Body))
+	path := piecesPath(datasetID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -52,10 +43,10 @@ func (c *Client) Submit(ctx context.Context, op Operation) (common.Hash, error) 
 	if len(location) == 1 {
 		u, err := url.Parse(location[0])
 		if err == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" {
-			path := u.EscapedPath()
-			if len(path) >= 66 {
-				hash, err := parseHash(path[len(path)-66:])
-				if err == nil && path == op.statusPath(hash) {
+			locationPath := u.EscapedPath()
+			if len(locationPath) >= 66 {
+				hash, err := parseHash(locationPath[len(locationPath)-66:])
+				if err == nil && locationPath == path+"/added/"+hash.Hex() {
 					return hash, nil
 				}
 			}
@@ -74,14 +65,14 @@ func parseHash(text string) (common.Hash, error) {
 
 // Observe reads only the saved Curio status resource. Negative results are
 // signals about the attempt, not a verdict about any previous confirmation.
-func (c *Client) Observe(ctx context.Context, op Operation, original common.Hash) (Observation, error) {
+func (c *Client) Observe(ctx context.Context, datasetID uint64, pieceCount int, original common.Hash) (Observation, error) {
 	if original == (common.Hash{}) {
 		return Observation{}, nil
 	}
-	if !op.valid() {
+	if datasetID == 0 || pieceCount <= 0 || pieceCount > maxCalldata/128 {
 		return Observation{}, errors.New("invalid frozen backend operation")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+op.statusPath(original), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+piecesPath(datasetID)+"/added/"+original.Hex(), nil)
 	if err != nil {
 		return Observation{}, err
 	}
@@ -114,7 +105,7 @@ func (c *Client) Observe(ctx context.Context, op Operation, original common.Hash
 	if decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return Observation{}, errors.New("invalid trailing data in Curio status response")
 	}
-	if wire.DataSetID != op.DataSetID || wire.PieceCount != op.PieceCount {
+	if wire.DataSetID != datasetID || wire.PieceCount != pieceCount {
 		return Observation{}, errors.New("Curio status does not match the backend dataset and piece count")
 	}
 	if got, err := parseHash(wire.TxHash); err != nil || got != original {
@@ -140,7 +131,7 @@ func (c *Client) Observe(ctx context.Context, op Operation, original common.Hash
 	default:
 		return Observation{}, fmt.Errorf("unrecognized Curio transaction status %q", wire.TxStatus)
 	}
-	if len(wire.ConfirmedPieceIDs) != op.PieceCount {
+	if len(wire.ConfirmedPieceIDs) != pieceCount {
 		return Observation{}, errors.New("Curio confirmed status lacks the expected piece assignments")
 	}
 	// Skiff can publish inferred assignments without observing a transaction.

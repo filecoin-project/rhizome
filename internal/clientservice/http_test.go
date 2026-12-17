@@ -206,49 +206,6 @@ func TestPreflightRoutesOnlyEnabledDeployment(t *testing.T) {
 	}
 }
 
-func TestConfiguredReplicaShortfallCombinesWithEvidence(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		external  *BackendEvidence
-		enough    bool
-		lookupErr error
-		skipRead  bool
-		want      BackendEvidence
-		wantErr   error
-	}{
-		{"destination shortfall overrides positive evidence", &BackendEvidence{Sufficient, Sufficient},
-			false, nil, false, BackendEvidence{Sufficient, KnownShortfall}, errBackendSPs},
-		{"observed capacity shortfall blocks without a read", &BackendEvidence{Unknown, KnownShortfall},
-			true, nil, true, BackendEvidence{Unknown, KnownShortfall}, errBackendSPs},
-		{"unknown remains unknown", nil,
-			true, nil, false, BackendEvidence{Unknown, Unknown}, nil},
-		{"positive evidence stays sufficient", &BackendEvidence{Sufficient, Sufficient},
-			true, nil, false, BackendEvidence{Sufficient, Sufficient}, nil},
-		{"funding takes precedence over capacity", &BackendEvidence{KnownShortfall, KnownShortfall},
-			false, nil, true, BackendEvidence{KnownShortfall, KnownShortfall}, errBackendFunds},
-		{"failed eligibility lookup is unavailable", nil,
-			false, errors.New("lookup failed"), false, BackendEvidence{Unknown, Unknown}, errUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := service{cfg: Config{
-				HasEnoughEligibleDestinations: func(context.Context, string) (bool, error) {
-					if tc.skipRead {
-						t.Fatal("read destinations despite a known shortfall")
-					}
-					return tc.enough, tc.lookupErr
-				},
-			}}
-			if tc.external != nil {
-				s.cfg.BackendEvidence = func() BackendEvidence { return *tc.external }
-			}
-			evidence, err := s.checkBackendEvidence(context.Background(), placementprofile.Standard)
-			if evidence != tc.want || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("evidence = %+v, error = %v; want %+v, %v", evidence, err, tc.want, tc.wantErr)
-			}
-		})
-	}
-}
-
 type preflightStore struct {
 	clientStore
 	deployment Deployment
@@ -400,8 +357,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, err, nil)
 	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
-	wakes := txmanager.Wakes{}
-	writerWork, worker := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
+	writerWork, worker := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	admissions := NewStore(pools[0], writerWork, storage.New(pools[0]))
 	reader := NewStore(pools[1], worker, storage.New(pools[1]))
 	db := &disconnectStore{Store: admissions, disconnect: disconnect}
@@ -416,9 +372,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	witnessReady, providerFound := true, false
 	var retentionLimit time.Time
 	var lookups, refreshes int
-	funding := Unknown
 	enoughDestinations := true
-	var capacityErr error
+	var destinationErr error
 	refresh := func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
 		refreshes++
 		if req.PieceCID != cid || req.StagingRef != "" {
@@ -438,12 +393,11 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 				return UploadProvider{ID: selectedID, RetrievalURL: retrievalPrefix,
 					Refresh: refresh}, providerFound && id == provider.ID(selectedID)
 			},
-			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding} },
 			HasEnoughEligibleDestinations: func(_ context.Context, profile string) (bool, error) {
 				if profile != placementprofile.Standard {
-					t.Fatalf("capacity assessed for the wrong profile: %q", profile)
+					t.Fatalf("destinations checked for the wrong profile: %q", profile)
 				}
-				return enoughDestinations, capacityErr
+				return enoughDestinations, destinationErr
 			},
 		},
 		db: db, chain: chain, obs: obs,
@@ -627,13 +581,11 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	// Enough time at refresh, but not if acceptance waits for its locks.
 	witnessReady, retentionLimit = true, time.Now().Add(core.cfg.MinimumRetention+retentionClockMargin+commitWait/2)
 	blocked(upload.ID, errSourceUnconfirmed)
-	retentionLimit, funding = time.Time{}, KnownShortfall
-	blocked(upload.ID, errBackendFunds)
-	funding, enoughDestinations = Unknown, false
+	retentionLimit, enoughDestinations = time.Time{}, false
 	blocked(upload.ID, errBackendSPs)
-	capacityErr = errors.New("eligibility read failed")
+	destinationErr = errors.New("eligibility read failed")
 	blocked(upload.ID, errUnavailable)
-	enoughDestinations, capacityErr = true, nil
+	enoughDestinations, destinationErr = true, nil
 
 	// Change the height response independently of the pinned head. This
 	// places the fork (or the failed read) at a specific preflight stage.
@@ -673,23 +625,23 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 
 	// A later fork, after the source refresh, must still block the local write.
-	readEvidence := core.cfg.BackendEvidence
-	core.cfg.BackendEvidence = func() BackendEvidence {
+	checkDestinations := core.cfg.HasEnoughEligibleDestinations
+	core.cfg.HasEnoughEligibleDestinations = func(ctx context.Context, profile string) (bool, error) {
 		wire.readHeight = readFork
-		return BackendEvidence{}
+		return checkDestinations(ctx, profile)
 	}
 	rejected(post(ctx, "42", upload.ID, data), http.StatusNotFound, ErrNotFound)
-	core.cfg.BackendEvidence, wire.readHeight = readEvidence, nil
+	core.cfg.HasEnoughEligibleDestinations, wire.readHeight = checkDestinations, nil
 	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 
 	// The second instance passes its initial replay lookup, then the first
-	// commits while the second is still checking funding.
+	// commits while the second is still checking eligible destinations.
 	var w *httptest.ResponseRecorder
 	contender := &service{cfg: core.cfg, db: reader, obs: obs, chain: chain,
 		deployment: core.deployment, client: core.client, payer: core.payer}
-	contender.cfg.BackendEvidence = func() BackendEvidence {
+	contender.cfg.HasEnoughEligibleDestinations = func(context.Context, string) (bool, error) {
 		w = post(requestCtx, "42", upload.ID, data)
-		return BackendEvidence{Funding: KnownShortfall}
+		return false, nil
 	}
 	appendRequest := evm.Request{Payer: cfg.Sender, DataSetID: new(datasetID), PieceCIDs: []string{cid, cid}, ExtraData: data}
 	recovered := must(contender.admit(ctx, appendRequest, []string{upload.ID, upload.ID}))(t)
@@ -752,12 +704,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		return UploadProvider{}, false
 	}
 	recoveryCfg.HasEnoughEligibleDestinations = func(context.Context, string) (bool, error) {
-		t.Fatal("accepted replay reran the capacity gate")
+		t.Fatal("accepted replay reran the destination check")
 		return false, nil
-	}
-	recoveryCfg.BackendEvidence = func() BackendEvidence {
-		t.Fatal("accepted replay reran the backend evidence gate")
-		return BackendEvidence{}
 	}
 	replayHandler := must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: chain}))(t)
 	preflight := func(dataset uint64, want evm.View) {

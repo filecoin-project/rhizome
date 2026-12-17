@@ -2,7 +2,6 @@ package curio
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -25,29 +24,22 @@ func NewOperations(commit *commitment.Client, staging *staging.Client, retrieval
 }
 
 func (p Operations) Prepare(ctx context.Context, intent storage.Intent) ([]byte, error) {
-	op, err := p.commit.PrepareAdd(ctx, backendInclusion(intent.Creation), intent.Nonce, intent.PieceCIDs)
+	body, err := p.commit.PrepareAdd(ctx, backendInclusion(intent.Creation), intent.Nonce, intent.PieceCIDs)
 	if errors.Is(err, commitment.ErrDatasetCreationLost) {
 		return nil, storage.ErrDatasetCreationLost
 	}
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(op)
+	return body, err
 }
 
-func (p Operations) Submit(ctx context.Context, request []byte) (string, error) {
-	var op commitment.Operation
-	if err := json.Unmarshal(request, &op); err != nil {
-		return "", err
-	}
-	hash, err := p.commit.Submit(ctx, op)
+func (p Operations) Submit(ctx context.Context, datasetID uint64, body []byte) (string, error) {
+	hash, err := p.commit.Submit(ctx, datasetID, body)
 	if err != nil {
 		return "", err
 	}
 	return hash.Hex(), nil
 }
 
-func (p Operations) Observe(ctx context.Context, request []byte, originalHash string) (storage.Observation, error) {
+func (p Operations) Observe(ctx context.Context, datasetID uint64, pieceCount int, originalHash string) (storage.Observation, error) {
 	if originalHash == "" {
 		return storage.Observation{}, nil
 	}
@@ -58,11 +50,7 @@ func (p Operations) Observe(ctx context.Context, request []byte, originalHash st
 	if hash == (common.Hash{}) {
 		return storage.Observation{}, errors.New("invalid Curio status transaction hash")
 	}
-	var op commitment.Operation
-	if err := json.Unmarshal(request, &op); err != nil {
-		return storage.Observation{}, err
-	}
-	result, err := p.commit.Observe(ctx, op, hash)
+	result, err := p.commit.Observe(ctx, datasetID, pieceCount, hash)
 	observed := storage.Observation{Failed: result.Failed, FirstID: result.FirstID}
 	if result.TxHash != (common.Hash{}) {
 		observed.TxHash = result.TxHash.Hex()

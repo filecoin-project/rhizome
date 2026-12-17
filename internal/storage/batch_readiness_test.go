@@ -29,8 +29,8 @@ func TestPostgresBatchFreezeRechecksWithdrawalAfterLock(t *testing.T) {
 	registerTestDataset(t, ctx, writer, "A", 21)
 	sp := &protectionSP{id: "A", dataset: 21}
 	w, err := NewWorker(freezer, Config{
-		Binding: binding, Assessment: testAssessment("A"), AuditBatch: matchBatchAudit,
-		Providers: []Provider{{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp}},
+		Binding: binding, AuditBatch: matchBatchAudit,
+		Providers: []Provider{{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp, ReplicaEligible: true}},
 	})
 	if err != nil {
 		t.Fatal(err)

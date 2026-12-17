@@ -1,8 +1,8 @@
 package storage
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -21,8 +21,8 @@ import (
 type backendTestSP struct {
 	protectionSP
 	onPrepare func(Intent) error
-	onSubmit  func(context.Context, []byte) (string, error)
-	onObserve func(Intent, string) (Observation, error)
+	onSubmit  func(context.Context, uint64, []byte) (string, error)
+	onObserve func(uint64, int, string) (Observation, error)
 }
 
 func (p *backendTestSP) Prepare(ctx context.Context, intent Intent) ([]byte, error) {
@@ -34,22 +34,18 @@ func (p *backendTestSP) Prepare(ctx context.Context, intent Intent) ([]byte, err
 	return p.protectionSP.Prepare(ctx, intent)
 }
 
-func (p *backendTestSP) Submit(ctx context.Context, req []byte) (string, error) {
+func (p *backendTestSP) Submit(ctx context.Context, datasetID uint64, body []byte) (string, error) {
 	if p.onSubmit != nil {
-		return p.onSubmit(ctx, req)
+		return p.onSubmit(ctx, datasetID, body)
 	}
-	return p.protectionSP.Submit(ctx, req)
+	return p.protectionSP.Submit(ctx, datasetID, body)
 }
 
-func (p *backendTestSP) Observe(ctx context.Context, req []byte, status string) (Observation, error) {
-	if p.onObserve == nil {
-		return p.protectionSP.Observe(ctx, req, status)
+func (p *backendTestSP) Observe(ctx context.Context, datasetID uint64, pieceCount int, status string) (Observation, error) {
+	if p.onObserve != nil {
+		return p.onObserve(datasetID, pieceCount, status)
 	}
-	var intent Intent
-	if err := json.Unmarshal(req, &intent); err != nil {
-		return Observation{}, err
-	}
-	return p.onObserve(intent, status)
+	return p.protectionSP.Observe(ctx, datasetID, pieceCount, status)
 }
 
 type backendTest struct {
@@ -72,8 +68,8 @@ func newBackendTest(t *testing.T) *backendTest {
 		FilecoinPay: fmt.Sprintf("0x%040x", 3), Payer: fmt.Sprintf("0x%040x", 4)}
 	installTestDeployment(t, ctx, pools[0], binding)
 	sp := &backendTestSP{protectionSP: protectionSP{id: "A", dataset: math.MaxUint64}}
-	cfg := Config{Binding: binding, Assessment: testAssessment("A"), AuditBatch: matchBatchAudit, Providers: []Provider{
-		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp},
+	cfg := Config{Binding: binding, AuditBatch: matchBatchAudit, Providers: []Provider{
+		{ID: "A", Payee: testProviderPayee("A"), RetrievalURL: "https://a.test/piece", Operations: sp, ReplicaEligible: true},
 	}}
 	first, err := NewWorker(New(pools[0]), cfg)
 	if err != nil {
@@ -270,7 +266,7 @@ func TestPostgresBackendLostLocationReplansWithoutResubmitting(t *testing.T) {
 	if err := f.first.advanceBackend(f.ctx, f.claim(first)); !errors.Is(err, errLostProviderResponse) {
 		t.Fatalf("lost first POST: %v", err)
 	}
-	f.sp.onObserve = func(Intent, string) (Observation, error) {
+	f.sp.onObserve = func(uint64, int, string) (Observation, error) {
 		return Observation{}, errors.New("attempted discovery without an attributed status Location")
 	}
 	f.advance(f.second, first) // Before the budget ends, do not POST or observe.
@@ -306,14 +302,22 @@ func TestPostgresBackendTakeoverFencesPossiblyIssuedPOST(t *testing.T) {
 	pause, entered, resume := f.pauseBackend()
 	defer resume()
 	var posts atomic.Int32
-	f.sp.onSubmit = func(ctx context.Context, req []byte) (string, error) {
+	f.sp.onSubmit = func(ctx context.Context, datasetID uint64, body []byte) (string, error) {
 		if posts.Add(1) != 1 {
 			return "", errors.New("duplicate POST for one authorization")
+		}
+		var saved []byte
+		if err := f.second.store.pool.QueryRow(ctx, `SELECT signed_body FROM storage_batches
+			WHERE id = $1::text::uuid AND issued_at IS NOT NULL AND status_hash IS NULL`, id).Scan(&saved); err != nil {
+			return "", err
+		}
+		if !bytes.Equal(saved, body) {
+			return "", errors.New("POST body differs from the signed body persisted at issue")
 		}
 		if err := pause(); err != nil {
 			return "", err
 		}
-		return f.sp.protectionSP.Submit(ctx, req)
+		return f.sp.protectionSP.Submit(ctx, datasetID, body)
 	}
 	c := f.claim(id)
 	done := f.startBackend(c, entered)
@@ -540,10 +544,10 @@ func TestPostgresBackendSavedHashTracksLateSuccessAndReorg(t *testing.T) {
 	f.advance(f.first, old)
 	var calls int
 	var success, orphan bool
-	f.sp.onObserve = func(intent Intent, status string) (Observation, error) {
+	f.sp.onObserve = func(datasetID uint64, pieceCount int, status string) (Observation, error) {
 		calls++
-		if intent.ID != old || status != hash(f.sp.dataset*100+1) {
-			return Observation{}, fmt.Errorf("takeover used wrong frozen status resource: %s %s", intent.ID, status)
+		if datasetID != f.sp.dataset || pieceCount != 1 || status != hash(f.sp.dataset*100+1) {
+			return Observation{}, fmt.Errorf("takeover used wrong frozen status resource: dataset %d, count %d, hash %s", datasetID, pieceCount, status)
 		}
 		if orphan {
 			return Observation{Failed: true}, nil
@@ -604,7 +608,7 @@ func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 	// determined by the expired reservation, not the time takeover sees it.
 	f.exec(`UPDATE storage_batches SET plan_until = statement_timestamp() - interval '16 minutes'
 		WHERE id = $1::text::uuid`, id)
-	f.sp.onObserve = func(Intent, string) (Observation, error) {
+	f.sp.onObserve = func(uint64, int, string) (Observation, error) {
 		return Observation{}, errors.New("polled unresolved backend status past its deadline")
 	}
 	f.advance(f.second, id)
@@ -621,7 +625,7 @@ func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 
 func TestPostgresBackendReusesVerifierIDOnlyAfterPositiveLoss(t *testing.T) {
 	f := newBackendTest(t)
-	f.sp.onObserve = func(_ Intent, saved string) (Observation, error) {
+	f.sp.onObserve = func(_ uint64, _ int, saved string) (Observation, error) {
 		return Observation{TxHash: saved, FirstID: testPieceIDBase}, nil
 	}
 	first := f.newBatch()
@@ -693,7 +697,7 @@ func TestPostgresBackendReusesVerifierIDOnlyAfterPositiveLoss(t *testing.T) {
 	if got, err := f.second.Progress(f.ctx, replacementPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
 		t.Fatalf("reused verifier and piece IDs did not establish protection on the replacement: %+v, %v", got, err)
 	}
-	f.sp.onObserve = func(Intent, string) (Observation, error) {
+	f.sp.onObserve = func(uint64, int, string) (Observation, error) {
 		return Observation{}, errors.New("polled an Add after loss of its exact parent")
 	}
 	f.advance(f.second, first)
@@ -752,7 +756,7 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 		return AuditUnknown, errors.New("matching assignment was unexpectedly audited again")
 	}
 	f.advance(f.second, first) // Ordinary Curio status polling, not a chain read.
-	f.sp.onObserve = func(Intent, string) (Observation, error) { return Observation{Failed: true}, nil }
+	f.sp.onObserve = func(uint64, int, string) (Observation, error) { return Observation{Failed: true}, nil }
 	f.advance(f.second, first)
 	f.second.auditBatch = matchBatchAudit
 	f.advance(f.second, first)
@@ -763,7 +767,7 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 	f.advance(f.second, first)
 	f.sp.onObserve = nil
 	f.advance(f.second, first) // Curio agrees again.
-	f.sp.onObserve = func(Intent, string) (Observation, error) { return Observation{Failed: true}, nil }
+	f.sp.onObserve = func(uint64, int, string) (Observation, error) { return Observation{Failed: true}, nil }
 	f.advance(f.second, first) // A later disagreement requests a new audit.
 	f.second.auditBatch = func(context.Context, BatchAudit) (AuditResult, error) {
 		audits++
@@ -919,15 +923,15 @@ func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {
 		f.advance(f.first, id)
 	}
 	orphan := false
-	f.sp.onObserve = func(intent Intent, saved string) (Observation, error) {
+	f.sp.onObserve = func(_ uint64, _ int, saved string) (Observation, error) {
 		firstID := uint64(math.MaxUint64)
-		switch intent.ID {
-		case first:
+		switch saved {
+		case hash(f.sp.dataset*100 + 1):
 			if orphan {
 				return Observation{Failed: true}, nil
 			}
 			firstID -= batchLimit - 1
-		case adjacent:
+		case hash(f.sp.dataset*100 + 3):
 			firstID -= batchLimit
 		}
 		return Observation{TxHash: saved, FirstID: firstID}, nil

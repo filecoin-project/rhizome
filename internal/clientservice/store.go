@@ -31,11 +31,10 @@ type Storage interface {
 }
 
 type Store struct {
-	pool              *pgxpool.Pool
-	q                 *admission.Queries
-	transactions      *txmanager.Store
-	storage           Storage
-	registerProofWork func(context.Context, pgx.Tx, pgtype.UUID, int64) error
+	pool         *pgxpool.Pool
+	q            *admission.Queries
+	transactions *txmanager.Store
+	storage      Storage
 }
 
 func NewStore(pool *pgxpool.Pool, transactions *txmanager.Store, backend Storage) *Store {
@@ -43,12 +42,6 @@ func NewStore(pool *pgxpool.Pool, transactions *txmanager.Store, backend Storage
 		panic("store: admission requires Storage")
 	}
 	return &Store{pool: pool, q: admission.New(pool), transactions: transactions, storage: backend}
-}
-
-// WithProofWorkRegister installs the thin work-row registration callback before serving.
-func (s *Store) WithProofWorkRegister(register func(context.Context, pgx.Tx, pgtype.UUID, int64) error) *Store {
-	s.registerProofWork = register
-	return s
 }
 
 func (s *Store) begin(ctx context.Context, fn func(pgx.Tx) error) error {

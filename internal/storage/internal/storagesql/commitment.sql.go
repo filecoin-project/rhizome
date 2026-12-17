@@ -169,17 +169,17 @@ func (q *Queries) LockBatchTarget(ctx context.Context, id string) (LockBatchTarg
 }
 
 const markBackendIssued = `-- name: MarkBackendIssued :exec
-UPDATE storage_batches SET issued_at = clock_timestamp(), prepared = $1::bytea
+UPDATE storage_batches SET issued_at = clock_timestamp(), signed_body = $1::bytea
 WHERE id = $2::text::uuid
 `
 
 type MarkBackendIssuedParams struct {
-	Prepared []byte
-	ID       string
+	SignedBody []byte
+	ID         string
 }
 
 func (q *Queries) MarkBackendIssued(ctx context.Context, arg MarkBackendIssuedParams) error {
-	_, err := q.db.Exec(ctx, markBackendIssued, arg.Prepared, arg.ID)
+	_, err := q.db.Exec(ctx, markBackendIssued, arg.SignedBody, arg.ID)
 	return err
 }
 
@@ -214,7 +214,7 @@ func (q *Queries) OverlappingAssignment(ctx context.Context, arg OverlappingAssi
 }
 
 const readBackendWork = `-- name: ReadBackendWork :one
-SELECT d.provider_id, d.payee, b.nonce, b.prepared,
+SELECT d.provider_id, d.payee, b.nonce,
     (b.issued_at IS NOT NULL)::boolean AS issued,
     coalesce(b.status_hash, '')::text AS status_hash, (b.abandoned_at IS NOT NULL)::boolean AS abandoned,
     b.plan_until, b.track_until, clock_timestamp()::timestamptz AS checked_at,
@@ -232,7 +232,6 @@ type ReadBackendWorkRow struct {
 	ProviderID          string
 	Payee               string
 	Nonce               uint64
-	Prepared            []byte
 	Issued              bool
 	StatusHash          string
 	Abandoned           bool
@@ -261,7 +260,6 @@ func (q *Queries) ReadBackendWork(ctx context.Context, id string) (ReadBackendWo
 		&i.ProviderID,
 		&i.Payee,
 		&i.Nonce,
-		&i.Prepared,
 		&i.Issued,
 		&i.StatusHash,
 		&i.Abandoned,

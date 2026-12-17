@@ -19,12 +19,6 @@ type AppendCreation struct {
 	Block     evm.View
 }
 
-type AppendPrecondition struct {
-	Creation        AppendCreation
-	ClientDatasetID uint256.Int
-	Payer, Payee    common.Address
-}
-
 // ErrCreationNotFound means the exact dataset creation is no longer applicable.
 var ErrCreationNotFound = errors.New("txmanager: dataset creation not found")
 

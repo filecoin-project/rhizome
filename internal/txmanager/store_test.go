@@ -23,6 +23,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -51,14 +52,8 @@ func savedRequest(t *testing.T, ctx context.Context, store *txmanager.Store, id 
 	return must(store.GetRequest(ctx, uid))(t)
 }
 
-func newTxStore(pool *pgxpool.Pool) *txmanager.Store {
-	return txmanager.NewStore(pool, txmanager.Wakes{
-		Dataset: proving.WakeDataset,
-	})
-}
-
 func admissionsForTest(pool *pgxpool.Pool, work *txmanager.Store) *clientservice.Store {
-	return clientservice.NewStore(pool, work, storage.New(pool)).WithProofWorkRegister(proving.RegisterDataset)
+	return clientservice.NewStore(pool, work, storage.New(pool))
 }
 
 var deployment = clientservice.Deployment{ChainID: 314159, FWSS: "0x" + strings.Repeat("a", 40)}
@@ -193,7 +188,7 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	requireError(t, postgres.Migrate(ctx, pool), nil)
 	otherFWSS := "0x" + strings.Repeat("b", 40)
 	installDeployment(t, ctx, pool, deployment.FWSS)
-	work := newTxStore(pool)
+	work := txmanager.NewStore(pool)
 	admissions := admissionsForTest(pool, work)
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	var orphan pgtype.UUID
@@ -210,22 +205,11 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 	})
 	requireError(t, err, txmanager.ErrInvalid)
 
-	// A locked source veto must not register proof work for an unaccepted creation.
 	expiring := input
 	expiring.MinimumSourceUntil = input.Entries[0].Source.RetainedUntil.Add(time.Second)
 	_, err = admissions.Accept(ctx, expiring)
 	requireError(t, err, storage.ErrStagedSourceUnavailable)
-	var registered bool
-	requireError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM proof_dataset_work)`).Scan(&registered), nil)
-	if registered {
-		t.Fatal("failed admission registered proof work")
-	}
 	accepted := must(admissions.Accept(ctx, input))(t)
-	requireError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM proof_dataset_work WHERE dataset_id = $1)`,
-		accepted.DatasetRef).Scan(&registered), nil)
-	if !registered {
-		t.Fatal("accepted creation did not register proof work")
-	}
 	var requestID pgtype.UUID
 	requireError(t, requestID.Scan(accepted.ID), nil)
 	for _, invalid := range []struct {
@@ -292,7 +276,7 @@ func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
 	changed.ChainID = otherChain
 	requireError(t, claim(pools[1], txmanager.CallerClient, admission, changed), nil)
 
-	reader := newTxStore(pools[0])
+	reader := txmanager.NewStore(pools[0])
 	for _, want := range []struct {
 		chainID int64
 		owner   string
@@ -313,7 +297,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
+	workOne, workTwo := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	uploads := scopedUploads(t, ctx, one)
 	target := seedAppendTarget(t, ctx, pools[0], one, workOne, uploads, math.MaxUint64, 0)
@@ -479,15 +463,18 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 }
 
 func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
-	ctx, pools := testdb.Postgres(t, 1)
+	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	work := newTxStore(pools[0])
+	work := txmanager.NewStore(pools[0])
 	admissions := admissionsForTest(pools[0], work)
 	input := acceptance(scopedUploads(t, ctx, admissions), 81)
 	op := must(admissions.Accept(ctx, input))(t)
 
 	cfg := proofConfig(input.Call)
+	queue := proving.NewStore(pools[1])
+	_, err := queue.Claim(ctx, cfg.ChainID, time.Minute)
+	requireError(t, err, proving.ErrNotFound)
 	claim := txfixture.Claim(t, ctx, work, cfg, op.ID)
 	must(work.AssignNonce(ctx, claim, 1))(t)
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("a", 64), Raw: []byte{0x01}}
@@ -505,17 +492,30 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 
 	receipt := txmanager.Receipt{TxHash: signed.Hash, BlockHash: "0x" + strings.Repeat("1", 64), BlockNumber: 100, Success: true,
 		DatasetID: new(uint64(0)), PieceIDs: []uint64{1, 2, 3}}
-	// If publication cannot wake the caller, the claim can still publish.
-	withoutWake := txmanager.NewStore(pools[0], txmanager.Wakes{Dataset: func(context.Context, pgx.Tx, pgtype.UUID) error {
-		return txmanager.ErrInvalid
-	}})
-	unpublished := receipt
-	unpublished.BlockHash = "0x" + strings.Repeat("3", 64)
-	requireError(t, withoutWake.RecordReceipt(ctx, claim, unpublished, 0), txmanager.ErrInvalid)
+	// A failed first wake must roll back the receipt and leave the claim usable.
+	_, err = pools[0].Exec(ctx, `ALTER TABLE proof_dataset_work ADD CONSTRAINT reject_wake CHECK (due_at IS NULL)`)
+	requireError(t, err, nil)
+	var pgErr *pgconn.PgError
+	if err := work.RecordReceipt(ctx, claim, receipt, 0); !errors.As(err, &pgErr) || pgErr.ConstraintName != "reject_wake" {
+		t.Fatalf("first wake did not hit the injected constraint: %v", err)
+	}
 	assertStatus(nil, false)
+	_, err = queue.Claim(ctx, cfg.ChainID, time.Minute)
+	requireError(t, err, proving.ErrNotFound)
+	_, err = pools[0].Exec(ctx, `ALTER TABLE proof_dataset_work DROP CONSTRAINT reject_wake`)
+	requireError(t, err, nil)
 
-	requireError(t, work.RecordReceipt(ctx, claim, receipt, 0), nil)
+	// The first wake's FK check must coexist with the Client dataset write lock.
+	requireError(t, pgx.BeginFunc(ctx, pools[1], func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT id FROM client_datasets WHERE id = $1 FOR NO KEY UPDATE`, op.DatasetRef); err != nil {
+			return err
+		}
+		deadline, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return work.RecordReceipt(deadline, claim, receipt, 0)
+	}), nil)
 	assertStatus(receipt.DatasetID, true)
+	must(queue.Claim(ctx, cfg.ChainID, time.Minute))(t)
 	current := savedRequest(t, ctx, work, op.ID)
 	var target *uint64
 	requireError(t, pools[0].QueryRow(ctx, `SELECT expected_dataset_id FROM tx_requests WHERE id = $1`, current.ID).Scan(&target), nil)

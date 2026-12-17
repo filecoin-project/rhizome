@@ -66,6 +66,8 @@ Evaluate backend funding and three-SP capacity solely from existing module views
 
 Exact client preflight, suitable Upload-SP selection, and the [parked-source checks](execution-and-integrations.md#parked-source-evidence) still apply. Continue normal assessment, monitoring, and backend-operation validation. Accepted obligations survive later shortfalls and uncertainty.
 
+The current service checks eligible registered destinations for the required profile. A failed lookup is retryable without establishing a shortfall. No installed producer supplies backend funding evidence to admission.
+
 ## Incoming-rail settlement
 
 The settlement workflow below is a design, not an implemented worker.

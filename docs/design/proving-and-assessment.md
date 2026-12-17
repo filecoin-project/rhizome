@@ -35,7 +35,7 @@ Bind a round plan to its sender, listener, period, effective window, challenge i
 
 Client owns the dataset binding. Proving owns one scheduling row per Client dataset (due time, lease, generation) and action records with exact preconditions. Read applicable outcomes from Transaction management; there is no applied revision or local pending slot.
 
-- A wake updates the existing scheduling row; it must not invent a managed dataset. A dataset's live lease fences local writes, not provider requests or chain observations.
+- Acceptance does not schedule proof work. The first outcome wake creates the scheduling row for the existing Client dataset; later wakes preserve its lease and generation. A live lease fences local writes, not provider requests or chain observations.
 - Bind each action to its own proof context or period transition and exact call, not a replacement plan. An unresolved incompatible request, including an older one reopened by a fork, blocks new work.
 - Initially collect witnesses and assemble the proof in memory under the dataset lease. A crash before enqueue recollects against current chain inputs within the original time budget. A crash after enqueue recovers the exact durable action and call; it does not recollect to rewrite it.
 - Persist an active round and verified partial witnesses only if measured recollection on takeover cannot meet the deadline. This checkpoint is not implemented. If needed, bind checkpoints to the exact plan and scope, and fence against round replacement and ownership changes. Reuse only validated slots in a still-applicable round; never search historical plans for a replacement round. Do not retain credentials or log witness bytes.
@@ -44,7 +44,7 @@ Client owns the dataset binding. Proving owns one scheduling row per Client data
 
 Proving claims the dataset work key using the [shared wake and lease protocol](execution-and-integrations.md#claims-and-concurrent-wakes). A future challenge schedules a wake without occupying a worker slot or keeping the lease.
 
-Changed Client and Proving outcomes, including restored applicability, wake the dataset scheduling row in the same commit without taking the dataset lock. A single wake covers all outstanding requests. Proving reads current chain state and outcomes; it does not apply the wake as a domain event.
+Changed Client and Proving outcomes, including restored applicability, wake the dataset in the same commit. First insertion checks the dataset foreign key without taking the Client dataset write lock. A single wake covers all outstanding requests. Proving reads current chain state and outcomes; it does not apply the wake as a domain event.
 
 On a known fork, make affected datasets due through bounded schedule reconciliation. Transaction management makes its stale outcomes due for revalidation, including resolved actions. Do not mark an unreconciled schedule current merely because it was woken. Normal head advances need not enumerate every dataset, and a stale wake cannot reactivate a terminated dataset.
 

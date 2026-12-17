@@ -1,5 +1,6 @@
--- name: BoundAdmissionClient :one
-SELECT a.client FROM client_admissions a
+-- name: BoundAdmissionRoute :one
+SELECT a.client, d.payer, d.payee FROM client_admissions a
+JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
 JOIN chain_networks n ON n.chain_id = a.chain_id
 WHERE a.id = sqlc.arg(id)
   AND a.chain_id = sqlc.arg(chain_id)::bigint AND n.fwss = sqlc.arg(fwss)::text

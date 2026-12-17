@@ -19,7 +19,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	requests := newTxStore(pools[0])
+	requests := txmanager.NewStore(pools[0])
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
 	admissionSigned := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
@@ -45,7 +45,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 			return false
 		},
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
 	pass := func(calls ...string) {
 		t.Helper()
 		chain.want = calls
@@ -108,7 +108,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	ctx, pools := testdb.Postgres(t, 2)
 	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
 	installDeployment(t, ctx, pools[0], deployment.FWSS)
-	requests := newTxStore(pools[0])
+	requests := txmanager.NewStore(pools[0])
 	lower, call := enqueueProof(t, ctx, pools[0], requests)
 	obs, logger := workerTelemetry(t, ctx)
 
@@ -117,16 +117,16 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
 	policy := &proofPolicyFixture{t: t, id: lower, call: call, valid: true, original: older, nonce: 31}
 	want := older
-	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 31}}
+	chain := &takeoverChain{t: t, nonce: 31}
 	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
 		if want.Hash == newer.Hash && nonce != 32 {
 			t.Fatalf("takeover signed nonce %d, want reserved nonce 32", nonce)
 		}
 		return want
 	}
-	chain.replace = func(raw, _ []byte, _ uint64) evm.Signed {
-		if !bytes.Equal(raw, newer.Raw) {
-			t.Fatalf("replacement used wrong original: %x", raw)
+	chain.replace = func(attempt evm.Signed) evm.Signed {
+		if attempt.Hash != newer.Hash || !bytes.Equal(attempt.Raw, newer.Raw) {
+			t.Fatalf("replacement used wrong original: %+v", attempt)
 		}
 		return cancel
 	}
@@ -136,7 +136,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 		}
 		return nil
 	}
-	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	worker := txmanager.New(txmanager.NewStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
 	wakeOnly := func(id string) {
 		t.Helper()
 		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = CASE WHEN id = $1::text::uuid
@@ -165,7 +165,7 @@ func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.
 
 	// The first owner reserved, then stopped before signing.
 	policy.id, _ = enqueueProof(t, ctx, pools[0], requests)
-	policy.original, policy.cancel, policy.nonce = newer, cancel, 32
+	policy.original, policy.nonce = newer, 32
 	reserved := txfixture.Claim(t, ctx, requests, proofConfig(call), policy.id.String())
 	if nonce := must(requests.AssignNonce(ctx, reserved, 31))(t); nonce != 32 {
 		t.Fatalf("reserved nonce %d, want 32", nonce)

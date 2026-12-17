@@ -87,25 +87,10 @@ func (w *Worker) CheckProof(ctx context.Context, id pgtype.UUID, call txmanager.
 	return err == nil, err
 }
 
-func (w *Worker) ProofReceipt(ctx context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64, cancellation bool) (*evm.Inclusion, error) {
-	if cancellation {
-		op, err := w.saved.GetAction(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		return w.proving.ReceiptCancellation(ctx, attempt, w.chainCfg.ChainID, nonce, op.Incarnation.VerifierDatasetID)
-	}
+func (w *Worker) ProofReceipt(ctx context.Context, id pgtype.UUID, call txmanager.Call, attempt evm.Signed, nonce uint64) (*evm.Inclusion, error) {
 	action, original, err := w.restoreProof(ctx, id, call)
 	if err != nil {
 		return nil, err
 	}
 	return w.proving.Receipt(ctx, attempt, w.chainCfg.ChainID, nonce, action, original)
-}
-
-func (w *Worker) ProofCancellation(ctx context.Context, id pgtype.UUID, call txmanager.Call) ([]byte, uint64, error) {
-	action, _, err := w.restoreProof(ctx, id, call)
-	if err != nil {
-		return nil, 0, err
-	}
-	return w.proving.Cancellation(ctx, action.Dataset())
 }

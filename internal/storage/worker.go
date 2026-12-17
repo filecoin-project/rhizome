@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
-	"github.com/filecoin-project/rhizome/internal/provider"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
@@ -35,29 +34,29 @@ const (
 // Operations executes exact provider effects and observes their attributed
 // outcomes. Pull and Refresh may replay the same stable identity and exact
 // request. Prepare verifies the destination and signs without issuing; on
-// success it returns a nonempty exact request. Submit sends that persisted
-// request unchanged at most once and on success returns a valid status hash.
-// Observe uses the saved provider status handle, not the chain. Unknown does
-// not prove loss.
+// success it returns a nonempty signed body. Submit sends that persisted body
+// unchanged to the frozen dataset at most once and returns a valid status hash
+// on success. Observe correlates the saved handle to the frozen dataset and
+// entry count, without reading the signed body or the chain.
 type Operations interface {
 	Pull(context.Context, PullRequest) (PullResult, error)
 	Refresh(context.Context, RefreshRequest) (RefreshResult, error)
 	Prepare(context.Context, Intent) ([]byte, error)
-	Submit(ctx context.Context, request []byte) (string, error)
-	Observe(ctx context.Context, request []byte, originalHash string) (Observation, error)
+	Submit(ctx context.Context, datasetID uint64, body []byte) (string, error)
+	Observe(ctx context.Context, datasetID uint64, pieceCount int, originalHash string) (Observation, error)
 }
 
 type Provider struct {
-	ID           string
-	Payee        string // Verified configured backend payee; not a URL-derived identity.
-	Operations   Operations
-	RetrievalURL string // Trusted base, without a PieceCID appended.
+	ID              string
+	Payee           string // Verified configured backend payee; not a URL-derived identity.
+	Operations      Operations
+	RetrievalURL    string // Trusted base, without a PieceCID appended.
+	ReplicaEligible bool   // Configured eligibility for new replicas only.
 }
 
 type Config struct {
 	Binding    Binding
 	Providers  []Provider
-	Assessment *provider.Policy
 	AuditBatch func(context.Context, BatchAudit) (AuditResult, error)
 	Logger     *slog.Logger
 }
@@ -149,9 +148,6 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Assessment == nil {
-		return nil, errors.New("storage provider assessment is required")
-	}
 	if cfg.AuditBatch == nil {
 		return nil, errors.New("backend batch audit reader is required")
 	}
@@ -174,11 +170,11 @@ func NewWorker(s *Store, cfg Config) (*Worker, error) {
 		p.Payee = strings.ToLower(p.Payee)
 		w.providers[p.ID] = p
 	}
-	w.bindings = projectProviderSQLBindings(w.providers, cfg.Assessment)
+	w.bindings = projectProviderSQLBindings(w.providers)
 	return w, nil
 }
 
-func projectProviderSQLBindings(providers map[string]Provider, assessment *provider.Policy) providerSQLBindings {
+func projectProviderSQLBindings(providers map[string]Provider) providerSQLBindings {
 	var bindings providerSQLBindings
 	bindings.routes.providers = make([]string, 0, len(providers))
 	bindings.routes.bases = make([]string, 0, len(providers))
@@ -186,17 +182,12 @@ func projectProviderSQLBindings(providers map[string]Provider, assessment *provi
 		p := providers[id]
 		bindings.routes.providers = append(bindings.routes.providers, p.ID)
 		bindings.routes.bases = append(bindings.routes.bases, p.RetrievalURL)
-		if assessment.EligibleReplica(provider.ID(p.ID)) {
+		if p.ReplicaEligible {
 			bindings.eligible.providers = append(bindings.eligible.providers, p.ID)
 			bindings.eligible.payees = append(bindings.eligible.payees, p.Payee)
 		}
 	}
 	return bindings
-}
-
-func (w *Worker) isEligible(providerID string) bool {
-	_, ok := slices.BinarySearch(w.bindings.eligible.providers, providerID)
-	return ok
 }
 
 // Run stops starting work at claimCtx cancellation. SQL planning and freezing

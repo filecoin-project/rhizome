@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
@@ -48,8 +47,8 @@ func (s *Store) RequiredScopes(ctx context.Context) ([]ExecutionScope, error) {
 // EnqueueClient stores the exact call under the new admission's ID in the acceptance transaction.
 // For an append, the transaction must hold the shared lock from LockBasis.
 func (s *Store) EnqueueClient(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUID, call Call,
-	fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) error {
-	return s.enqueue(ctx, tx, id, CallerClient, wake, call, fwss, entryCount, datasetID, appendPin)
+	fwss string, entryCount int32, datasetID *uint64, creation *AppendCreation) error {
+	return s.enqueue(ctx, tx, id, CallerClient, wake, call, fwss, entryCount, datasetID, creation)
 }
 
 // EnqueueProof retains the original Proving call in its action transaction.
@@ -59,16 +58,16 @@ func (s *Store) EnqueueProof(ctx context.Context, tx pgx.Tx, id, wake pgtype.UUI
 }
 
 func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller string, wake pgtype.UUID,
-	call Call, fwss string, entryCount int32, datasetID *uint64, appendPin *AppendPrecondition) error {
+	call Call, fwss string, entryCount int32, datasetID *uint64, creation *AppendCreation) error {
 	q := s.q.WithTx(tx)
-	if (appendPin != nil) != (caller == CallerClient && datasetID != nil) {
+	if (creation != nil) != (caller == CallerClient && datasetID != nil) {
 		return fmt.Errorf("%w: Client append requires its original creation", ErrInvalid)
 	}
-	var client string
+	var route transactions.BoundAdmissionRouteRow
 	if caller == CallerClient {
 		var err error
-		client, err = q.BoundAdmissionClient(ctx, transactions.BoundAdmissionClientParams{
-			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, IsAppend: appendPin != nil,
+		route, err = q.BoundAdmissionRoute(ctx, transactions.BoundAdmissionRouteParams{
+			ID: id, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, IsAppend: creation != nil,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: client transaction requires its exact admission and dataset", ErrInvalid)
@@ -94,18 +93,17 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	args := transactions.EnqueueParams{ID: id, CallerModule: caller, WakeKey: wake,
 		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
-	if appendPin != nil {
-		creation := &appendPin.Creation
+	if creation != nil {
 		hash := creation.Block.BlockHash.Hex()
 		// The shared basis lock fences branch changes. This read orders the
 		// append against publications on the same branch.
 		row, err := publishedAppendCreation(ctx, q, ExecutionScope{ChainID: call.ChainID, FWSS: fwss, Sender: call.Sender, Target: call.Target},
-			client, strings.ToLower(appendPin.Payer.Hex()), strings.ToLower(appendPin.Payee.Hex()), *datasetID)
+			route.Client, route.Payer, route.Payee, *datasetID)
 		if err != nil {
 			return err
 		}
-		if row.DatasetRef != wake || row.ClientDatasetID != appendPin.ClientDatasetID ||
-			row.CreationRequestID != creation.RequestID || row.CreationBlock != creation.Block.BlockNumber || row.CreationHash != hash {
+		if row.DatasetRef != wake || row.CreationRequestID != creation.RequestID ||
+			row.CreationBlock != creation.Block.BlockNumber || row.CreationHash != hash {
 			return ErrCreationNotFound
 		}
 		args.AppendCreationRequestID = creation.RequestID

@@ -38,8 +38,7 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 		ChainID: testDeployment.ChainID, FWSS: common.HexToAddress(testDeployment.FWSS),
 		Verifier: testAdmissionConfig.Verifier,
 	})
-	wakes := txmanager.Wakes{}
-	writerWork, readerWork := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
+	writerWork, readerWork := txmanager.NewStore(pools[0]), txmanager.NewStore(pools[1])
 	return ctx, NewStore(pools[0], writerWork, storage.New(pools[0])), NewStore(pools[1], readerWork, storage.New(pools[1]))
 }
 

@@ -42,7 +42,6 @@ func configureProviders(ctx context.Context, cfg config, chain *rpc.Client, sign
 	client.GrantSigner = grant
 	targets := make(map[provider.ID]clientservice.UploadProvider, len(cfg.providers))
 	var policy provider.Policy
-	back.Assessment = &policy
 	client.Assessment = &policy
 	chainID := big.NewInt(binding.ChainID)
 	for _, p := range cfg.providers {
@@ -85,7 +84,7 @@ func configureProviders(ctx context.Context, cfg config, chain *rpc.Client, sign
 			entry.Operations, target.Refresh = curio.NewOperations(adapter, wire, p.RetrievalURL), wire.Refresh
 		}
 		targets[provider.ID(id)] = target
-		policy.AddConfigured(provider.Configured{
+		entry.ReplicaEligible = policy.AddConfigured(provider.Configured{
 			ID: provider.ID(id), Approved: p.Approved, Endorsed: p.Endorsed,
 			AllowApprovedUpload: p.AllowApprovedUpload, HasCreationEndpoint: p.CreationURL != "",
 		})

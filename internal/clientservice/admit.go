@@ -20,7 +20,6 @@ var (
 	errSimulation    = errors.New("contract preflight reverted")
 	errNonceConflict = errors.New("authorization nonce already belongs to another request")
 	errUnavailable   = errors.New("dependency unavailable; retry the original request")
-	errBackendFunds  = errors.New("known backend funding shortfall; retry later")
 	errBackendSPs    = errors.New("insufficient eligible backend providers; retry later")
 )
 
@@ -126,12 +125,24 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 			return Acceptance{}, classifyChainError(err)
 		}
 	}
-	evidence, err := a.checkBackendEvidence(ctx, intent.RequiredProfile)
+	destinationCheck := "not_configured"
+	var destinationErr error
+	if check := a.cfg.HasEnoughEligibleDestinations; check != nil {
+		enough, err := check(ctx, intent.RequiredProfile)
+		switch {
+		case err != nil:
+			destinationCheck, destinationErr = "unavailable", errUnavailable
+		case !enough:
+			destinationCheck, destinationErr = "shortfall", errBackendSPs
+		default:
+			destinationCheck = "met"
+		}
+	}
 	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", a.deployment.FWSS,
 		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
-		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
-	if err != nil {
-		return Acceptance{}, err
+		"required_profile", intent.RequiredProfile, "destination_check", destinationCheck)
+	if destinationErr != nil {
+		return Acceptance{}, destinationErr
 	}
 
 	if intent.Append != nil {
@@ -180,36 +191,6 @@ func (a *service) checkAppendView(ctx context.Context, view evm.View) error {
 
 func (a *service) nonceKey(nonce uint256.Int) NonceKey {
 	return NonceKey{ChainID: a.deployment.ChainID, Payer: a.payer.Hex(), Nonce: nonce}
-}
-
-func (a *service) checkBackendEvidence(ctx context.Context, profile string) (BackendEvidence, error) {
-	var evidence BackendEvidence
-	if a.cfg.BackendEvidence != nil {
-		evidence = a.cfg.BackendEvidence()
-	}
-	if evidence.Funding != KnownShortfall && evidence.Funding != Sufficient {
-		evidence.Funding = Unknown
-	}
-	if evidence.Capacity != KnownShortfall && evidence.Capacity != Sufficient {
-		evidence.Capacity = Unknown
-	}
-	if evidence.Funding == KnownShortfall {
-		return evidence, errBackendFunds
-	}
-	if evidence.Capacity == KnownShortfall {
-		return evidence, errBackendSPs
-	}
-	if assess := a.cfg.HasEnoughEligibleDestinations; assess != nil {
-		enough, err := assess(ctx, profile)
-		if err != nil {
-			return evidence, errUnavailable
-		}
-		if !enough {
-			evidence.Capacity = KnownShortfall
-			return evidence, errBackendSPs
-		}
-	}
-	return evidence, nil
 }
 
 func (a *service) verifyAuthorizationAgainstChain(ctx context.Context, req evm.Request) (evm.Authorization, pgtype.UUID, error) {
