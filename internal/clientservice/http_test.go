@@ -512,6 +512,18 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		rejected(post(ctx, dataset, upload.ID, payload), http.StatusConflict, errNonceConflict)
 		rejected(post(ctx, dataset, upload.ID, invalidSignature(payload)), http.StatusBadRequest, errAuthorization)
 	}
+
+	// An unavailable head must not reveal to an unauthenticated create
+	// request whether its add nonce is owned by Storage or is unclaimed.
+	wire.headUnavailable.Store(true)
+	claimed := must(contractevents.PDPCreateAndAdd.Pack(createData, collision))(t)
+	unclaimed := must(contractevents.PDPCreateAndAdd.Pack(createData, packAdd(5, 2, piece)))(t)
+	rejected(post(ctx, "", upload.ID, claimed), http.StatusConflict, errNonceConflict)
+	rejected(post(ctx, "", upload.ID, unclaimed), http.StatusServiceUnavailable, errUnavailable)
+	for _, payload := range [][]byte{claimed, unclaimed} {
+		rejected(post(ctx, "", upload.ID, invalidSignature(payload)), http.StatusBadRequest, errAuthorization)
+	}
+	wire.headUnavailable.Store(false)
 	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 
 	blockedResponse := func(w *httptest.ResponseRecorder, message string) {
@@ -687,9 +699,10 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 }
 
 type appendAdmissionRPC struct {
-	cfg         evm.Config
-	head        *chainevidence.Block
-	tx, receipt map[string]any
+	cfg             evm.Config
+	head            *chainevidence.Block
+	headUnavailable atomic.Bool
+	tx, receipt     map[string]any
 }
 
 func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, datasetID uint64, p piececid.Piece, hash common.Hash) {
@@ -725,6 +738,9 @@ func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, da
 }
 
 func (s *appendAdmissionRPC) GetBlockByNumber(at string, full bool) (*chainevidence.Block, error) {
+	if at == "latest" && s.headUnavailable.Load() {
+		return nil, errors.New("chain head unavailable")
+	}
 	if !full && (at == "latest" || at == hexutil.EncodeUint64(uint64(*s.head.Number))) {
 		return s.head, nil
 	}
