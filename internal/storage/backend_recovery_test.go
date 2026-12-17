@@ -94,12 +94,17 @@ func newBackendTest(t *testing.T) *backendTest {
 
 func (f *backendTest) addPiece(index byte) string {
 	f.t.Helper()
+	return f.addPieceForProfile(index, placementprofile.Standard)
+}
+
+func (f *backendTest) addPieceForProfile(index byte, profile string) string {
+	f.t.Helper()
 	key := testPiece(f.t, index)
 	keyBytes := testPieceBytes(f.t, key)
 	now := time.Now()
 	store := f.first.store
 	if err := store.begin(f.ctx, func(tx pgx.Tx) error {
-		if err := store.ScheduleProtection(f.ctx, tx, [][]byte{keyBytes}, placementprofile.Standard); err != nil {
+		if err := store.ScheduleProtection(f.ctx, tx, [][]byte{keyBytes}, profile); err != nil {
 			return err
 		}
 		if err := store.RecordStagedSources(f.ctx, tx, []StagedSource{{PieceCID: keyBytes, ProviderID: "A",
@@ -108,7 +113,7 @@ func (f *backendTest) addPiece(index byte) string {
 			return err
 		}
 		admission := fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
-		return setTestDemand(f.t, f.ctx, store, tx, f.first.binding, admission, []string{key})
+		return setTestDemandForProfile(f.t, f.ctx, tx, f.first.binding, admission, profile, []string{key})
 	}); err != nil {
 		f.t.Fatal(err)
 	}
@@ -123,6 +128,13 @@ func (f *backendTest) addPiece(index byte) string {
 	}
 	f.t.Fatal("protection plans did not drain")
 	return key
+}
+
+func (f *backendTest) setEligible(w *Worker, dataset string, eligible bool) {
+	f.t.Helper()
+	if err := w.store.SetDatasetEligible(f.ctx, dataset, eligible); err != nil {
+		f.t.Fatalf("set dataset %s eligible=%t: %v", dataset, eligible, err)
+	}
 }
 
 func (f *backendTest) plan() {
@@ -333,7 +345,7 @@ func (f *backendTest) holdPlanningKey(piece string) pgx.Tx {
 	return tx
 }
 
-func (f *backendTest) waitForLossLock(tx pgx.Tx, done <-chan error) {
+func (f *backendTest) waitForBlockedTransaction(tx pgx.Tx, done <-chan error) {
 	f.t.Helper()
 	wait, cancel := context.WithTimeout(f.ctx, 2*time.Second)
 	defer cancel()
@@ -352,7 +364,7 @@ func (f *backendTest) waitForLossLock(tx pgx.Tx, done <-chan error) {
 		}
 		select {
 		case err := <-done:
-			f.t.Fatalf("loss publication did not wait for the planning key: %v", err)
+			f.t.Fatalf("operation did not wait for the held lock: %v", err)
 		case <-ticker.C:
 		case <-wait.Done():
 			f.t.Fatal(wait.Err())
@@ -367,10 +379,8 @@ func TestPostgresBackendDatasetLossDuringBatchChanges(t *testing.T) {
 		key := f.holdPlanningKey(f.piece)
 		done := make(chan error, 1)
 		go func() { done <- f.first.store.MarkDatasetLost(f.ctx, f.dataset) }()
-		f.waitForLossLock(key, done)
-		if err := f.second.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
-			t.Fatal(err)
-		}
+		f.waitForBlockedTransaction(key, done)
+		f.setEligible(f.second, f.dataset, false)
 		if err := key.Commit(f.ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -400,7 +410,7 @@ func TestPostgresBackendDatasetLossDuringBatchChanges(t *testing.T) {
 			key := f.holdPlanningKey(f.piece)
 			done := make(chan error, 1)
 			go func() { done <- publish() }()
-			f.waitForLossLock(key, done)
+			f.waitForBlockedTransaction(key, done)
 
 			// Freeze another batch after publication has selected its keys.
 			second := f.newBatch()
@@ -408,7 +418,7 @@ func TestPostgresBackendDatasetLossDuringBatchChanges(t *testing.T) {
 			if err := key.Commit(f.ctx); err != nil {
 				t.Fatal(err)
 			}
-			f.waitForLossLock(added, done)
+			f.waitForBlockedTransaction(added, done)
 			// The retry must release the registration before taking new keys.
 			if _, err := added.Exec(f.ctx, `SELECT id FROM storage_datasets WHERE id = $1::text::uuid FOR UPDATE NOWAIT`, f.dataset); err != nil {
 				t.Fatal(err)
@@ -471,7 +481,7 @@ func TestPostgresBackendFencesDatasetLoss(t *testing.T) {
 				if owner == "expired" {
 					key = f.holdPlanningKey(siblingPiece)
 					resume()
-					f.waitForLossLock(key, done)
+					f.waitForBlockedTransaction(key, done)
 				}
 				f.exec(`UPDATE storage_io SET lease_until = statement_timestamp() - interval '1 day'
 					WHERE id = $1::text::uuid`, id)
@@ -609,7 +619,7 @@ func TestPostgresBackendStopsTrackingUnresolvedStatusAtDeadline(t *testing.T) {
 	}
 }
 
-func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveLoss(t *testing.T) {
+func TestPostgresBackendReusesVerifierIDOnlyAfterPositiveLoss(t *testing.T) {
 	f := newBackendTest(t)
 	f.sp.onObserve = func(_ Intent, saved string) (Observation, error) {
 		return Observation{TxHash: saved, FirstID: testPieceIDBase}, nil
@@ -625,33 +635,29 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 		t.Fatalf("committed copy did not supply a witness route without staging: %v, %v", routes, err)
 	}
 
-	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 52)
-	alternatePiece := f.addPiece(2)
-	second := f.newBatch()
-	f.assertTarget(second, alternate)
-	f.establishAndAudit(f.second, second)
-	if got, err := f.second.Progress(f.ctx, alternatePiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
-		t.Fatalf("same piece ID on a different registration did not establish protection: %+v, %v", got, err)
-	}
-	// A restricted dataset must not take the next rotation slot even though
-	// its profile matches and it has never been selected.
-	restricted := registerTestDataset(t, f.ctx, f.first.store, "A", 53)
-	f.exec(`UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant' WHERE id = $1::text::uuid`, restricted)
-	reporterPiece := testPieceBytes(t, f.addPiece(3))
-	third := f.newBatch()
-	f.assertTarget(third, f.dataset)
+	// Restricted registrations neither consume the writable slot nor supply
+	// a batch target when the slot is vacant.
+	f.exec(`INSERT INTO storage_datasets (provider_id, profile, payee,
+			assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number,
+			access_mode, access_scope)
+		SELECT provider_id, profile, payee, 53, 53, $2, $2, creation_block_number,
+			'restricted', 'tenant'
+		FROM storage_datasets WHERE id = $1::text::uuid`, f.dataset, hash(53))
+	reporterPiece := testPieceBytes(t, f.addPiece(2))
+	reporter := f.newBatch()
+	f.assertTarget(reporter, f.dataset)
 
 	// Unknown health cannot retire existing copies or prevent retry of the
 	// original prepared authorization. Positive anchor loss is different.
 	unknown := errors.New("canonical RPC unavailable")
 	f.sp.onPrepare = func(Intent) error { return unknown }
-	if err := f.first.advanceBackend(f.ctx, f.claim(third)); !errors.Is(err, unknown) {
+	if err := f.first.advanceBackend(f.ctx, f.claim(reporter)); !errors.Is(err, unknown) {
 		t.Fatalf("unknown creation readiness = %v; want transient failure", err)
 	}
 	f.progress([]string{"A"}, nil)
 	f.exec(`UPDATE piece_work SET plan_after = statement_timestamp() + interval '1 hour' WHERE piece_cid = $1`, reporterPiece)
 	f.sp.onPrepare = func(Intent) error { return ErrDatasetCreationLost }
-	f.advance(f.second, third)
+	f.advance(f.second, reporter)
 	var due bool
 	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT plan_after <= statement_timestamp()
 		FROM piece_work WHERE piece_cid = $1`, reporterPiece).Scan(&due); err != nil || !due {
@@ -659,6 +665,7 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 	}
 	f.progress(nil, nil)
 	f.sp.onPrepare = nil
+	f.freeze(false)
 
 	// Re-using the numeric verifier ID after a reorg cannot make the lost
 	// membership usable again, even when the new destination is eligible.
@@ -677,11 +684,11 @@ func TestPostgresBackendRotatesAcrossRegisteredDatasetsAndRetiresOnlyOnPositiveL
 	}
 	// Publish before cleaning up the lost batch: the reused verifier ID and
 	// piece ID must not conflict with its old assignment.
-	replacementPiece := f.addPiece(4)
-	fourth := f.newBatch()
-	f.assertTarget(fourth, replacement)
+	replacementPiece := f.addPiece(3)
+	replacementBatch := f.newBatch()
+	f.assertTarget(replacementBatch, replacement)
 	for range 2 {
-		f.advance(f.second, fourth)
+		f.advance(f.second, replacementBatch)
 	}
 	if got, err := f.second.Progress(f.ctx, replacementPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
 		t.Fatalf("reused verifier and piece IDs did not establish protection on the replacement: %+v, %v", got, err)
@@ -699,6 +706,7 @@ func TestPostgresBackendAuditsExactCreationAndRetriesUncertainty(t *testing.T) {
 	f.advance(f.first, first)
 	f.advance(f.first, first) // Curio establishes protection before the audit.
 	f.progress([]string{"A"}, nil)
+	f.setEligible(f.first, f.dataset, false)
 	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 52)
 	otherPiece := f.addPiece(2)
 	second := f.newBatch()
@@ -806,7 +814,6 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	f.advance(f.first, issued)
 	frozenPiece := f.addPiece(3)
 	frozen := f.newBatch()
-	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 53)
 	pause, entered, resume := f.pauseBackend()
 	defer resume()
 	f.sp.onPrepare = func(intent Intent) error {
@@ -816,10 +823,11 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 		return nil
 	}
 	done := f.startBackend(f.claim(frozen), entered)
-	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, false); err != nil {
-		t.Fatal(err)
-	}
+	f.setEligible(f.first, f.dataset, false)
+	alternate := registerTestDataset(t, f.ctx, f.first.store, "A", 53)
+	f.expirePlan(issued)
 	f.advance(f.second, issued)
+	f.assertTarget(issued, f.dataset)
 	f.progress([]string{"A"}, nil)
 	if got, err := f.second.Progress(f.ctx, issuedPiece); err != nil || !slices.Equal(got.EstablishedProviders, []string{"A"}) {
 		t.Fatalf("ineligible destination lost its issued outcome: %+v, %v", got, err)
@@ -833,9 +841,8 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	checkReleased()
 	// No worker saw the old batch while disabled. Re-enabling the dataset
 	// must not resurrect the reservation or let the old authorization escape.
-	if err := f.first.store.SetDatasetEligible(f.ctx, f.dataset, true); err != nil {
-		t.Fatal(err)
-	}
+	f.setEligible(f.first, alternate, false)
+	f.setEligible(f.first, f.dataset, true)
 	checkReleased()
 	resume()
 	if err := <-done; !errors.Is(err, errLostClaim) {
@@ -845,6 +852,8 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	if len(f.sp.adds) != 2 || f.sp.adds[1].ID != issued || f.sp.adds[1].Creation.DataSetID != f.sp.dataset {
 		t.Fatalf("ineligibility retargeted the issued batch or posted the frozen one: %+v", f.sp.adds)
 	}
+	f.setEligible(f.first, f.dataset, false)
+	f.setEligible(f.first, alternate, true)
 	replacement := f.newBatch()
 	f.assertTarget(replacement, alternate)
 	f.establishAndAudit(f.second, replacement)
@@ -853,18 +862,47 @@ func TestPostgresBackendIneligibilityReleasesOnlyUnissuedBatches(t *testing.T) {
 	}
 }
 
-func TestPostgresBackendCapsPendingBatches(t *testing.T) {
+func TestPostgresBackendFreezeRereadsWritableDatasetAfterSwitch(t *testing.T) {
+	f := newBackendTest(t)
+	key := f.holdPlanningKey(f.piece)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.first.freezeOne(f.ctx)
+		done <- err
+	}()
+	f.waitForBlockedTransaction(key, done)
+
+	// Candidate selection saw the old registration before the switch.
+	f.setEligible(f.second, f.dataset, false)
+	successor := registerTestDataset(t, f.ctx, f.second.store, "A", 52)
+	if err := key.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := f.second.store.pool.QueryRow(f.ctx, `SELECT id::text FROM storage_batches`).Scan(&id); err != nil {
+		t.Fatalf("read batch frozen after the switch: %v", err)
+	}
+	f.assertTarget(id, successor)
+	f.establishAndAudit(f.second, id)
+	f.progress([]string{"A"}, nil)
+}
+
+func TestPostgresBackendCapsPendingBatchesAcrossProfiles(t *testing.T) {
 	f := newBackendTest(t)
 	oldest := f.newBatch()
-	registerTestDataset(t, f.ctx, f.first.store, "A", 54)
 	for j := 1; j < maxPendingBatches; j++ {
 		f.addPiece(byte(j + 1))
 		f.newBatch()
 	}
-	f.addPiece(byte(maxPendingBatches + 1))
+	const indexedProfile = "test-indexed"
+	indexed := seedTestDataset(t, f.ctx, f.first.store, "A", 54, indexedProfile, true)
+	f.addPieceForProfile(byte(maxPendingBatches+1), indexedProfile)
 	f.freeze(false)
 	f.expirePlan(oldest)
-	f.freeze(true)
+	f.assertTarget(f.newBatch(), indexed)
 }
 
 func TestPostgresBackendDefersOverlappingAssignmentUntilOrphan(t *testing.T) {

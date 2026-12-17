@@ -8,7 +8,7 @@ AND p.retained_until > statement_timestamp() + sqlc.arg(ready_margin_ms)::bigint
 GROUP BY p.provider_id, p.required_profile, p.payee
 HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment_root) >= sqlc.arg(batch_limit)::bigint)
 AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-    WHERE (d.provider_id, d.profile) = (p.provider_id, p.required_profile)
+    WHERE d.provider_id = p.provider_id
     AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
     AND b.plan_until > statement_timestamp()) < sqlc.arg(max_pending)::bigint
 ORDER BY min(p.commit_by), p.provider_id, p.required_profile LIMIT 1;
@@ -38,26 +38,22 @@ WHERE p.required_profile = sqlc.arg(required_profile) AND p.payee = sqlc.arg(pay
     AND p.retained_until > clock_timestamp() + sqlc.arg(ready_margin_ms)::bigint * interval '1 millisecond'
 ORDER BY candidate.entry_index;
 
--- name: LockBatchDestination :exec
+-- name: LockBatchProvider :exec
 SELECT pg_advisory_xact_lock(hashtextextended(
-    json_build_array('storage batch destination', sqlc.arg(provider_id)::text, sqlc.arg(required_profile)::text)::text, 0));
+    json_build_array('storage batch provider', sqlc.arg(provider_id)::text)::text, 0));
 
--- name: LockNextDataset :one
+-- name: LockWritableDataset :one
 SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
 FROM storage_datasets
 WHERE provider_id = sqlc.arg(provider_id)
 AND profile = sqlc.arg(required_profile) AND accepts_additions
 AND payee = sqlc.arg(payee)
-ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE;
+FOR UPDATE;
 
 -- name: CountPendingBatches :one
 SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-WHERE d.provider_id = sqlc.arg(provider_id)
-AND d.profile = sqlc.arg(required_profile) AND d.lost_at IS NULL
+WHERE d.provider_id = sqlc.arg(provider_id) AND d.lost_at IS NULL
 AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp();
-
--- name: SelectDataset :exec
-UPDATE storage_datasets SET last_selected_at = clock_timestamp() WHERE id = sqlc.arg(id)::text::uuid;
 
 -- name: FreezeBatch :exec
 INSERT INTO storage_batches (id, dataset_id, nonce, plan_until)

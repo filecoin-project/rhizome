@@ -8,6 +8,7 @@ Subject: [PATCH] feat(storage): support Rhizome-managed uploads
 ---
 
 diff --git a/packages/synapse-core/src/chains.ts b/packages/synapse-core/src/chains.ts
+index b38e42a..c3b11eb 100644
 --- a/packages/synapse-core/src/chains.ts
 +++ b/packages/synapse-core/src/chains.ts
 @@ -387,8 +387,7 @@ export function asChain(chain: ViemChain): FilecoinChain {
@@ -21,7 +22,7 @@ diff --git a/packages/synapse-core/src/chains.ts b/packages/synapse-core/src/cha
      return chain as FilecoinChain
    }
 diff --git a/packages/synapse-core/src/sp/add-pieces.ts b/packages/synapse-core/src/sp/add-pieces.ts
-index bc9726e..94e9aad 100644
+index bc9726e..e51c049 100644
 --- a/packages/synapse-core/src/sp/add-pieces.ts
 +++ b/packages/synapse-core/src/sp/add-pieces.ts
 @@ -18,6 +18,8 @@ export namespace addPiecesApiRequest {
@@ -41,7 +42,7 @@ index bc9726e..94e9aad 100644
    }
  }
  
-@@ -65,14 +68,19 @@ export namespace addPiecesApiRequest {
+@@ -65,21 +68,32 @@ export namespace addPiecesApiRequest {
  export async function addPiecesApiRequest(
    options: addPiecesApiRequest.OptionsType
  ): Promise<addPiecesApiRequest.OutputType> {
@@ -62,7 +63,21 @@ index bc9726e..94e9aad 100644
      },
      signal: options.signal,
      timeout: RETRY_CONSTANTS.TIMEOUT,
-@@ -89,9 +97,12 @@ export async function addPiecesApiRequest(
+     retry: {
+       retries: options.retryCount,
+       minTimeout: options.retryDelay ?? RETRY_CONSTANTS.RETRY_DELAY,
+-      shouldRetry: (ctx) => HttpError.is(ctx.error) && ctx.error.code === 429,
++      shouldRetry: ({ error }) =>
++        HttpError.is(error) &&
++        (error.code === 429 ||
++          (rhizome !== undefined &&
++            error.code === 503 &&
++            error.response.headers.get('Rhizome-Error') === 'creation-unpublished' &&
++            error.response.headers.get('Retry-After') === '1')),
+     },
+   })
+
+@@ -89,9 +103,12 @@ export async function addPiecesApiRequest(
      }
      throw response.error
    }
@@ -77,7 +92,7 @@ index bc9726e..94e9aad 100644
    }
  
 diff --git a/packages/synapse-core/src/sp/commit.ts b/packages/synapse-core/src/sp/commit.ts
-index 3a03ef5..16ed310 100644
+index 3a03ef5..582e3b0 100644
 --- a/packages/synapse-core/src/sp/commit.ts
 +++ b/packages/synapse-core/src/sp/commit.ts
 @@ -1,7 +1,7 @@
@@ -197,18 +212,31 @@ index 3d594a2..bf07675 100644
    }
  
 diff --git a/packages/synapse-sdk/src/test/storage-upload.test.ts b/packages/synapse-sdk/src/test/storage-upload.test.ts
+index 5003670..ef88a71 100644
 --- a/packages/synapse-sdk/src/test/storage-upload.test.ts
 +++ b/packages/synapse-sdk/src/test/storage-upload.test.ts
-@@ -7,7 +7,7 @@
+@@ -6,8 +6,9 @@
+
  import type { AccountClient } from '@filoz/synapse-core'
  import { calibration } from '@filoz/synapse-core/chains'
++import { AddPiecesError } from '@filoz/synapse-core/errors'
  import * as Mocks from '@filoz/synapse-core/mocks'
 -import type { addPiecesApiRequest } from '@filoz/synapse-core/sp'
 +import { type addPiecesApiRequest, submitCommit } from '@filoz/synapse-core/sp'
  import { assert } from 'chai'
  import { setup } from 'iso-web/msw'
  import { HttpResponse, http } from 'msw'
-@@ -59,6 +59,33 @@ describe('Storage Upload', () => {
+@@ -20,6 +21,9 @@ import { SIZE_CONSTANTS } from '../utils/constants.ts'
+ // mock server for testing
+ const server = setup()
+
++const unpublishedCreation = { 'Rhizome-Error': 'creation-unpublished', 'Retry-After': '1' }
++const retryAfter = { 'Retry-After': '1' }
++
+ /**
+  * Accept add-pieces requests and land each one on chain in `landed`: its transaction adds the request's
+  * pieces with the next piece IDs, starting at 0. Serve `landed` with `Mocks.landedTransactions`.
+@@ -59,6 +63,73 @@ describe('Storage Upload', () => {
      server.resetHandlers()
    })
  
@@ -220,22 +248,62 @@ diff --git a/packages/synapse-sdk/src/test/storage-upload.test.ts b/packages/syn
 +      const commit = create
 +        ? { ...common, kind: 'createDataSetAndAddPieces' as const, payee: client.account.address, cdn: false }
 +        : { ...common, kind: 'addPieces' as const, dataSetId: '7' }
-+      const bodies: unknown[] = []
++      const requests: { body: string; received: number }[] = []
 +      const hash = numberToHex(4, { size: 32 })
 +      server.use(
 +        http.post(`${base}/pdp/data-sets/${create ? 'create-and-add' : '7/pieces'}`, async ({ request }) => {
-+          bodies.push(await request.json())
++          requests.push({ body: await request.text(), received: performance.now() })
++          if (!create && requests.length === 1) return new HttpResponse(null, { status: 503, headers: unpublishedCreation })
 +          return new HttpResponse(null, { status: 201, headers: { Location: `${base}/status/${hash}` } })
 +        })
 +      )
 +      const saved = JSON.parse(JSON.stringify({ commit, uploadIds: ['first', 'second'], base }))
-+      const first = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
-+      const replay = await submitCommit(client, { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds } })
++      const options = { serviceURL: saved.base, commit: saved.commit, rhizome: { uploadIds: saved.uploadIds }, retryCount: 1 }
++      const first = await submitCommit(client, options)
++      const replay = await submitCommit(client, options)
 +      const pieces = [{ pieceCid, subPieces: [{ subPieceCid: pieceCid }] }, { pieceCid, subPieces: [{ subPieceCid: pieceCid }] }]
 +      const expected = { ...(create ? { recordKeeper: calibration.contracts.fwss.address } : {}), pieces, extraData: '0x1234', uploadIds: ['first', 'second'] }
-+      assert.deepEqual(bodies, [expected, expected])
++      assert.deepEqual(JSON.parse(requests[0].body), expected)
++      assert.deepEqual(requests.map(({ body }) => body), Array(create ? 2 : 3).fill(requests[0].body))
++      // Exercise the HTTP transport's real Retry-After delay rather than its 250ms backoff.
++      if (!create) assert.isAtLeast(requests[1].received - requests[0].received, 900)
 +      assert.equal(first.txHash, hash)
 +      assert.equal(replay.txHash, hash)
++    })
++  }
++
++  for (const { name, status, headers, retryCount, managed, attempts } of [
++    { name: 'permanent error', status: 400, headers: unpublishedCreation, retryCount: 1, managed: true, attempts: 1 },
++    { name: 'unmarked 503', status: 503, headers: retryAfter, retryCount: 1, managed: true, attempts: 1 },
++    { name: 'zero retry budget', status: 503, headers: unpublishedCreation, retryCount: 0, managed: true, attempts: 1 },
++    { name: 'retry exhaustion', status: 503, headers: unpublishedCreation, retryCount: 1, managed: true, attempts: 2 },
++    { name: 'direct provider', status: 503, headers: unpublishedCreation, retryCount: 1, managed: false, attempts: 1 },
++  ]) {
++    it(`stops a prepared append on ${name}`, async () => {
++      const serviceURL = managed
++        ? `https://rhizome.example.com/msp/deployments/${calibration.id}/${calibration.contracts.fwss.address}`
++        : 'https://pdp.example.com'
++      const commit = {
++        kind: 'addPieces' as const,
++        dataSetId: '7',
++        clientDataSetId: '1',
++        nonce: '2',
++        payer: client.account.address,
++        pieces: [{ pieceCid: 'bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy' }],
++        extraData: '0x1234' as const,
++      }
++      let requests = 0
++      server.use(
++        http.post(`${serviceURL}/pdp/data-sets/7/pieces`, () => {
++          requests++
++          return new HttpResponse(null, { status, headers })
++        })
++      )
++      const rhizome = managed ? { uploadIds: ['first'] } : undefined
++      const error: unknown = await submitCommit(client, { serviceURL, commit, rhizome, retryCount }).catch((error: unknown) => error)
++      assert(AddPiecesError.is(error))
++      assert.equal(error.status, status)
++      assert.equal(requests, attempts)
 +    })
 +  }
 +

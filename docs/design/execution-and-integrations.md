@@ -45,7 +45,9 @@ Resolve `chainId` against client-enabled chain configuration before any dataset 
 
 Use [exactly one pinned backend chain](storage-model.md#reuse-compatibility), which may also be client-enabled. The client selector chooses where to execute the client's contract operations, not where to select providers, commit backend datasets or account for backend funding.
 
-Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. A new append must target a dataset created through Rhizome. Resolve its creation through Transaction management and check the live payer and provider route at the pinned view. Before the outcome is published, Transaction management can verify the receipt against the first retained signed attempt; neither its scheduled worker nor Client outcome application gates immediate append. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, also verify that the admission belongs to the deployment in the URL.
+Routing does not authorize a request. On create-and-add, the PDP `recordKeeper` must equal the selected FWSS address. Validate caller authority and the signed EIP-712 domain against the selected deployment. Use the retained binding to correlate accepted replays without rerunning new-admission checks. When resolving a status hash, verify that the admission belongs to the deployment in the URL.
+
+A fresh append requires the applicable published outcome of the exact managed creation. Resolve it through Transaction management and verify its ancestry and the live payer and provider route at the pinned view. Recheck that exact creation at acceptance; a numeric dataset ID or an original transaction hash alone does not establish identity. The HTTP handler does not discover receipts on demand. A known managed creation whose publication is missing or temporarily stale yields `503 Service Unavailable` with `Retry-After: 1` and `Rhizome-Error: creation-unpublished`, no `Location`, and no acceptance. Unknown or invalid routes and verified mismatches retain their permanent errors. An authenticated accepted replay returns the retained operation even while creation publication is unavailable. The durable creation request and its saved attempts remain recoverable by the worker on any instance.
 
 Use the deployment selected by the configured MSP base URL for dataset lookup, signing, submission, receipt interpretation, and FWSS nonce recovery, including the configured FWSS view address. Save it with the prepared commit and ordered upload IDs. Direct-to-provider SDK calls remain unchanged.
 
@@ -84,7 +86,7 @@ For an AddPieces authorization, use the logical key:
 
 `(chain_id, payer, nonce)`
 
-Persist one admission for that key. The [FWSS nonce claims](storage-model.md#acceptance-records) enforce uniqueness across operation kinds, datasets and client/backend use and identify the owning authorization. Client service uses those claims to resolve accepted admissions.
+Persist one admission for that key. The [FWSS nonce claims](storage-model.md#acceptance-records) enforce one-shot uniqueness across operation kinds, datasets and client/backend use. Client service uses those claims to find the accepted admission, not to authenticate a replay.
 
 Bind that key to:
 
@@ -93,9 +95,9 @@ Bind that key to:
 - The routed/expected on-chain dataset and its validated payer/client-ID relationship, or the exact dataset-creation authorization when creating it in the same transaction.
 - The configured PDP verifier, sender, and payee.
 
-The add claim's authorization digest identifies this binding, excluding signature bytes, transport-only fields, and the chain-derived cleanup deposit. Authenticate replays before disclosing a nonce collision. Recover only a Client add claim with a matching digest and admission route; equivalent encodings and separately valid signatures may match. Execute the retained call, including its original signature bytes in calldata and its exact value, and keep the original append creation.
+Compare an authenticated replay to the retained admission binding, not to a digest on the nonce claim. Authenticate before disclosing a collision. Recover only a Client add claim with matching signed semantics and admission route; equivalent encodings and separately valid signatures may match. Execute the retained call, including its original signature bytes and exact value, and keep the original append creation.
 
-Validate identity, authority, payload correlation, and admission checks before claiming a nonce. Keep preflight and RPC outside the acceptance transaction. The uniqueness constraint decides concurrent valid attempts. After rollback, the loser compares the committed binding and admission route, call target and value, and ordered pieces before recovering the winner.
+Validate identity, authority, payload correlation, and admission checks before claiming a nonce. Keep preflight and RPC outside the acceptance transaction. A duplicate insert conflicts even for the same owner. After rollback, the loser compares the committed binding and admission route, call target and value, and ordered pieces before recovering the winner; it does not reclaim the nonce.
 
 ### Per-entry admission and interest
 
@@ -154,7 +156,11 @@ Continue reconciliation after SDK success. Client-facing inclusion does not sati
 
 The SDK's `waitForAddPieces` and `waitForCreateDataSetAddPieces` wait on chain receipts and recover using FWSS nonce state. Preserve this completion path for MSP: return the real transaction hash, and let the SDK derive success and assigned IDs from chain evidence.
 
-The pinned SDK's [nonce fallback](https://github.com/FilOzone/synapse-sdk/blob/f57ff119966b483205263b513b1220dd869415b6/packages/synapse-core/src/warm-storage/submission-result.ts#L75-L84) does not match the signed contents. If a different authorization consumes the same payer nonce, the fallback can report that operation's outcome for the original request. This is a known SDK limitation, not a launch blocker: the SDK uses fresh nonces by default, and the practical case is deliberate reuse across different authorizations. MSP still applies the stricter correlation rule below.
+The pinned SDK's [nonce fallback](https://github.com/FilOzone/synapse-sdk/blob/82833c2257aec923857107c50a0850e59c2821da/packages/synapse-core/src/warm-storage/submission-result.ts#L75-L84) does not match the signed contents. If a different authorization consumes the same payer nonce, the fallback can report that operation's outcome for the original request. The SDK uses fresh nonces by default; MSP still applies the stricter correlation rule below.
+
+Chain success may precede [publication for fresh append](#deployment-scoped-client-api). The unpatched [pinned Synapse append transport](https://github.com/FilOzone/synapse-sdk/blob/82833c2257aec923857107c50a0850e59c2821da/packages/synapse-core/src/sp/add-pieces.ts#L69-L89) retries HTTP 429, not 503. Rhizome's [local patch](../../dev/synapse-rhizome.patch) adds bounded, cancellable retry of the marked publication response in Rhizome append mode only. It respects `retryCount: 0` and resends the same prepared body to the same deployment URL with the same ordered upload IDs. It does not change direct-provider calls or move the SDK's success boundary.
+
+If retries are exhausted or disabled, retain the prepared append and resubmit it once publication catches up. The creation's Rhizome status `Location` can be polled for `txStatus: "confirmed"`, `dataSetCreated: true`, and the matching dataset ID; a fork can still make a subsequent append temporarily unavailable. For patched Synapse, resubmit the same prepared commit with `SP.submitCommit`, not a new high-level `commit()` or a new signature.
 
 ## Chain confidence for irreversible actions
 
@@ -193,7 +199,7 @@ Freeze one exact intent before signing. After signing, recheck local issue preco
 
 Only a correlated positive result can establish a backend placement. Trust the ordered assignment as evidence of storage and witness availability; require no additional receipt decoding, chain depth, first PDP proof or committed-witness readiness gate. Independent monitoring verifies these claims and feeds repair. Apply exact memberships only to the frozen attempt that earned them. A positively invalidated result stops counting and triggers repair; a transient status error alone does not erase a historical binding.
 
-Rotate across eligible compatible destinations at the selected SP at batch boundaries, with no dataset reserved for normal work or repair. Freeze the exact destination incarnation, nonce and entry order. Verify the registered creation before signing; recheck local destination eligibility and staging before the issue commit. Disabling a destination atomically abandons its unissued batches; re-enabling it cannot revive them. Continue reconciling possibly issued batches against their original incarnation.
+Use the selected SP's [additions-eligible dataset](storage-workflows.md#backend-destination-registration-and-eligibility) for the required profile. Freeze the exact destination incarnation, nonce and entry order. Verify the registered creation before signing; recheck local destination eligibility and staging before the issue commit. Disabling a destination atomically abandons its unissued batches; re-enabling it cannot revive them. Continue reconciling possibly issued batches against their original incarnation.
 
 **Background nonce audit.** On the first audit after Curio confirms a batch, compare the saved dataset and ordered assignment with the [FWSS nonce outcome](#correlating-success-and-recovering-an-unknown-outcome) for the batch’s exclusively claimed authorization. Use one pinned canonical view on the backend chain, deep enough and newer than the report being checked. If the assignment matches, do not schedule further nonce reads until a new signal (such as a conflicting or reorged Curio status) requests an audit. A verified mismatch retires the original assignment and wakes repair; a stale or unavailable view does not change coverage. Do not record or poll backend append receipt blocks. This audit checks assignment, not byte custody or current membership after deletion. Verify the exact live membership separately before destructive removal.
 

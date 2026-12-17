@@ -17,9 +17,11 @@ In another terminal:
 bash dev/smoke.sh "$HOME/rhizome-smoke"
 ```
 
-`--chain-only` deploys the contracts, registers and funds test accounts, and exports the resulting chain state. Each new checkpoint generates random test accounts; restoring it re-derives their signing keys from its saved mnemonic. Never use these keys outside the disposable chain. Each `--state-dir` run restores that baseline into a new stack with fresh databases and piece storage, provisions two datasets through each running Skiff provider, and registers them before starting Rhizome.
+`--chain-only` deploys the contracts, registers and funds test accounts, and exports the resulting chain state. Each new checkpoint generates random test accounts; restoring it re-derives their signing keys from its saved mnemonic. Never use these keys outside the disposable chain. Each `--state-dir` run restores that baseline into a new stack with fresh databases and piece storage, provisions one standard dataset through each running Skiff provider, and registers it before starting Rhizome.
 
-The smoke checks protection at three distinct providers per piece, backend dataset rotation, FWSS nonce audits, direct retrieval, and proofs. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
+The smoke checks protection at three distinct providers per piece, FWSS nonce audits, direct retrieval, and independent proofs. Run `bash dev/smoke.sh RUN_DIR --reorg` against a fresh run for append recovery; use `--replay EVIDENCE_DIR` against the original running stack for replay checks.
+
+The harness builds the [pinned Synapse revision](../dev/prepare.sh) with the [local Rhizome patch](../dev/synapse-rhizome.patch). The patched transport, not upstream Synapse, handles [same-prepared-append retry during creation publication lag](design/execution-and-integrations.md#sdk-transaction-waiting).
 
 The smoke uses Synapse's native PDP streaming upload directly to Skiff, not tus. Rhizome checks native pull completion and public retrieval by PieceCID over HTTP without connecting to Skiff's databases. The smoke assumes staging lasts through the run; it does not extend or verify retention. The prover derives witnesses from public test pieces, not Curio witness responses. This path does not validate the proposed production tus, refresh, pull authorization, or witness contracts.
 

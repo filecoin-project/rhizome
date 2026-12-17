@@ -12,31 +12,57 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const trackedCreationAttempt = `-- name: TrackedCreationAttempt :one
-SELECT s.signed_hash, s.signed_bytes, a.sender_nonce, a.calldata, a.value
-FROM tx_requests a JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
-WHERE a.id = $1 AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL AND a.sender_nonce IS NOT NULL
+const trackedCreationMatches = `-- name: TrackedCreationMatches :one
+SELECT EXISTS (
+    SELECT 1 FROM tx_request_evidence a
+    JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id) AND c.create_nonce IS NOT NULL
+    JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
+    WHERE a.id = $1::uuid AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
+      AND a.chain_id = $2::bigint AND a.fwss = $3::text
+      AND a.wake_key = $4::uuid AND d.id = a.wake_key
+      AND a.sender = $5::text AND a.target = $6::text
+      AND d.client_dataset_id = $7::"numeric"
+      AND d.payer = $8::text AND d.payee = $9::text
+      AND a.state = 'confirmed' AND a.receipt_applies
+      AND a.receipt_block_number = $10::uint64
+      AND a.receipt_block_hash = $11::text
+      AND a.receipt_dataset_id = $12::uint64
+)::boolean
 `
 
-type TrackedCreationAttemptRow struct {
-	SignedHash  string
-	SignedBytes []byte
-	SenderNonce *uint64
-	Calldata    []byte
-	Value       uint256.Int
+type TrackedCreationMatchesParams struct {
+	ID              pgtype.UUID
+	ChainID         int64
+	Fwss            string
+	WakeKey         pgtype.UUID
+	Sender          string
+	Target          string
+	ClientDatasetID uint256.Int
+	Payer           string
+	Payee           string
+	BlockNumber     uint64
+	BlockHash       string
+	DatasetID       uint64
 }
 
-func (q *Queries) TrackedCreationAttempt(ctx context.Context, id pgtype.UUID) (TrackedCreationAttemptRow, error) {
-	row := q.db.QueryRow(ctx, trackedCreationAttempt, id)
-	var i TrackedCreationAttemptRow
-	err := row.Scan(
-		&i.SignedHash,
-		&i.SignedBytes,
-		&i.SenderNonce,
-		&i.Calldata,
-		&i.Value,
+func (q *Queries) TrackedCreationMatches(ctx context.Context, arg TrackedCreationMatchesParams) (bool, error) {
+	row := q.db.QueryRow(ctx, trackedCreationMatches,
+		arg.ID,
+		arg.ChainID,
+		arg.Fwss,
+		arg.WakeKey,
+		arg.Sender,
+		arg.Target,
+		arg.ClientDatasetID,
+		arg.Payer,
+		arg.Payee,
+		arg.BlockNumber,
+		arg.BlockHash,
+		arg.DatasetID,
 	)
-	return i, err
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const trackedCreationOutcome = `-- name: TrackedCreationOutcome :one
@@ -63,48 +89,4 @@ func (q *Queries) TrackedCreationOutcome(ctx context.Context, id pgtype.UUID) (T
 		&i.DatasetID,
 	)
 	return i, err
-}
-
-const trackedCreationSigned = `-- name: TrackedCreationSigned :one
-SELECT EXISTS (
-    SELECT 1 FROM tx_requests a JOIN tx_attempts s ON s.request_id = a.id AND s.attempt_number = 1
-    JOIN chain_networks n ON n.chain_id = a.chain_id
-    JOIN client_admissions c ON (c.id, c.chain_id) = (a.id, a.chain_id) AND c.create_nonce IS NOT NULL
-    JOIN client_datasets d ON (d.id, d.chain_id) = (c.client_dataset_ref, c.chain_id)
-    WHERE a.id = $1::uuid AND a.caller_module = 'client' AND a.expected_dataset_id IS NULL
-      AND a.chain_id = $2::bigint AND n.fwss = $3::text
-      AND a.wake_key = $4::uuid AND d.id = a.wake_key
-      AND a.sender = $5::text AND a.target = $6::text
-      AND d.client_dataset_id = $7::"numeric"
-      AND d.payer = $8::text AND d.payee = $9::text
-)::boolean
-`
-
-type TrackedCreationSignedParams struct {
-	ID              pgtype.UUID
-	ChainID         int64
-	Fwss            string
-	WakeKey         pgtype.UUID
-	Sender          string
-	Target          string
-	ClientDatasetID uint256.Int
-	Payer           string
-	Payee           string
-}
-
-func (q *Queries) TrackedCreationSigned(ctx context.Context, arg TrackedCreationSignedParams) (bool, error) {
-	row := q.db.QueryRow(ctx, trackedCreationSigned,
-		arg.ID,
-		arg.ChainID,
-		arg.Fwss,
-		arg.WakeKey,
-		arg.Sender,
-		arg.Target,
-		arg.ClientDatasetID,
-		arg.Payer,
-		arg.Payee,
-	)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
 }

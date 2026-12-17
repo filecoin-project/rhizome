@@ -153,7 +153,6 @@ CREATE TABLE tx_fwss_nonce_claims (
     owner_module text NOT NULL CHECK (owner_module <> ''),
     operation_id uuid NOT NULL,
     role text NOT NULL CHECK (role IN ('add', 'create')),
-    authorization_digest bytea NOT NULL CHECK (octet_length(authorization_digest) = 32),
     PRIMARY KEY (chain_id, payer, nonce),
     UNIQUE (owner_module, operation_id, role)
 );

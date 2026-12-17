@@ -280,7 +280,7 @@ func (q *Queries) ReadAdmissionForConflict(ctx context.Context, id pgtype.UUID) 
 
 const readAdmissionReplay = `-- name: ReadAdmissionReplay :one
 SELECT a.client, n.fwss, d.client_dataset_id, t.expected_dataset_id AS dataset_id,
-       a.client_dataset_ref, coalesce(s.signed_hash, '')::text AS first_hash
+       a.client_dataset_ref, a.binding, coalesce(s.signed_hash, '')::text AS first_hash
 FROM client_admissions a
 JOIN client_datasets d ON (d.id, d.chain_id) = (a.client_dataset_ref, a.chain_id)
 JOIN chain_networks n ON n.chain_id = a.chain_id
@@ -295,6 +295,7 @@ type ReadAdmissionReplayRow struct {
 	ClientDatasetID  uint256.Int
 	DatasetID        *uint64
 	ClientDatasetRef pgtype.UUID
+	Binding          []byte
 	FirstHash        string
 }
 
@@ -307,6 +308,7 @@ func (q *Queries) ReadAdmissionReplay(ctx context.Context, id pgtype.UUID) (Read
 		&i.ClientDatasetID,
 		&i.DatasetID,
 		&i.ClientDatasetRef,
+		&i.Binding,
 		&i.FirstHash,
 	)
 	return i, err

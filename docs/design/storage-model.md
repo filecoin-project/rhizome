@@ -118,7 +118,7 @@ Retain coordination rows while interests, placements, unresolved operations or r
 
 ### Multi-piece batches and lock order
 
-Batch retained staging at one SP for one compatible profile, independently of client request boundaries. Rotate eligible destinations at batch boundaries. Cap batch size and wait; prioritize restoring a second copy over a third. Staging needs no separate readiness record.
+Batch retained staging at one SP for one compatible profile, independently of client request boundaries. Use that SP's additions-eligible dataset for the profile. Cap batch size and wait; prioritize restoring a second copy over a third. Staging needs no separate readiness record.
 
 At freeze, lock the planning keys and exact destination. Recheck current demand, distinct-SP coverage, eligibility, profile, source retention/access and Curio's duplicate-subpiece rule. Freeze the nonce and exact ordered payload together. At first issue, check the exact destination and staged sources again. Do not cancel a whole frozen batch because one piece no longer needs it; a late completion can leave bounded surplus. Do not retarget an issued batch.
 
@@ -162,13 +162,13 @@ Client owns `admissions` (dataset reference, operation kind, accepted request, d
 
 Transaction management owns the accepted append target and expected entry count. It retains the original creation reference, height and hash; it derives the payer, payee and FWSS client dataset ID from the pinned Client dataset, never from a later creation result or live route.
 
-Transaction management owns `fwss_nonce_claims`: each `(chain_id, payer, nonce)` maps to its logical operation, authorization digest and role. Create-and-add claims both the client dataset ID and the add nonce. Client and backend claims share the namespace for the same payer on the same chain. Still verify the pinned FWSS address in calls and signatures. Owners claim through Transaction management in key order in the same commit as their operation.
+Transaction management owns `fwss_nonce_claims`. Each `(chain_id, payer, nonce)` is reserved once, and each module operation has at most one claim per role. Create-and-add claims both the client dataset ID and the add nonce. Client and backend claims share the namespace for the same payer on the same chain. Still verify the pinned FWSS address in calls and signatures. Owners insert claims in key order in the same commit as their operation. Any duplicate insert conflicts; recovery reads the accepted admission or frozen batch without claiming again.
 
 Owner APIs validate authorization bindings, complete nonce claims and contiguous entry indexes before commit.
 
 Client owns `upload_grants`: upload ID, client chain, provider and requester bindings where applicable, size/CID bounds, and creation/handoff expiry. There is no dataset reference: upload can precede create-and-add. An entry can only reference a grant for the same requester and chain as its admission. The [preflight contract](execution-and-integrations.md#upload-preflight-and-destination-handoff) owns authenticated binding. A grant locates a source; it is not an admission, nonce claim, or evidence of uploaded bytes.
 
-Retain the complete typed accepted envelope, including the original domain, digests, signed fields and array order, dataset route or creation variant/terms, and exact call. Equivalent encodings and separately valid equivalent signatures compare equal on replay; execution keeps the first accepted authorization and call.
+Retain the accepted authorization binding and exact call, including the original domain, signed fields and array order, dataset route or creation variant/terms. Equivalent encodings and separately valid equivalent signatures compare equal on replay; execution keeps the first accepted authorization and call.
 
 Keep each ordered entry and its upload attribution; an upload ID is routing metadata, not proof of provenance. Storage owns live readiness and retention for each staged source, with an exact staging reference for pulled data. Acceptance publishes and rechecks the selected source's current guarantee under its lock in the same transaction as the entries. Neither a prior HEAD nor a successful write establishes that the current guarantee qualifies. Do not copy readiness or retention onto entries.
 
@@ -198,7 +198,7 @@ Storage records durable effects and the exact facts used to select them:
 
 | Storage-management record | Required fields and constraints |
 | --- | --- |
-| Backend dataset | Immutable local incarnation on the pinned backend chain; exact creation anchor, registry SP, verifier and FWSS client IDs, payee and verified placement profile. Validate the payer against the backend pin. See [operator registration](storage-workflows.md#backend-destination-registration-and-eligibility). |
+| Backend dataset | Immutable local incarnation on the pinned backend chain; exact creation anchor, registry SP, verifier and FWSS client IDs, payee and verified placement profile. Validate the payer against the backend pin. At most one registration per SP and profile is eligible for additions; retain historical registrations. See [operator registration](storage-workflows.md#backend-destination-registration-and-eligibility). |
 | Transfer | One planning key and destination SP, exact source and access, stable replay identity and reservation deadline. Success publishes the staged source. |
 | Commitment batch | Reference to the exact registered dataset, which supplies the verifier dataset ID and placement profile; nonce claim, ordered payload, signed request and issue/status handles, with reservation and late-poll deadlines. Each ordered entry names a PieceCID and exact staged source. |
 | Staged source | Stable SP, PieceCID, access scope, exact staging reference where available, and current retention. Keep the requested deadline for an unresolved refresh. |

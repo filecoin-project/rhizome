@@ -1,10 +1,8 @@
 package txmanager
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -93,19 +91,22 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 		ChainID: call.ChainID, Sender: call.Sender, Target: call.Target, Value: call.Value, Calldata: call.Data,
 		GasLimit: call.GasLimit, ExpectedEntryCount: entryCount, ExpectedDatasetID: datasetID}
 	if appendPin != nil {
-		signed, err := q.TrackedCreationSigned(ctx, transactions.TrackedCreationSignedParams{
-			ID: appendPin.Creation.RequestID, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, Sender: call.Sender, Target: call.Target,
+		creation := &appendPin.Creation
+		hash := creation.Block.BlockHash.Hex()
+		matches, err := q.TrackedCreationMatches(ctx, transactions.TrackedCreationMatchesParams{
+			ID: creation.RequestID, ChainID: call.ChainID, Fwss: fwss, WakeKey: wake, Sender: call.Sender, Target: call.Target,
 			ClientDatasetID: appendPin.ClientDatasetID, Payer: strings.ToLower(appendPin.Payer.Hex()), Payee: strings.ToLower(appendPin.Payee.Hex()),
+			BlockNumber: creation.Block.BlockNumber, BlockHash: hash, DatasetID: *datasetID,
 		})
 		if err != nil {
 			return err
 		}
-		if !signed {
-			return fmt.Errorf("%w: append creation has no signed attempt in this route", ErrNotFound)
+		if !matches {
+			return ErrCreationUnpublished
 		}
-		args.AppendCreationRequestID = appendPin.Creation.RequestID
-		args.AppendCreationBlock = &appendPin.Creation.Block.BlockNumber
-		args.AppendCreationHash = pgtype.Text{String: appendPin.Creation.Block.BlockHash.Hex(), Valid: true}
+		args.AppendCreationRequestID = creation.RequestID
+		args.AppendCreationBlock = &creation.Block.BlockNumber
+		args.AppendCreationHash = pgtype.Text{String: hash, Valid: true}
 	}
 	count, err := q.Enqueue(ctx, args)
 	if err == nil && count == 0 {
@@ -114,16 +115,15 @@ func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, id pgtype.UUID, caller s
 	return err
 }
 
-// FWSSClaim binds an on-chain nonce to the exact authorized create or add role.
+// FWSSClaim identifies an on-chain nonce to reserve for a create or add role.
 type FWSSClaim struct {
-	ChainID             int64
-	Payer, Role         string
-	Nonce               uint256.Int
-	AuthorizationDigest []byte
+	ChainID     int64
+	Payer, Role string
+	Nonce       uint256.Int
 }
 
-// ClaimFWSS claims the shared (chain, payer, nonce) keys in key order. The
-// caller rolls back its operation on conflict. Reclaiming the same binding is safe.
+// ClaimFWSS reserves shared (chain, payer, nonce) keys in key order. An existing
+// key or operation role always conflicts. The caller rolls back on conflict.
 func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.UUID, claims []FWSSClaim) error {
 	ordered := make([]transactions.ClaimFWSSParams, len(claims))
 	for i, claim := range claims {
@@ -132,7 +132,7 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 			return err
 		}
 		ordered[i] = transactions.ClaimFWSSParams{ChainID: claim.ChainID, Payer: payer, Nonce: claim.Nonce,
-			OwnerModule: owner, OperationID: operationID, Role: claim.Role, AuthorizationDigest: claim.AuthorizationDigest}
+			OwnerModule: owner, OperationID: operationID, Role: claim.Role}
 	}
 	slices.SortFunc(ordered, func(a, b transactions.ClaimFWSSParams) int {
 		if n := cmp.Compare(a.ChainID, b.ChainID); n != 0 {
@@ -149,18 +149,7 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 		if err != nil {
 			return err
 		}
-		if n != 0 {
-			continue
-		}
-		retained, err := q.FWSSOwner(ctx, transactions.FWSSOwnerParams{ChainID: claim.ChainID, Payer: claim.Payer, Nonce: claim.Nonce})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrConflict
-		}
-		if err != nil {
-			return err
-		}
-		if retained.OwnerModule != owner || retained.OperationID != operationID || retained.Role != claim.Role ||
-			!bytes.Equal(retained.AuthorizationDigest, claim.AuthorizationDigest) {
+		if n == 0 {
 			return ErrConflict
 		}
 	}
@@ -168,15 +157,14 @@ func ClaimFWSS(ctx context.Context, tx pgx.Tx, owner string, operationID pgtype.
 }
 
 type FWSSNonceOwner struct {
-	Module, Role        string
-	ID                  pgtype.UUID
-	AuthorizationDigest []byte
+	Module, Role string
+	ID           pgtype.UUID
 }
 
-// FWSSOwner resolves a normalized nonce key without changing its binding.
+// FWSSOwner resolves an existing reservation by its normalized nonce key.
 func (s *Store) FWSSOwner(ctx context.Context, chainID int64, payer string, nonce uint256.Int) (FWSSNonceOwner, error) {
 	row, err := s.q.FWSSOwner(ctx, transactions.FWSSOwnerParams{ChainID: chainID, Payer: payer, Nonce: nonce})
-	return FWSSNonceOwner{Module: row.OwnerModule, Role: row.Role, ID: row.OperationID, AuthorizationDigest: row.AuthorizationDigest}, err
+	return FWSSNonceOwner{Module: row.OwnerModule, Role: row.Role, ID: row.OperationID}, err
 }
 
 func (s *Store) FirstHash(ctx context.Context, id pgtype.UUID) (string, error) {

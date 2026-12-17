@@ -13,20 +13,19 @@ import (
 )
 
 const claimFWSS = `-- name: ClaimFWSS :execrows
-INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role, authorization_digest)
+INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role)
 VALUES ($1::bigint, $2, $3::"numeric",
-    $4, $5, $6, $7)
+    $4, $5, $6)
 ON CONFLICT DO NOTHING
 `
 
 type ClaimFWSSParams struct {
-	ChainID             int64
-	Payer               string
-	Nonce               uint256.Int
-	OwnerModule         string
-	OperationID         pgtype.UUID
-	Role                string
-	AuthorizationDigest []byte
+	ChainID     int64
+	Payer       string
+	Nonce       uint256.Int
+	OwnerModule string
+	OperationID pgtype.UUID
+	Role        string
 }
 
 func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, error) {
@@ -37,7 +36,6 @@ func (q *Queries) ClaimFWSS(ctx context.Context, arg ClaimFWSSParams) (int64, er
 		arg.OwnerModule,
 		arg.OperationID,
 		arg.Role,
-		arg.AuthorizationDigest,
 	)
 	if err != nil {
 		return 0, err
@@ -130,7 +128,7 @@ func (q *Queries) Enqueue(ctx context.Context, arg EnqueueParams) (int64, error)
 }
 
 const fWSSOwner = `-- name: FWSSOwner :one
-SELECT owner_module, operation_id, role, authorization_digest FROM tx_fwss_nonce_claims
+SELECT owner_module, operation_id, role FROM tx_fwss_nonce_claims
 WHERE chain_id = $1::bigint AND payer = $2 AND nonce = $3::"numeric"
 `
 
@@ -141,21 +139,15 @@ type FWSSOwnerParams struct {
 }
 
 type FWSSOwnerRow struct {
-	OwnerModule         string
-	OperationID         pgtype.UUID
-	Role                string
-	AuthorizationDigest []byte
+	OwnerModule string
+	OperationID pgtype.UUID
+	Role        string
 }
 
 func (q *Queries) FWSSOwner(ctx context.Context, arg FWSSOwnerParams) (FWSSOwnerRow, error) {
 	row := q.db.QueryRow(ctx, fWSSOwner, arg.ChainID, arg.Payer, arg.Nonce)
 	var i FWSSOwnerRow
-	err := row.Scan(
-		&i.OwnerModule,
-		&i.OperationID,
-		&i.Role,
-		&i.AuthorizationDigest,
-	)
+	err := row.Scan(&i.OwnerModule, &i.OperationID, &i.Role)
 	return i, err
 }
 

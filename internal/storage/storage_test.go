@@ -149,18 +149,28 @@ func testProviderPayee(provider string) string { return fmt.Sprintf("0x%040x", p
 
 func registerTestDataset(t *testing.T, ctx context.Context, store *Store, provider string, dataset uint64) string {
 	t.Helper()
+	return seedTestDataset(t, ctx, store, provider, dataset, placementprofile.Standard, true)
+}
+
+func seedTestDataset(t *testing.T, ctx context.Context, store *Store, provider string, dataset uint64, profile string, eligible bool) string {
+	t.Helper()
 	var id string
 	if err := store.pool.QueryRow(ctx, `INSERT INTO storage_datasets
 		(provider_id, profile, payee, assigned_dataset_id, client_dataset_id,
-		 creation_tx_hash, creation_block_hash, creation_block_number)
-		VALUES ($1, $2, $3, $4::numeric, $4::numeric, $5, $5, 8)
-		RETURNING id::text`, provider, placementprofile.Standard, testProviderPayee(provider), dataset, hash(dataset)).Scan(&id); err != nil {
+		 creation_tx_hash, creation_block_hash, creation_block_number, eligible)
+		VALUES ($1, $2, $3, $4::numeric, $4::numeric, $5, $5, 8, $6)
+		RETURNING id::text`, provider, profile, testProviderPayee(provider), dataset, hash(dataset), eligible).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	return id
 }
 
 func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, binding Binding, admissionID string, entries []string) error {
+	t.Helper()
+	return setTestDemandForProfile(t, ctx, tx, binding, admissionID, placementprofile.Standard, entries)
+}
+
+func setTestDemandForProfile(t *testing.T, ctx context.Context, tx pgx.Tx, binding Binding, admissionID, profile string, entries []string) error {
 	t.Helper()
 	if len(entries) == 0 {
 		_, err := tx.Exec(ctx, `UPDATE tx_requests SET state = 'stopped' WHERE id = $1::text::uuid`, admissionID)
@@ -186,7 +196,7 @@ func setTestDemand(t *testing.T, ctx context.Context, store *Store, tx pgx.Tx, b
 		SELECT request.id, $8, $2, dataset.client_dataset_id + 1, dataset.client_dataset_id,
 			dataset.id, '\x01'::bytea
 		FROM dataset, request`, admissionID, binding.ChainID, binding.FWSS, binding.Payer, payee,
-		placementprofile.Standard, len(entries), client); err != nil {
+		profile, len(entries), client); err != nil {
 		return err
 	}
 	for i, cid := range entries {

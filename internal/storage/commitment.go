@@ -352,7 +352,8 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 		if observed.TxHash == "" {
 			return abandonBackend(ctx, tx, c, work, addFailed)
 		}
-		// The target row serializes all assignments for the active registration.
+		// The target row serializes assignments for this exact registration,
+		// including late completions after it stops accepting additions.
 		overlaps, err := q.OverlappingAssignment(ctx, storagesql.OverlappingAssignmentParams{
 			DatasetID: work.dataset, ID: c.id,
 			FirstID: observed.FirstID, AssignmentCount: int32(len(work.keys)),

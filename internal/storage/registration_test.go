@@ -59,6 +59,12 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 		}
 	}
 	id := mustRegister(db, r)
+	requireReplay := func(s *Store) {
+		t.Helper()
+		if got := mustRegister(s, r); got != id {
+			t.Fatalf("replay returned %s, want original %s", got, id)
+		}
+	}
 	for _, query := range []string{
 		`UPDATE storage_datasets SET assigned_dataset_id = 987 WHERE id = $1::text::uuid`,
 		`UPDATE storage_datasets SET profile = 'different-profile' WHERE id = $1::text::uuid`,
@@ -67,17 +73,19 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 			t.Fatalf("changed a pinned registration with %s", query)
 		}
 	}
-	if got := mustRegister(other, r); got != id {
-		t.Fatalf("replay returned %s, want original %s", got, id)
-	}
+	requireReplay(other)
 	sibling := r
 	sibling.Creation.TxHash, sibling.Creation.DataSetID, sibling.Creation.ClientDataSetID = hash("3"), 9, uint256.Int{}
-	second := mustRegister(db, sibling)
+	sibling.Payee = address("8")
+	if _, err := other.RegisterDataset(ctx, sibling); !errors.Is(err, ErrWritableDatasetConflict) {
+		t.Fatalf("registering a second writable dataset at a different payee for the same provider and profile: %v", err)
+	}
+	sibling.Payee = r.Payee
 	b := r
 	b.ProviderID, b.Payee = "B", address("6")
 	b.Creation.TxHash, b.Creation.DataSetID, b.Creation.ClientDataSetID = hash("5"), 10, uint256.FromUint64(10)
 	mustRegister(db, b)
-	requireCapacity(reader, r.Profile, false) // Three registrations, only two providers.
+	requireCapacity(reader, r.Profile, false)
 
 	c := r
 	c.ProviderID, c.Payee = "C", address("7")
@@ -101,11 +109,16 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	if err := other.SetDatasetEligible(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
+	requireReplay(db)
+	requireCapacity(reader, r.Profile, false)
+	second := mustRegister(db, sibling)
+	if err := other.SetDatasetEligible(ctx, id, true); !errors.Is(err, ErrWritableDatasetConflict) {
+		t.Fatalf("re-enabling the previous dataset while the successor is writable: %v", err)
+	}
+	requireCapacity(reader, r.Profile, true)
 	if err := other.SetDatasetEligible(ctx, second, false); err != nil {
 		t.Fatal(err)
 	}
-	mustRegister(db, r)
-	requireCapacity(reader, r.Profile, false)
 
 	replacement := r
 	replacement.Creation.BlockHash = hash("4")
@@ -122,6 +135,7 @@ func TestPostgresBackendRegistrationPinsIncarnationAndCountsDistinctProviders(t 
 	if replacementID == id {
 		t.Fatal("replacement reused the lost incarnation")
 	}
+	requireReplay(db)
 	requireCapacity(reader, r.Profile, true)
 	if _, err := other.pool.Exec(ctx, `UPDATE storage_datasets SET access_mode = 'restricted', access_scope = 'tenant'
 		WHERE id = $1::text::uuid`, replacementID); err != nil {

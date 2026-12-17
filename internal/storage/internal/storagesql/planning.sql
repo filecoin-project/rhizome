@@ -26,11 +26,11 @@ WITH bindings AS (
     SELECT t.id::text AS provider_id, t.base::text AS base
     FROM ROWS FROM (unnest(sqlc.arg(provider_ids)::text[]), unnest(sqlc.arg(route_bases)::text[])) AS t(id, base)
 ), destinations AS (
-    SELECT d.provider_id, min(coalesce(d.last_selected_at, '-infinity')) AS last_selected_at
-    FROM storage_datasets d
+    SELECT d.provider_id
+    FROM storage_eligible_destinations d
     JOIN ROWS FROM (unnest(sqlc.arg(eligible_providers)::text[]), unnest(sqlc.arg(eligible_payees)::text[])) AS cfg(id, payee)
         ON (cfg.id, cfg.payee) = (d.provider_id, d.payee)
-    WHERE d.accepts_additions AND d.profile = sqlc.arg(required_profile)
+    WHERE d.profile = sqlc.arg(required_profile)
         AND NOT EXISTS (SELECT 1 FROM storage_coverage c
             WHERE (c.piece_cid, c.required_profile, c.provider_id) = (sqlc.arg(piece_cid), d.profile, d.provider_id))
         AND NOT EXISTS (SELECT 1 FROM storage_batch_cooldowns b
@@ -38,9 +38,8 @@ WITH bindings AS (
         AND NOT EXISTS (SELECT 1 FROM storage_staged_sources s WHERE s.piece_cid = sqlc.arg(piece_cid)
             AND s.provider_id = d.provider_id AND s.access_mode = 'public' AND s.unavailable_at IS NULL
             AND s.retained_until > sqlc.arg(min_retention)::timestamptz)
-    GROUP BY d.provider_id
 ), candidates AS (
-    SELECT d.provider_id, d.last_selected_at,
+    SELECT d.provider_id,
         s.source_id, s.source_entry_id, s.retrieval_url, s.retained_until,
         hashtextextended(d.provider_id || '/' || sqlc.arg(piece_text)::text, 0) AS tie
     FROM destinations d
@@ -68,7 +67,7 @@ WITH bindings AS (
     INSERT INTO storage_transfers (piece_cid, required_profile, provider_id, source_id, source_entry_id, source_url, plan_until)
     SELECT sqlc.arg(piece_cid), sqlc.arg(required_profile), p.provider_id,
         p.source_id, p.source_entry_id, p.retrieval_url, sqlc.arg(plan_until)::timestamptz
-    FROM candidates p ORDER BY retained_until DESC NULLS LAST, last_selected_at, tie, provider_id
+    FROM candidates p ORDER BY retained_until DESC NULLS LAST, tie, provider_id
     LIMIT sqlc.arg(missing)
     RETURNING id
 ), queued AS (

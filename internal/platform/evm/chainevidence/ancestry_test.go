@@ -35,30 +35,44 @@ func TestIsAncestor(t *testing.T) {
 	belowTarget := byHash(mid, block(mid, common.Hash{}, "0x7"))
 	wrongParent := byHash(mid, block(fork, ancestor.BlockHash, "0x10"))
 	finalizedAncestor := byNumber("0x8", block(ancestor.BlockHash, common.Hash{}, "0x8"))
+	const (
+		ok          = ""
+		unavailable = "unavailable"
+		stale       = "noncanonical view"
+	)
 	for _, tt := range []struct {
-		name        string
-		target      chainevidence.View
-		calls       []ancestryExchange
-		want, fails bool
+		name    string
+		target  chainevidence.View
+		calls   []ancestryExchange
+		want    bool
+		failure string
 	}{
-		{"same block", view, []ancestryExchange{head}, true, false},
-		{"direct parent across skipped epochs", ancestor, []ancestryExchange{direct}, true, false},
-		{"linked unfinalized", ancestor, []ancestryExchange{head, unfinalized, withAncestor, head}, true, false},
-		{"linked without finalized tag", ancestor, []ancestryExchange{head, byNumber("finalized", errors.New("unsupported")), withAncestor, head}, true, false},
-		{"target epoch absent on branch", ancestor, []ancestryExchange{head, unfinalized, belowTarget, head}, false, false},
-		{"reused numeric target on other branch", ancestor, []ancestryExchange{head, unfinalized, byHash(mid, block(mid, fork, "0x8")), head}, false, false},
-		{"wrong parent response", ancestor, []ancestryExchange{head, unfinalized, wrongParent}, false, true},
-		{"unavailable parent", ancestor, []ancestryExchange{head, unfinalized, byHash(mid, nil)}, false, true},
-		{"pinned view switched before lookup", ancestor, []ancestryExchange{switched}, false, true},
-		{"pinned view switched during walk", ancestor, []ancestryExchange{head, unfinalized, withAncestor, switched}, false, true},
-		{"finalized creation avoids walk", ancestor, []ancestryExchange{head, finalized, finalizedAncestor, head}, true, false},
-		{"tip reported as finalized is not trusted", ancestor, []ancestryExchange{head, byNumber("finalized", head.result), withAncestor, head}, true, false},
-		{"pinned view switched during finalized read", ancestor, []ancestryExchange{head, finalized, finalizedAncestor, switched}, false, true},
+		{"same block", view, []ancestryExchange{head}, true, ok},
+		{"direct parent across skipped epochs", ancestor, []ancestryExchange{direct}, true, ok},
+		{"linked unfinalized", ancestor, []ancestryExchange{head, unfinalized, withAncestor, head}, true, ok},
+		{"linked without finalized tag", ancestor, []ancestryExchange{head, byNumber("finalized", errors.New("unsupported")), withAncestor, head}, true, ok},
+		{"target epoch absent on branch", ancestor, []ancestryExchange{head, unfinalized, belowTarget, head}, false, ok},
+		{"reused numeric target on other branch", ancestor, []ancestryExchange{head, unfinalized, byHash(mid, block(mid, fork, "0x8")), head}, false, ok},
+		{"wrong parent response", ancestor, []ancestryExchange{head, unfinalized, wrongParent}, false, unavailable},
+		{"unavailable parent", ancestor, []ancestryExchange{head, unfinalized, byHash(mid, nil)}, false, unavailable},
+		{"pinned view read failed", ancestor, []ancestryExchange{byNumber("0x14", errors.New("RPC unavailable"))}, false, unavailable},
+		{"pinned view switched before lookup", ancestor, []ancestryExchange{switched}, false, stale},
+		{"pinned view switched during walk", ancestor, []ancestryExchange{head, unfinalized, withAncestor, switched}, false, stale},
+		{"finalized creation avoids walk", ancestor, []ancestryExchange{head, finalized, finalizedAncestor, head}, true, ok},
+		{"tip reported as finalized is not trusted", ancestor, []ancestryExchange{head, byNumber("finalized", head.result), withAncestor, head}, true, ok},
+		{"pinned view switched during finalized read", ancestor, []ancestryExchange{head, finalized, finalizedAncestor, switched}, false, stale},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := chainevidence.IsAncestor(t.Context(), dialAncestryRPC(t, tt.calls), view, tt.target)
-			if got != tt.want || (err != nil) != tt.fails {
-				t.Fatalf("ancestor = %t, %v; want %t, error=%t", got, err, tt.want, tt.fails)
+			failure := ok
+			switch {
+			case errors.Is(err, chainevidence.ErrViewNotCanonical):
+				failure = stale
+			case err != nil:
+				failure = unavailable
+			}
+			if got != tt.want || failure != tt.failure {
+				t.Fatalf("ancestor = %t, %v; want %t with failure %q", got, err, tt.want, tt.failure)
 			}
 		})
 	}

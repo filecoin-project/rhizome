@@ -33,7 +33,6 @@ STATE_ARCHIVE = 'initialized.car.zst'
 GENESIS_CONFIG = 'genesis.json'
 DEPLOYMENT = 'deployment.json'
 BACKEND_CREATION_DEPTH = 2
-DATASETS_PER_PROVIDER = 2
 
 
 @dataclass(frozen=True)
@@ -500,17 +499,14 @@ def start(a):
         rhizome_env = os.environ | {'RHIZOME_MODE': 'devnet', 'RHIZOME_CONFIG': str(config_file)}
         run_logged(work / 'migrate.log', bin_dir / 'rhizome', 'migrate', env=rhizome_env)
         for index, (worker, provider) in enumerate(zip(WORKERS, smoke_providers, strict=True)):
-            datasets = []
-            for slot in range(DATASETS_PER_PROVIDER):
-                # Exercise full-width FWSS IDs outside the native pull simulation
-                # and the locally chosen backend append nonce ranges.
-                client_id = (1 << 192) + index * DATASETS_PER_PROVIDER + slot
-                dataset = provision_dataset(backend_payer, cast, rpc, worker, provider['worker'], client_id)
-                run_logged(work / f'{worker.id}-register-{slot + 1}.log',
-                           bin_dir / 'rhizome', 'register-backend-dataset', worker.id,
-                           dataset['dataSetId'], dataset['creationTxHash'], env=rhizome_env)
-                datasets.append(dataset)
-            provider['backendDatasets'] = datasets
+            # Exercise full-width FWSS IDs outside the native pull simulation
+            # and the locally chosen backend append nonce ranges.
+            client_id = (1 << 192) + index
+            dataset = provision_dataset(backend_payer, cast, rpc, worker, provider['worker'], client_id)
+            run_logged(work / f'{worker.id}-register.log',
+                       bin_dir / 'rhizome', 'register-backend-dataset', worker.id,
+                       dataset['dataSetId'], dataset['creationTxHash'], env=rhizome_env)
+            provider['backendDataset'] = dataset
         rhizome = start_process(stack, work, 'rhizome', [bin_dir / 'rhizome', 'serve'], rhizome_env)
         processes.append(rhizome)
         wait_for('Rhizome readiness', 30,

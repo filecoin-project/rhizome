@@ -273,7 +273,7 @@ func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
 	admission := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
 	binding := txmanager.FWSSClaim{
 		ChainID: deployment.ChainID, Payer: "0x" + strings.Repeat("b", 40), Nonce: uint256.FromUint64(81),
-		Role: "add", AuthorizationDigest: bytes.Repeat([]byte{1}, 32),
+		Role: "add",
 	}
 	claim := func(pool *pgxpool.Pool, owner string, id pgtype.UUID, binding txmanager.FWSSClaim) error {
 		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
@@ -281,11 +281,12 @@ func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
 		})
 	}
 	requireError(t, claim(pools[0], "storage", batch, binding), nil)
-	requireError(t, claim(pools[1], "storage", batch, binding), nil)
+	requireError(t, claim(pools[1], "storage", batch, binding), txmanager.ErrConflict)
 	changed := binding
-	changed.AuthorizationDigest = bytes.Repeat([]byte{2}, 32)
+	changed.Nonce = uint256.FromUint64(82)
 	requireError(t, claim(pools[1], "storage", batch, changed), txmanager.ErrConflict)
 
+	changed = binding
 	changed.Role = "create"
 	requireError(t, claim(pools[1], txmanager.CallerClient, admission, changed), txmanager.ErrConflict)
 	changed.ChainID = otherChain
@@ -302,8 +303,7 @@ func TestPostgresClaimFWSSSharesPayerNonceByChain(t *testing.T) {
 		{otherChain, txmanager.CallerClient, admission, changed},
 	} {
 		got := must(reader.FWSSOwner(ctx, want.chainID, binding.Payer, binding.Nonce))(t)
-		if got.Module != want.owner || got.ID != want.id || got.Role != want.claim.Role ||
-			!bytes.Equal(got.AuthorizationDigest, want.claim.AuthorizationDigest) {
+		if got.Module != want.owner || got.ID != want.id || got.Role != want.claim.Role {
 			t.Fatalf("chain %d nonce owner = %+v, want %+v", want.chainID, got, want)
 		}
 	}

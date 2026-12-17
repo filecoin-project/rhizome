@@ -25,13 +25,11 @@ assert(providers.length > protectionTarget, 'smoke needs an eligible Curio provi
 assert.equal(new Set(providers.map(({ id }) => id)).size, providers.length)
 const backendDatasets = new Map()
 for (const provider of providers) {
-  assert(provider.backendDatasets.length >= 2, `rotation requires multiple datasets at ${provider.id}`)
-  for (const { dataSetId, creationTxHash } of provider.backendDatasets) {
-    assert.match(dataSetId, /^[1-9][0-9]*$/)
-    assert.match(creationTxHash, /^0x[0-9a-f]{64}$/)
-    assert(!backendDatasets.has(dataSetId), `duplicate fixture dataset ${dataSetId}`)
-    backendDatasets.set(dataSetId, { provider, creationTxHash })
-  }
+  const { dataSetId, creationTxHash } = provider.backendDataset
+  assert.match(dataSetId, /^[1-9][0-9]*$/)
+  assert.match(creationTxHash, /^0x[0-9a-f]{64}$/)
+  assert(!backendDatasets.has(dataSetId), `duplicate fixture dataset ${dataSetId}`)
+  backendDatasets.set(dataSetId, { provider, creationTxHash })
 }
 const uploadProviders = new Map(providers.map((provider) => {
   const serviceURL = assertLoopback(provider.serviceURL)
@@ -118,7 +116,7 @@ async function checkRegistrations() {
       'creationTxHash', creation_tx_hash
     )), '[]'::json)
     FROM storage_datasets
-    WHERE profile = 'standard' AND eligible AND lost_at IS NULL
+    WHERE profile = 'standard' AND accepts_additions
   `)
   assert.equal(rows.length, backendDatasets.size, 'smoke requires all fixture destinations registered before admission')
   for (const { providerId, dataSetId, creationTxHash } of rows) {
@@ -269,9 +267,9 @@ async function writeJSON(path, data) {
   })
 }
 
-function submit({ serviceURL, commit, uploadIds }, signal) {
+function submit({ serviceURL, commit, uploadIds }, signal, retryCount = 0) {
   assert.equal(serviceURL, rhizomeEndpoint, 'saved commit points to a different Rhizome deployment')
-  return SP.submitCommit(synapse.client, { serviceURL, commit, rhizome: { uploadIds }, retryCount: 0, signal })
+  return SP.submitCommit(synapse.client, { serviceURL, commit, rhizome: { uploadIds }, retryCount, signal })
 }
 
 async function replay(dir, phase, expected) {
@@ -427,7 +425,8 @@ async function runUpload(dir, phase, data, existing) {
     })
   const record = { serviceURL: rhizomeEndpoint, commit, uploadIds: [uploadId] }
   await writeJSON(join(dir, `${phase}-signed.json`), record)
-  const submitted = await submit(record, signal)
+  // The SDK can observe creation on-chain before Rhizome publishes its outcome.
+  const submitted = await submit(record, signal, create ? 0 : 10)
   const waitOptions = { ...submitted, client, payer: commit.payer, timeout: 120_000, signal }
   const outcome = await (create ? SP.waitForCreateDataSetAddPieces(waitOptions) : SP.waitForAddPieces(waitOptions))
   assert.equal(outcome.pieceIds.length, 1)
@@ -476,11 +475,9 @@ if (mode === '--replay') {
   const firstData = fixture(reorg ? 'reorg/create' : 'create', 1024)
   const nextData = fixture(reorg ? 'reorg/append' : 'append', 8192)
   const create = await runUpload(dir, 'create', firstData)
-  await waitUntil('applicable client dataset creation before append', async () =>
-    (await storedReceipt(create.txHash))?.state === 'confirmed')
   const snapshot = reorg ? await rpc('evm_snapshot') : null
-  // Separate batches for the two pieces so shared providers must rotate
-  // across their independently registered destinations.
+  // Separate the two backend batches so shared providers append twice to
+  // their one writable dataset.
   const firstBackend = reorg ? null : await waitForBackend([create])
   const append = await runUpload(dir, 'append', nextData, create)
   assert.equal(append.dataSetId, create.dataSetId)
@@ -499,14 +496,15 @@ if (mode === '--replay') {
   } else {
     results.backend = await waitForBackend([create, append])
     const byDataset = new Map()
-    const firstDatasetIDs = new Set(firstBackend.map(({ dataSetId }) => dataSetId))
+    const firstByProvider = new Map(firstBackend.map((row) => [row.providerId, row]))
     assert.deepEqual(results.backend.filter(({ index }) => index === 0), firstBackend,
       'appending changed established placements for the first piece')
     for (const row of results.backend) {
       assert.notEqual(BigInt(row.dataSetId), create.dataSetId, 'a backend dataset must not be the client-facing dataset')
-      if (row.index === 1) {
-        assert(!firstDatasetIDs.has(row.dataSetId),
-          `Curio ${row.providerId} did not rotate across eligible backend datasets`)
+      const firstPlacement = firstByProvider.get(row.providerId)
+      if (row.index === 1 && firstPlacement) {
+        assert.equal(row.dataSetId, firstPlacement.dataSetId, `Curio ${row.providerId} changed its backend dataset`)
+        assert.notEqual(row.txHash, firstPlacement.txHash, `Curio ${row.providerId} did not append in a separate batch`)
       }
       if (!byDataset.has(row.dataSetId)) byDataset.set(row.dataSetId, [])
       byDataset.get(row.dataSetId).push(row)

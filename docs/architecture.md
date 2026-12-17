@@ -128,9 +128,9 @@ One Rhizome service can serve client datasets on multiple chains through [deploy
 
 Pool pieces from many client datasets into fewer backend SP datasets. A client's pieces can span several backend datasets. Batch AddPieces by destination dataset and retain placement-level membership and outcomes.
 
-### Batch concentration and destination rotation
+### Backend batch destinations
 
-Operators register pre-provisioned backend datasets. Use one pool for normal and repair work, without hot or spare designations. At each batch boundary, rotate among eligible compatible datasets at the selected SP. Making a dataset ineligible stops new work without invalidating existing memberships or retargeting issued batches. See the [destination and batch records](design/storage-model.md#initial-protection-records).
+Operators register pre-provisioned backend datasets. Normal and repair work use the same [additions-eligible dataset at each SP for each profile](design/storage-workflows.md#backend-destination-registration-and-eligibility), without hot or spare designations. Making a dataset ineligible stops new work without invalidating existing memberships or retargeting issued batches.
 
 ### Urgency-sensitive batching
 

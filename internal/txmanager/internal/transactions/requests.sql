@@ -28,13 +28,13 @@ VALUES (sqlc.arg(id), sqlc.arg(caller_module), sqlc.arg(wake_key),
     sqlc.narg(append_creation_request_id)::uuid, sqlc.narg(append_creation_block)::numeric, sqlc.narg(append_creation_hash)::text)
 ON CONFLICT (id) DO NOTHING;
 -- name: ClaimFWSS :execrows
-INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role, authorization_digest)
+INSERT INTO tx_fwss_nonce_claims (chain_id, payer, nonce, owner_module, operation_id, role)
 VALUES (sqlc.arg(chain_id)::bigint, sqlc.arg(payer), sqlc.arg(nonce)::"numeric",
-    sqlc.arg(owner_module), sqlc.arg(operation_id), sqlc.arg(role), sqlc.arg(authorization_digest))
+    sqlc.arg(owner_module), sqlc.arg(operation_id), sqlc.arg(role))
 ON CONFLICT DO NOTHING;
 
 -- name: FWSSOwner :one
-SELECT owner_module, operation_id, role, authorization_digest FROM tx_fwss_nonce_claims
+SELECT owner_module, operation_id, role FROM tx_fwss_nonce_claims
 WHERE chain_id = sqlc.arg(chain_id)::bigint AND payer = sqlc.arg(payer) AND nonce = sqlc.arg(nonce)::"numeric";
 
 -- name: RequiredScopes :many

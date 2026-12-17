@@ -16,6 +16,9 @@ type View struct {
 	BlockNumber uint64
 }
 
+// ErrViewNotCanonical means the chain no longer reports the pinned block at its height.
+var ErrViewNotCanonical = errors.New("pinned view is no longer canonical")
+
 // IsAncestor reports whether ancestor is on the branch rooted at view,
 // including view itself. A false result without error requires a canonical
 // view and positive evidence, not an unavailable lookup or a changed view.
@@ -85,7 +88,7 @@ func pinnedBlock(ctx context.Context, client *rpc.Client, view View) (*Block, er
 		return nil, fmt.Errorf("verify pinned view: %w", err)
 	}
 	if block == nil {
-		return nil, errors.New("pinned view is no longer canonical")
+		return nil, ErrViewNotCanonical
 	}
 	return block, nil
 }

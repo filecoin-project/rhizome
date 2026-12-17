@@ -96,7 +96,7 @@ func NewHandler(locationPrefix string, backend Backend) http.Handler {
 		// These requests do not use ambient authentication; commit authority
 		// comes from the signed FWSS payload, not the browser origin.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Expose-Headers", "Location")
+		w.Header().Set("Access-Control-Expose-Headers", "Location, Retry-After, Rhizome-Error")
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -153,6 +153,9 @@ func writeAccepted(w http.ResponseWriter, hash string, err error, statusPrefix s
 func writeBackendError(w http.ResponseWriter, err error) {
 	var public *HTTPError
 	if errors.As(err, &public) && public.StatusCode >= 400 && public.StatusCode <= 599 {
+		for name, values := range public.Header {
+			w.Header()[name] = values
+		}
 		message := public.Message
 		if message == "" {
 			message = http.StatusText(public.StatusCode)
