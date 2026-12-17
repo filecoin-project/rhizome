@@ -127,10 +127,10 @@ func (a *httpAdapter) commitAdd(ctx context.Context, dataset *uint64, body pdpht
 	return a.waitHash(ctx, op)
 }
 
-func (a *httpAdapter) waitHash(ctx context.Context, op acceptedOperation) (string, error) {
-	telemetry.TagOperation(ctx, op.id)
-	if op.signed {
-		return op.hash, nil
+func (a *httpAdapter) waitHash(ctx context.Context, op AcceptedAdmission) (string, error) {
+	telemetry.TagOperation(ctx, op.ID)
+	if op.FirstHash != "" {
+		return op.FirstHash, nil
 	}
 
 	timer := time.NewTicker(100 * time.Millisecond)
@@ -140,7 +140,7 @@ func (a *httpAdapter) waitHash(ctx context.Context, op acceptedOperation) (strin
 		case <-ctx.Done():
 			return "", apiError(http.StatusServiceUnavailable, "operation saved; resend the original signed request to recover its transaction hash")
 		case <-timer.C:
-			hash, err := a.core.db.FirstHash(ctx, op.id)
+			hash, err := a.core.db.FirstHash(ctx, op.ID)
 			if errors.Is(err, txmanager.ErrStopped) {
 				return "", apiError(http.StatusConflict, "append dataset changed; sign a new request for the current dataset")
 			}

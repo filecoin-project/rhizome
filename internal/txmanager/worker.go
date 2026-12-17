@@ -171,48 +171,28 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.broadcast(ctx, claim, *claim.replacement)
 	}
 
-	if claim.proof {
-		valid, err := a.proof.CheckProof(ctx, claim.requestID, claim.Call)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			if claim.Signed != nil {
-				return a.cancelObsoleteProof(ctx, claim)
-			}
+	valid, err := a.checkValidity(ctx, claim)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		if claim.Signed == nil {
 			return a.db.stopBeforeIssue(ctx, claim)
 		}
-	} else if claim.appendBinding != nil {
-		valid, err := a.chain.CheckAppend(ctx, *claim.appendBinding)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return a.resolveObsoleteAppend(ctx, claim)
-		}
+		return a.cancelObsolete(ctx, claim)
 	}
 	if claim.Signed == nil {
 		signed, err := a.sign(ctx, claim)
 		if err != nil {
 			return err
 		}
-		if claim.proof {
-			// Signing may take time inside the original inclusion window.
-			valid, err := a.proof.CheckProof(ctx, claim.requestID, claim.Call)
-			if err != nil {
-				return err
-			}
-			if !valid {
-				return a.db.stopBeforeIssue(ctx, claim)
-			}
-		} else if claim.appendBinding != nil {
-			valid, err := a.chain.CheckAppend(ctx, *claim.appendBinding)
-			if err != nil {
-				return err
-			}
-			if !valid {
-				return a.db.stopBeforeIssue(ctx, claim)
-			}
+		// Signing may outlast the proof window or the append's creation binding.
+		valid, err := a.checkValidity(ctx, claim)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return a.db.stopBeforeIssue(ctx, claim)
 		}
 		if err := a.db.issueFirst(ctx, claim, signed); err != nil {
 			return err
@@ -239,17 +219,23 @@ func (a *Worker) broadcast(ctx context.Context, claim Claim, attempt SignedTx) e
 	return a.db.Retry(ctx, claim, retryDelay)
 }
 
-func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
-	data, gas, err := a.proof.ProofCancellation(ctx, claim.requestID, claim.Call)
-	if err != nil {
-		return err
+func (a *Worker) checkValidity(ctx context.Context, claim Claim) (bool, error) {
+	if claim.proof {
+		return a.proof.CheckProof(ctx, claim.requestID, claim.Call)
 	}
-	return a.issueCancellation(ctx, claim, data, gas)
+	if claim.appendBinding != nil {
+		return a.chain.CheckAppend(ctx, *claim.appendBinding)
+	}
+	return true, nil
 }
 
-func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
-	if claim.Signed == nil {
-		return a.db.stopBeforeIssue(ctx, claim)
+func (a *Worker) cancelObsolete(ctx context.Context, claim Claim) error {
+	if claim.proof {
+		data, gas, err := a.proof.ProofCancellation(ctx, claim.requestID, claim.Call)
+		if err != nil {
+			return err
+		}
+		return a.issueCancellation(ctx, claim, data, gas)
 	}
 	dataset := claim.appendBinding.DatasetID
 	gas, err := a.chain.AppendCancellation(ctx, dataset)

@@ -204,11 +204,8 @@ func (w *Worker) publishDatasetLoss(ctx context.Context, c ioClaim, work backend
 			if !current {
 				return finishIO(ctx, tx, c, 0)
 			}
-			if err := q.ClearBackendEffect(ctx, c.id); err != nil {
-				return err
-			}
 		}
-		if err := wakeProtectionKeys(ctx, tx, work.keys, work.profile); err != nil {
+		if err := retireBackendCoverage(ctx, q, c.id, &work); err != nil {
 			return err
 		}
 		// Abandon the reporter separately so bulk cleanup cannot clear its
@@ -341,10 +338,7 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 				}
 			}
 			if work.confirmed {
-				if err := q.ClearBackendEffect(ctx, c.id); err != nil {
-					return err
-				}
-				if err := wakeProtectionKeys(ctx, tx, work.keys, work.profile); err != nil {
+				if err := retireBackendCoverage(ctx, q, c.id, &work); err != nil {
 					return err
 				}
 			}
@@ -377,6 +371,17 @@ func (w *Worker) publishBackend(ctx context.Context, c ioClaim, work backendWork
 			return err
 		}
 		return finishIO(ctx, tx, c, retryDelay)
+	})
+}
+
+func retireBackendCoverage(ctx context.Context, q *storagesql.Queries, id string, work *backendWork) error {
+	if work.confirmed {
+		if err := q.ClearBackendEffect(ctx, id); err != nil {
+			return err
+		}
+	}
+	return q.WakeProtectionWork(ctx, storagesql.WakeProtectionWorkParams{
+		PieceCids: work.keys, RequiredProfile: work.profile,
 	})
 }
 

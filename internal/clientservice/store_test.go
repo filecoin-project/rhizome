@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"math"
 	"math/big"
 	"reflect"
@@ -17,12 +16,12 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
-	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -43,58 +42,21 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 	return ctx, NewStore(pools[0], writerWork, storage.New(pools[0])), NewStore(pools[1], readerWork, storage.New(pools[1]))
 }
 
-type admissionIssueChain struct {
-	*evm.Adapter
-	t       *testing.T
-	request *Admission
-	nonce   uint64
-	signed  evm.Signed
-	sent    bool
-}
-
-func (c *admissionIssueChain) SenderNonce(context.Context) (uint64, error) { return c.nonce, nil }
-
-func (c *admissionIssueChain) CheckAppend(_ context.Context, pin evm.AppendBinding) (bool, error) {
-	return pin.Creation == c.request.AppendCreation.Block && pin.DatasetID == *c.request.DatasetID, nil
-}
-
-func (c *admissionIssueChain) Sign(_ context.Context, nonce uint64, data []byte, value uint256.Int, gas uint64) (evm.Signed, error) {
-	call := c.request.Call
-	if nonce != c.nonce || !bytes.Equal(data, call.Data) || value != call.Value || gas != call.GasLimit {
-		c.t.Fatalf("wrong call for %s: nonce=%d data=%x value=%v gas=%d", c.request.ID, nonce, data, value, gas)
-	}
-	return c.signed, nil
-}
-
-func (c *admissionIssueChain) Broadcast(_ context.Context, attempt evm.Signed) error {
-	if attempt.Hash != c.signed.Hash || !bytes.Equal(attempt.Raw, c.signed.Raw) {
-		c.t.Fatalf("broadcast a different transaction for %s: %+v", c.request.ID, attempt)
-	}
-	c.sent = true
-	return nil
-}
-
 // Issue through the worker and reclaim the attempt for the test's receipt observer.
-func issueAdmission(t *testing.T, ctx context.Context, s *Store, a Admission, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
+func issueAdmission(t *testing.T, ctx context.Context, s *Store, id string, a AdmissionData, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
 	t.Helper()
 	cfg := evm.Config{ChainID: a.Call.ChainID, FWSS: common.HexToAddress(a.FWSS),
 		Sender: common.HexToAddress(a.Call.Sender), Verifier: common.HexToAddress(a.Call.Target)}
-	chain := &admissionIssueChain{t: t, request: &a, nonce: nonce, signed: evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}}
-	obs, _, err := telemetry.New(ctx, slog.Default(), false)
-	requireError(t, err, nil)
-	worker := txmanager.New(s.transactions, chain, cfg, obs, slog.Default(), nil)
-	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
-	if !chain.sent {
-		t.Fatalf("admission %s was not broadcast", a.ID)
-	}
+	chain := txfixture.Issuer{Nonce: nonce, Call: &a.Call, Attempt: evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw},
+		Append: func(pin evm.AppendBinding) bool {
+			return pin.Creation == a.AppendCreation.Block && pin.DatasetID == *a.DatasetID
+		}}
+	chain.Reconcile(t, ctx, s.transactions, cfg, nil)
+	chain.RequireBroadcast(t)
 	// ClaimDue is not deployment-scoped, so put this request ahead of other chains.
-	_, err = s.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, a.ID)
+	_, err := s.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, id)
 	requireError(t, err, nil)
-	claim := must(s.transactions.ClaimDue(ctx, time.Minute))(t)
-	if claim.ID != a.ID || claim.SenderNonce == nil || *claim.SenderNonce != nonce || !reflect.DeepEqual(claim.Signed, &signed) {
-		t.Fatalf("lost issued attempt for %s: %+v", a.ID, claim)
-	}
-	return claim
+	return txfixture.ClaimIssued(t, ctx, s.transactions, id, nonce, signed)
 }
 
 func must[T any](value T, err error) func(*testing.T) T {
@@ -167,30 +129,27 @@ func acceptance(upload Upload, nonce string, pieces ...string) Acceptance {
 		pieces = []string{testPieceA, testPieceB, testPieceA}
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	entries := make([]Entry, len(pieces))
-	evidence := SourceEvidence{ForEntry: make([]int, len(pieces))}
-	seen := make(map[string]int)
+	entries := make([]AcceptanceEntry, len(pieces))
+	seen := make(map[string]*storage.StagedSource)
 	for i, text := range pieces {
-		index, ok := seen[text]
-		if !ok {
+		source := seen[text]
+		if source == nil {
 			piece, err := piececid.ParseText(text)
 			if err != nil {
 				panic(err)
 			}
-			index = len(evidence.Sources)
-			seen[text] = index
-			evidence.Sources = append(evidence.Sources, storage.StagedSource{
+			source = &storage.StagedSource{
 				PieceCID: piece.Bytes, ProviderID: string(upload.ProviderID), AccessMode: storage.PublicSource,
 				RetrievalURL: testRetrievalPrefix + text, ObservedAt: now, RetainedUntil: now.Add(time.Hour),
-			})
+			}
+			seen[text] = source
 		}
-		entries[i] = Entry{UploadID: upload.ID, PieceCID: evidence.Sources[index].PieceCID}
-		evidence.ForEntry[i] = index
+		entries[i] = AcceptanceEntry{Entry: Entry{UploadID: upload.ID, PieceCID: source.PieceCID}, Source: source}
 	}
-	return acceptanceForEntries(upload.Client, nonce, entries, evidence)
+	return acceptanceForEntries(upload.Client, nonce, entries)
 }
 
-func acceptanceForEntries(client, nonce string, entries []Entry, evidence SourceEvidence) Acceptance {
+func acceptanceForEntries(client, nonce string, entries []AcceptanceEntry) Acceptance {
 	word, _ := new(big.Int).SetString(nonce, 10)
 	n, ok := uint256.FromBig(word)
 	if !ok {
@@ -210,7 +169,6 @@ func acceptanceForEntries(client, nonce string, entries []Entry, evidence Source
 				Nonce:   n,
 			},
 			Binding: []byte("authorized meaning for nonce " + nonce),
-			Entries: entries,
 			Call: txmanager.Call{
 				ChainID:  testDeployment.ChainID,
 				Sender:   "0x" + strings.Repeat("c", 40),
@@ -219,7 +177,7 @@ func acceptanceForEntries(client, nonce string, entries []Entry, evidence Source
 				Data:     []byte{1, 2, 3, 4},
 			},
 		},
-		Evidence:           evidence,
+		Entries:            entries,
 		MinimumSourceUntil: time.Now().Add(time.Minute),
 	}
 }
@@ -233,10 +191,16 @@ func withCreate(a Acceptance, nonce uint256.Int) Acceptance {
 	return a
 }
 
-func requireSameAdmission(t *testing.T, got, want Admission) {
+func requireAcceptedAdmission(t *testing.T, got Admission, accepted AcceptedAdmission, input Acceptance) {
 	t.Helper()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("persisted admission = %+v; want %+v", got, want)
+	if got.ID != accepted.ID || got.DatasetRef != accepted.DatasetRef || got.Signed != nil || got.Receipt != nil ||
+		!reflect.DeepEqual(got.AdmissionData, input.AdmissionData) || len(got.Entries) != len(input.Entries) {
+		t.Fatalf("persisted admission = %+v; want unsigned %+v for %+v", got, accepted, input)
+	}
+	for i, entry := range got.Entries {
+		if want := input.Entries[i].Entry; entry.UploadID != want.UploadID || !bytes.Equal(entry.PieceCID, want.PieceCID) {
+			t.Fatalf("persisted entry %d = %+v; want %+v", i, entry, want)
+		}
 	}
 }
 
@@ -281,7 +245,7 @@ func requireProtectedInterests(t *testing.T, ctx context.Context, s *Store, a Ad
 	requireError(t, rows.Err(), nil)
 }
 
-func requireStagedSource(t *testing.T, ctx context.Context, s *Store, want storage.StagedSource) {
+func requireStagedSource(t *testing.T, ctx context.Context, s *Store, want *storage.StagedSource) {
 	t.Helper()
 	var retrieval string
 	var observed, retained time.Time
@@ -306,7 +270,7 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	start := make(chan struct{})
 	type result struct {
 		input     Acceptance
-		admission Admission
+		admission AcceptedAdmission
 		err       error
 	}
 	results := make(chan result, 2)
@@ -326,8 +290,8 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	requireError(t, loser.err, ErrConflict)
 	accepted := winner.admission
 	requireAcceptanceWrites(t, ctx, two, 1, len(winner.input.Entries), 2)
-	created := must(two.FindByNonce(ctx, *accepted.CreateNonce))(t)
-	added := must(two.FindByNonce(ctx, accepted.AddNonce))(t)
+	created := must(two.FindByNonce(ctx, *winner.input.CreateNonce))(t)
+	added := must(two.FindByNonce(ctx, winner.input.AddNonce))(t)
 	if created.ID != accepted.ID || added.ID != accepted.ID {
 		t.Fatalf("add and create claims have different owners: %q and %q", added.ID, created.ID)
 	}
@@ -338,31 +302,28 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	retry := winner.input
 	retry.Call.Data = []byte{9, 8, 7, 6}
 	retry.Call.GasLimit++
-	retry.Entries = slices.Clone(winner.input.Entries)
-	for i := range retry.Entries {
-		retry.Entries[i].UploadID = alternative.ID
-	}
-	retry.Evidence.Sources = slices.Clone(retry.Evidence.Sources)
-	for i := range retry.Evidence.Sources {
-		source := &retry.Evidence.Sources[i]
-		source.ProviderID = string(alternative.ProviderID)
-		source.RetainedUntil = source.RetainedUntil.Add(time.Hour)
+	retry.Entries = acceptance(alternative, winner.input.AddNonce.Nonce.String()).Entries
+	for _, entry := range retry.Entries[:2] { // The third occurrence shares the first source.
+		entry.Source.RetainedUntil = entry.Source.RetainedUntil.Add(time.Hour)
 	}
 	replayed := must(two.Accept(ctx, retry))(t)
-	requireSameAdmission(t, replayed, accepted)
+	if replayed != accepted {
+		t.Fatalf("replayed admission = %+v; want %+v", replayed, accepted)
+	}
+	saved := must(two.GetAdmission(ctx, replayed.ID))(t)
+	requireAcceptedAdmission(t, saved, accepted, winner.input)
 	requireAcceptanceWrites(t, ctx, two, 1, len(winner.input.Entries), 2)
-	requireProtectedInterests(t, ctx, two, replayed)
-	for _, source := range winner.input.Evidence.Sources {
-		requireStagedSource(t, ctx, two, source)
+	requireProtectedInterests(t, ctx, two, saved)
+	for _, entry := range winner.input.Entries {
+		requireStagedSource(t, ctx, two, entry.Source)
 	}
 	retry.Entries[0], retry.Entries[1] = retry.Entries[1], retry.Entries[0]
-	retry.Evidence.ForEntry = []int{1, 0, 0}
 	_, err := two.Accept(ctx, retry)
 	requireError(t, err, ErrConflict)
 
 	// The loser of a later create nonce collision must not consume its free add nonce.
 	const losingPiece = "bafkzcibcaabn4iqku7pqecmgm3z5djypffroztafkcbdtqhnguzi2jxdcmboyfy"
-	collision := withCreate(acceptance(alternative, "9", losingPiece), accepted.CreateNonce.Nonce)
+	collision := withCreate(acceptance(alternative, "9", losingPiece), winner.input.CreateNonce.Nonce)
 	_, err = two.Accept(ctx, collision)
 	requireError(t, err, ErrConflict)
 	_, err = two.FindByNonce(ctx, collision.AddNonce)
@@ -422,11 +383,10 @@ func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	input.Call.Data = []byte{0xde, 0xad, 0xbe, 0xef}
 	// The older observation arrives second in entry order but guarantees longer retention.
 	input.Entries[1].UploadID = olderUpload.ID
-	older := input.Evidence.Sources[0]
+	older := *input.Entries[0].Source
 	older.ObservedAt = older.ObservedAt.Add(-time.Minute)
 	older.RetainedUntil = older.RetainedUntil.Add(time.Hour)
-	input.Evidence.Sources = append(input.Evidence.Sources, older)
-	input.Evidence.ForEntry[1] = 1
+	input.Entries[1].Source = &older
 
 	// Force the enqueue itself to fail after admission has assembled its writes.
 	_, err := one.pool.Exec(ctx, `ALTER TABLE tx_requests ADD CONSTRAINT test_reject_enqueue
@@ -454,12 +414,16 @@ func TestPostgresEnqueueFailureRollsBackAcceptance(t *testing.T) {
 	requireError(t, err, nil)
 	accepted := must(two.Accept(ctx, input))(t)
 	replayed := must(one.Accept(ctx, input))(t)
-	requireSameAdmission(t, replayed, accepted)
+	if replayed != accepted {
+		t.Fatalf("replayed admission = %+v; want %+v", replayed, accepted)
+	}
+	saved := must(two.GetAdmission(ctx, replayed.ID))(t)
+	requireAcceptedAdmission(t, saved, accepted, input)
 	requireAcceptanceWrites(t, ctx, two, 1, 2, 2)
-	requireProtectedInterests(t, ctx, two, replayed)
-	want := input.Evidence.Sources[0]
+	requireProtectedInterests(t, ctx, two, saved)
+	want := *input.Entries[0].Source
 	want.RetainedUntil = older.RetainedUntil
-	requireStagedSource(t, ctx, two, want)
+	requireStagedSource(t, ctx, two, &want)
 }
 
 func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
@@ -470,16 +434,15 @@ func TestPostgresAcceptanceRequiresParkedEvidence(t *testing.T) {
 		change func(*Acceptance)
 		want   error
 	}{
-		{"missing observation", func(a *Acceptance) { a.Evidence.Sources[0].ObservedAt = time.Time{} }, ErrInvalid},
-		{"missing retention", func(a *Acceptance) { a.Evidence.Sources[0].RetainedUntil = time.Time{} }, ErrInvalid},
-		{"wrong provider", func(a *Acceptance) { a.Evidence.Sources[0].ProviderID = "provider-B" }, ErrNotFound},
-		{"wrong piece", func(a *Acceptance) { a.Evidence.ForEntry[1] = 0 }, ErrInvalid},
-		{"missing source", func(a *Acceptance) { a.Evidence.Sources = a.Evidence.Sources[:1] }, ErrInvalid},
-		{"missing binding", func(a *Acceptance) { a.Evidence.ForEntry = a.Evidence.ForEntry[:1] }, ErrInvalid},
-		{"not a direct upload", func(a *Acceptance) { a.Evidence.Sources[0].Reference = "pull" }, ErrInvalid},
+		{"missing observation", func(a *Acceptance) { a.Entries[0].Source.ObservedAt = time.Time{} }, ErrInvalid},
+		{"missing retention", func(a *Acceptance) { a.Entries[0].Source.RetainedUntil = time.Time{} }, ErrInvalid},
+		{"wrong provider", func(a *Acceptance) { a.Entries[0].Source.ProviderID = "provider-B" }, ErrNotFound},
+		{"wrong piece", func(a *Acceptance) { a.Entries[1].Source = a.Entries[0].Source }, ErrInvalid},
+		{"missing source", func(a *Acceptance) { a.Entries[1].Source = nil }, ErrInvalid},
+		{"not a direct upload", func(a *Acceptance) { a.Entries[0].Source.Reference = "pull" }, ErrInvalid},
 		{"malformed piece CID", func(a *Acceptance) {
 			a.Entries[0].PieceCID = make([]byte, len(a.Entries[0].PieceCID))
-			a.Evidence.Sources[0].PieceCID = a.Entries[0].PieceCID
+			a.Entries[0].Source.PieceCID = a.Entries[0].PieceCID
 		}, nil},
 	} {
 		t.Run(invalid.name, func(t *testing.T) {
@@ -514,8 +477,9 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if op.ID != replayed.ID {
 			t.Fatalf("replay on %+v changed admission", d)
 		}
-		if replayed.Payee != input.Payee {
-			t.Fatalf("retained payee = %q, want %q", replayed.Payee, input.Payee)
+		saved := must(reader.GetAdmission(ctx, replayed.ID))(t)
+		if saved.Payee != input.Payee {
+			t.Fatalf("retained payee = %q, want %q", saved.Payee, input.Payee)
 		}
 		changed := input
 		changed.Payee = "0x" + strings.Repeat("f", 40)
@@ -527,13 +491,13 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 		if _, err := reader.Accept(ctx, changed); !errors.Is(err, ErrConflict) {
 			t.Fatalf("replay with changed FWSS address: got %v, want conflict", err)
 		}
-		admissions[i] = op
+		admissions[i] = saved
 	}
 	if admissions[0].ID == admissions[1].ID {
 		t.Fatal("chains sharing the payer and nonces reused an admission")
 	}
 	hash := "0x" + strings.Repeat("f", 64)
-	claim := issueAdmission(t, ctx, writer, admissions[0], 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim := issueAdmission(t, ctx, writer, admissions[0].ID, admissions[0].AdmissionData, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t)
 	if _, err := reader.DeploymentStatusByHash(ctx, otherChain, hash); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("status visible through another chain: %v", err)
@@ -574,10 +538,7 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	}
 	_, err := writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
-	recheck := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	if recheck.ID != claim.ID {
-		t.Fatalf("recheck claimed %s, expected %s", recheck.ID, claim.ID)
-	}
+	recheck := txfixture.Claim(t, ctx, writer.transactions, claim.ID)
 	requireError(t, writer.transactions.ClearReceipt(ctx, recheck, 0), nil)
 	assertDemand(2)
 	required := must(reader.RequiredDeployments(ctx))(t)

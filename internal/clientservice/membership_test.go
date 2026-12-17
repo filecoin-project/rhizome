@@ -23,9 +23,9 @@ func TestPostgresOrderedMembershipAndRevalidation(t *testing.T) {
 	input.DatasetID = new(dataset)
 	input.AppendCreation = &pin
 	admitted := must(writer.Accept(ctx, input))(t)
-	requireSameAdmission(t, must(reader.GetAdmission(ctx, admitted.ID))(t), admitted)
-	for _, source := range input.Evidence.Sources {
-		requireStagedSource(t, ctx, reader, source)
+	requireAcceptedAdmission(t, must(reader.GetAdmission(ctx, admitted.ID))(t), admitted, input)
+	for _, entry := range input.Entries {
+		requireStagedSource(t, ctx, reader, entry.Source)
 	}
 	current := must(reader.CurrentDataset(ctx, input.Call.ChainID, admitted.DatasetRef))(t)
 	_, err := reader.MembershipForDataset(ctx, input.Call.ChainID, current, piece)
@@ -33,7 +33,7 @@ func TestPostgresOrderedMembershipAndRevalidation(t *testing.T) {
 
 	writerWork, readerWork := writer.transactions, reader.transactions
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("c", 64), Raw: []byte{1}}
-	claim := issueAdmission(t, ctx, writer, admitted, 4, signed)
+	claim := issueAdmission(t, ctx, writer, admitted.ID, input.AdmissionData, 4, signed)
 	block := "0x" + strings.Repeat("d", 64)
 	requireError(t, writerWork.RecordReceipt(ctx, claim, txmanager.Receipt{
 		BlockHash: block, BlockNumber: 101, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{piece - 1, piece, piece + 1},
@@ -90,7 +90,7 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 		return txmanager.Receipt{BlockHash: "0x" + strings.Repeat(block, 64), BlockNumber: 8,
 			Success: true, DatasetID: new(dataset), PieceIDs: []uint64{piece}}
 	}
-	claimFor := func(a Admission) txmanager.Claim {
+	claimFor := func(a AcceptedAdmission) txmanager.Claim {
 		t.Helper()
 		claim := must(tm.ClaimDue(ctx, time.Minute))(t)
 		if claim.ID != a.ID {
@@ -98,12 +98,12 @@ func TestPostgresInclusionRangesSurviveForkSwappingAssignedIDs(t *testing.T) {
 		}
 		return claim
 	}
-	settle := func(senderNonce uint64, nonce, cid, hash string, result txmanager.Receipt, delay time.Duration) Admission {
+	settle := func(senderNonce uint64, nonce, cid, hash string, result txmanager.Receipt, delay time.Duration) AcceptedAdmission {
 		t.Helper()
 		input := acceptance(upload, nonce, cid)
 		input.AppendCreation = &pin
 		a := must(writer.Accept(ctx, input))(t)
-		claim := issueAdmission(t, ctx, writer, a, senderNonce, txmanager.SignedTx{Hash: "0x" + strings.Repeat(hash, 64), Raw: []byte{1}})
+		claim := issueAdmission(t, ctx, writer, a.ID, input.AdmissionData, senderNonce, txmanager.SignedTx{Hash: "0x" + strings.Repeat(hash, 64), Raw: []byte{1}})
 		requireError(t, tm.RecordReceipt(ctx, claim, result, delay), nil)
 		return a
 	}
@@ -160,8 +160,9 @@ func TestPostgresReplacementCreationReusesOnlyVerifierID(t *testing.T) {
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: "0x" + strings.Repeat("6", 64),
 		BlockNumber: 2}, time.Hour), nil)
 
-	replacement := must(writer.Accept(ctx, withCreate(acceptance(upload, "72", testPieceB), uint256.FromUint64(55))))(t)
-	claim = issueAdmission(t, ctx, writer, replacement, 1, txmanager.SignedTx{Hash: "0x" + strings.Repeat("5", 64), Raw: []byte{1}})
+	input := withCreate(acceptance(upload, "72", testPieceB), uint256.FromUint64(55))
+	replacement := must(writer.Accept(ctx, input))(t)
+	claim = issueAdmission(t, ctx, writer, replacement.ID, input.AdmissionData, 1, txmanager.SignedTx{Hash: "0x" + strings.Repeat("5", 64), Raw: []byte{1}})
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: "0x" + strings.Repeat("6", 64),
 		BlockNumber: 2, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{0}}, time.Hour), nil)
 	if replacement.DatasetRef == original.DatasetRef {
@@ -188,7 +189,7 @@ func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 	input := acceptance(upload, "72", testPieceB)
 	input.AppendCreation = &pin
 	appended := must(writer.Accept(ctx, input))(t)
-	claimFor := func(a Admission) txmanager.Claim {
+	claimFor := func(a AcceptedAdmission) txmanager.Claim {
 		t.Helper()
 		claim := must(tm.ClaimDue(ctx, time.Minute))(t)
 		if claim.ID != a.ID {
@@ -197,7 +198,7 @@ func TestPostgresMembershipDoesNotFollowReminedCreation(t *testing.T) {
 		return claim
 	}
 	hash := "0x" + strings.Repeat("a", 64)
-	claim := issueAdmission(t, ctx, writer, appended, 1, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	claim := issueAdmission(t, ctx, writer, appended.ID, input.AdmissionData, 1, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	appendResult := txmanager.Receipt{TxHash: hash, BlockHash: "0x" + strings.Repeat("b", 64),
 		BlockNumber: 8, Success: true, DatasetID: new(dataset), PieceIDs: []uint64{1}}
 	requireError(t, tm.RecordReceipt(ctx, claim, appendResult, time.Hour), nil)

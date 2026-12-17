@@ -22,7 +22,7 @@ type clientStore interface {
 	FindByNonce(context.Context, NonceKey) (Admission, error)
 	TrackedCreation(context.Context, Deployment, string, string, uint256.Int, evm.View, admissionChain) (pgtype.UUID, *evm.Inclusion, string, error)
 	CurrentAdmissionBasis(context.Context, int64) (txmanager.Basis, error)
-	Accept(context.Context, Acceptance) (Admission, error)
+	Accept(context.Context, Acceptance) (AcceptedAdmission, error)
 	FirstHash(context.Context, string) (string, error)
 	DeploymentStatusByHash(context.Context, Deployment, string) (AdmissionStatus, error)
 }

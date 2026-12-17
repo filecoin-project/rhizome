@@ -55,17 +55,13 @@ ORDER BY claim_at LIMIT 1;
 -- name: AssignSenderNonce :execrows
 UPDATE tx_requests SET sender_nonce = sqlc.arg(nonce)::numeric WHERE id = sqlc.arg(id);
 
--- name: InsertOriginal :execrows
+-- name: InsertAttempt :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 1, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea FROM tx_requests WHERE id = sqlc.arg(id);
+SELECT id, sqlc.arg(attempt_number)::integer, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea
+FROM tx_requests WHERE id = sqlc.arg(id);
 
 -- name: CurrentBasis :one
 SELECT branch FROM chain_networks WHERE chain_id = sqlc.arg(chain_id)::bigint;
-
--- name: SaveCancellation :execrows
-INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 2, chain_id, sqlc.arg(hash)::text, sqlc.arg(raw)::bytea
-FROM tx_requests WHERE id = sqlc.arg(id);
 
 -- name: ReceiptAttempt :one
 SELECT attempt_number FROM tx_attempts WHERE request_id = sqlc.arg(id)

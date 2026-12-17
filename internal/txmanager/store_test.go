@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"math"
 	"reflect"
 	"strings"
@@ -16,13 +15,13 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
-	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/proving"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
 	"github.com/filecoin-project/rhizome/internal/txmanager/senderlane"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -88,18 +87,19 @@ func scopedUploads(t *testing.T, ctx context.Context, admissions *clientservice.
 
 func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acceptance {
 	observed := time.Now()
-	entries := make([]clientservice.Entry, 3)
-	evidence := clientservice.SourceEvidence{Sources: make([]storage.StagedSource, 2), ForEntry: []int{0, 1, 0}}
+	entries := make([]clientservice.AcceptanceEntry, 3)
 	for i, upload := range uploads {
 		piece, err := piececid.ParseText(upload.Constraints.PieceCID)
 		if err != nil {
 			panic(err)
 		}
-		entries[i] = clientservice.Entry{UploadID: upload.ID, PieceCID: piece.Bytes}
-		evidence.Sources[i] = storage.StagedSource{
-			PieceCID: piece.Bytes, ProviderID: string(upload.ProviderID), AccessMode: storage.PublicSource,
-			RetrievalURL: "http://curio/public/" + upload.Constraints.PieceCID,
-			ObservedAt:   observed, RetainedUntil: observed.Add(time.Hour),
+		entries[i] = clientservice.AcceptanceEntry{
+			Entry: clientservice.Entry{UploadID: upload.ID, PieceCID: piece.Bytes},
+			Source: &storage.StagedSource{
+				PieceCID: piece.Bytes, ProviderID: string(upload.ProviderID), AccessMode: storage.PublicSource,
+				RetrievalURL: "http://curio/public/" + upload.Constraints.PieceCID,
+				ObservedAt:   observed, RetainedUntil: observed.Add(time.Hour),
+			},
 		}
 	}
 	entries[2] = entries[0]
@@ -120,7 +120,6 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 				Nonce:   addNonce,
 			},
 			Binding: []byte("authorized meaning for nonce " + addNonce.String()),
-			Entries: entries,
 			Call: txmanager.Call{
 				ChainID:  deployment.ChainID,
 				Sender:   "0x" + strings.Repeat("c", 40),
@@ -129,7 +128,7 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 				Data:     []byte{1, 2, 3, 4},
 			},
 		},
-		Evidence:           evidence,
+		Entries:            entries,
 		MinimumSourceUntil: observed.Add(30 * time.Minute),
 	}
 }
@@ -139,32 +138,13 @@ func issueReserved(t *testing.T, ctx context.Context, pool *pgxpool.Pool, work *
 	claim txmanager.Claim, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
 	t.Helper()
 	requireError(t, work.Retry(ctx, claim, 0), nil)
-	chain := &takeoverChain{t: t, want: []string{"sign", "broadcast"},
-		sign: func(assigned uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
-			if assigned != nonce || !bytes.Equal(data, claim.Call.Data) || value != claim.Call.Value || gas != claim.Call.GasLimit {
-				t.Fatalf("signed a different call at nonce %d: %x %s %d", assigned, data, value, gas)
-			}
-			return evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}
-		},
-		broadcast: func(_ context.Context, raw []byte) error {
-			if !bytes.Equal(raw, signed.Raw) {
-				t.Fatalf("broadcast %x, want %x", raw, signed.Raw)
-			}
-			return nil
-		},
-	}
-	obs, _, err := telemetry.New(ctx, slog.Default(), false)
+	chain := txfixture.Issuer{Nonce: nonce, Call: &claim.Call, Reserved: true,
+		Attempt: evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}}
+	chain.Reconcile(t, ctx, work, proofConfig(claim.Call), nil)
+	chain.RequireBroadcast(t)
+	_, err := pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
-	worker := txmanager.New(work, chain, proofConfig(claim.Call), obs, slog.Default(), nil)
-	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
-	chain.requireDone()
-	_, err = pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, claim.ID)
-	requireError(t, err, nil)
-	saved := must(work.ClaimDue(ctx, time.Minute))(t)
-	if saved.ID != claim.ID || saved.SenderNonce == nil || *saved.SenderNonce != nonce || !reflect.DeepEqual(saved.Signed, &signed) {
-		t.Fatalf("lost issued attempt for %s: %+v", claim.ID, saved)
-	}
-	return saved
+	return txfixture.ClaimIssued(t, ctx, work, claim.ID, nonce, signed)
 }
 
 type appendTarget struct {
@@ -178,13 +158,8 @@ func seedAppendTarget(t *testing.T, ctx context.Context, pool *pgxpool.Pool, adm
 	t.Helper()
 	input := acceptance(uploads, 800)
 	input.Entries = input.Entries[:1]
-	input.Evidence.ForEntry = input.Evidence.ForEntry[:1]
-	input.Evidence.Sources = input.Evidence.Sources[:1]
 	created := must(admissions.Accept(ctx, input))(t)
-	claim := must(work.ClaimDue(ctx, time.Minute))(t)
-	if claim.ID != created.ID {
-		t.Fatalf("claimed %s, expected creation %s", claim.ID, created.ID)
-	}
+	claim := txfixture.Claim(t, ctx, work, created.ID)
 	must(work.ReserveNonce(ctx, claim, 0))(t)
 	var requestID pgtype.UUID
 	requireError(t, requestID.Scan(created.ID), nil)
@@ -195,7 +170,7 @@ func seedAppendTarget(t *testing.T, ctx context.Context, pool *pgxpool.Pool, adm
 	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
 		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, time.Hour), nil)
-	return appendTarget{clientID: created.ClientDatasetID, pin: pin, receipt: receipt}
+	return appendTarget{clientID: input.ClientDatasetID, pin: pin, receipt: receipt}
 }
 
 func (target appendTarget) acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acceptance {
@@ -230,7 +205,7 @@ func TestPostgresEnqueueRetainsExactDeploymentRoute(t *testing.T) {
 
 	// A locked source veto must not register proof work for an unaccepted creation.
 	expiring := input
-	expiring.MinimumSourceUntil = input.Evidence.Sources[0].RetainedUntil.Add(time.Second)
+	expiring.MinimumSourceUntil = input.Entries[0].Source.RetainedUntil.Add(time.Second)
 	_, err = admissions.Accept(ctx, expiring)
 	requireError(t, err, storage.ErrStagedSourceUnavailable)
 	var registered bool
@@ -356,9 +331,12 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != signed.Hash {
 		t.Fatalf("retained first hash = %q, want %q", hash, signed.Hash)
 	}
+	if replayed := must(two.Accept(ctx, input))(t); replayed.ID != a.ID || replayed.DatasetRef != a.DatasetRef || replayed.FirstHash != signed.Hash {
+		t.Fatalf("signed acceptance replay lost the original identity: %+v", replayed)
+	}
 	status := must(two.DeploymentStatusByHash(ctx, deployment, strings.ToUpper(signed.Hash)))(t)
-	if status.Hash != signed.Hash || status.Client != a.Client || status.Create ||
-		!reflect.DeepEqual(status.DatasetID, a.DatasetID) || status.PieceCount != len(a.Entries) || status.Success != nil {
+	if status.Hash != signed.Hash || status.Client != input.Client || status.Create ||
+		!reflect.DeepEqual(status.DatasetID, input.DatasetID) || status.PieceCount != len(input.Entries) || status.Success != nil {
 		t.Fatalf("unexpected pending append status: %+v", status)
 	}
 	byHash := must(two.GetAdmission(ctx, a.ID))(t)
@@ -377,10 +355,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 
 	inputB := target.acceptance(uploads, 82)
 	b := must(one.Accept(ctx, inputB))(t)
-	second := must(workOne.ClaimDue(ctx, time.Minute))(t)
-	if second.ID != b.ID {
-		t.Fatalf("claim = %q, want independent work %q", second.ID, b.ID)
-	}
+	second := txfixture.Claim(t, ctx, workOne, b.ID)
 	_, err = workOne.ReserveNonce(ctx, second, chainNonce+1)
 	requireError(t, err, senderlane.ErrBusy)
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
@@ -426,7 +401,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workTwo.RecordReceipt(ctx, old, conflicting, time.Hour), txmanager.ErrConflict)
 	requireError(t, workTwo.ClearReceipt(ctx, old, 0), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signed.Hash))(t)
-	if status.Success != nil || !reflect.DeepEqual(status.DatasetID, a.DatasetID) || len(status.PieceIDs) != 0 {
+	if status.Success != nil || !reflect.DeepEqual(status.DatasetID, input.DatasetID) || len(status.PieceIDs) != 0 {
 		t.Fatalf("status lost the append target or still includes the orphaned outcome: %+v", status)
 	}
 	creation := must(workTwo.ClaimDue(ctx, time.Minute))(t)
@@ -444,10 +419,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	requireError(t, workTwo.RecordReceipt(ctx, old, reincluded, time.Hour), nil)
 	inputC := target.acceptance(uploads, 83)
 	c := must(two.Accept(ctx, inputC))(t)
-	third := must(workTwo.ClaimDue(ctx, time.Minute))(t)
-	if third.ID != c.ID {
-		t.Fatalf("claim = %q, want third admission %q", third.ID, c.ID)
-	}
+	third := txfixture.Claim(t, ctx, workTwo, c.ID)
 	_, err = workTwo.ReserveNonce(ctx, third, chainNonce+2)
 	requireError(t, err, senderlane.ErrBusy)
 
@@ -459,7 +431,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	reverted := txmanager.Receipt{BlockHash: "0x" + strings.Repeat("3", 64), BlockNumber: 103}
 	requireError(t, workTwo.RecordReceipt(ctx, second, reverted, time.Hour), nil)
 	status = must(one.DeploymentStatusByHash(ctx, deployment, signedB.Hash))(t)
-	if status.Success == nil || *status.Success || !reflect.DeepEqual(status.DatasetID, b.DatasetID) {
+	if status.Success == nil || *status.Success || !reflect.DeepEqual(status.DatasetID, inputB.DatasetID) {
 		t.Fatalf("status did not report the reverted receipt: %+v", status)
 	}
 	failed := must(one.GetAdmission(ctx, b.ID))(t)

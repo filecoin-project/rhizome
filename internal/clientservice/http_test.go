@@ -292,7 +292,7 @@ func TestPostgresOrderedSourceBindings(t *testing.T) {
 	pieces := []piececid.Piece{a, b, a}
 	ids := []string{first, first, upload("B", testPieceB)}
 	minimumUntil := core.minimumSourceDeadline()
-	_, _, err := core.checkSources(ctx, pieces, ids, minimumUntil)
+	_, err := core.checkSources(ctx, pieces, ids, minimumUntil)
 	requireError(t, err, errUploadConstraints)
 	if heads.Load() != 0 || len(refreshed) != 0 {
 		t.Fatal("provider contacted before final upload constraints were checked")
@@ -302,7 +302,7 @@ func TestPostgresOrderedSourceBindings(t *testing.T) {
 		ids[2] = upload(last, testPieceA)
 		heads.Store(0)
 		refreshed = nil
-		entries, evidence, err := core.checkSources(ctx, pieces, ids, minimumUntil)
+		entries, err := core.checkSources(ctx, pieces, ids, minimumUntil)
 		requireError(t, err, nil)
 		want := []string{"A:" + testPieceA, "A:" + testPieceB}
 		if last == "B" {
@@ -311,11 +311,11 @@ func TestPostgresOrderedSourceBindings(t *testing.T) {
 		if int(heads.Load()) != len(want) || !slices.Equal(refreshed, want) {
 			t.Fatalf("HEADs = %d, refreshes = %v; want one of each for %v", heads.Load(), refreshed, want)
 		}
-		input := withCreate(acceptanceForEntries(core.client, strconv.Itoa(10+i), entries, evidence), uint256.FromUint64(uint64(20+i)))
+		input := withCreate(acceptanceForEntries(core.client, strconv.Itoa(10+i), entries), uint256.FromUint64(uint64(20+i)))
 		input.MinimumSourceUntil = minimumUntil
 		accepted := must(writer.Accept(ctx, input))(t)
 		saved := must(reader.GetAdmission(ctx, accepted.ID))(t)
-		requireSameAdmission(t, saved, accepted)
+		requireAcceptedAdmission(t, saved, accepted, input)
 		requireProtectedInterests(t, ctx, reader, saved)
 		if len(saved.Entries) != len(pieces) {
 			t.Fatalf("retained %d of %d entries", len(saved.Entries), len(pieces))
@@ -336,17 +336,12 @@ func TestPostgresOrderedSourceBindings(t *testing.T) {
 
 func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	const (
-		cid  = "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy"
+		cid  = testPieceA
 		hash = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	)
 	ctx, pools := testdb.Postgres(t, 2)
-	if err := dbschema.Migrate(ctx, pools[0]); err != nil {
-		t.Fatal(err)
-	}
-	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, dbschema.Migrate(ctx, pools[0]), nil)
+	key := must(crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32)))(t)
 	cfg := evm.Config{
 		ChainID: 31415926, Verifier: common.HexToAddress("0x9d9"), FWSS: common.HexToAddress("0xf055"),
 		Sender: crypto.PubkeyToAddress(key.PublicKey),
@@ -361,14 +356,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, server.RegisterName("eth", wire), nil)
 	client := rpc.DialInProc(server)
 	t.Cleanup(client.Close)
-	chain, err := evm.New(cfg, ethclient.NewClient(client), new(evm.LocalSigner))
-	if err != nil {
-		t.Fatal(err)
-	}
-	piece, err := piececid.ParseText(cid)
-	if err != nil {
-		t.Fatal(err)
-	}
+	chain := must(evm.New(cfg, ethclient.NewClient(client), new(evm.LocalSigner)))(t)
+	piece := must(piececid.ParseText(cid))(t)
 	clientID := big.NewInt(12345)
 	domain := fwsshash.Domain(big.NewInt(cfg.ChainID), cfg.FWSS)
 	sign := func(meaning common.Hash) []byte {
@@ -399,10 +388,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		w.Header().Set("Content-Length", "128")
 	}))
 	defer pieceServer.Close()
-	obs, _, err := telemetry.New(context.Background(), nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	obs, _, err := telemetry.New(ctx, nil, false)
+	requireError(t, err, nil)
 	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
 	wakes := txmanager.Wakes{}
@@ -414,12 +401,13 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	nonceKey := NonceKey{ChainID: deployment.ChainID, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(2)}
 	retrievalPrefix := pieceServer.URL + "/provider%2Fpublic/"
 	const selectedID ProviderID = "selected"
-	constraints := UploadConstraints{MaxSize: 1024, CreationDeadline: time.Now().Add(time.Hour)}
-	upload := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), selectedID, constraints))(t)
-	other := must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), "other-provider", constraints))(t)
+	newUpload := func(id ProviderID) Upload {
+		return must(admissions.CreateDeploymentUpload(ctx, deployment, cfg.Sender.Hex(), id, testUploadConstraints()))(t)
+	}
+	upload, other := newUpload(selectedID), newUpload("other-provider")
 	witnessReady, providerFound := true, false
 	var retentionLimit time.Time
-	funding, capacity := Unknown, Unknown
+	funding := Unknown
 	enoughDestinations := true
 	var capacityErr error
 	refresh := func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
@@ -439,7 +427,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 				return UploadProvider{ID: selectedID, RetrievalURL: retrievalPrefix,
 					Refresh: refresh}, providerFound && id == provider.ID(selectedID)
 			},
-			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding, Capacity: capacity} },
+			BackendEvidence: func() BackendEvidence { return BackendEvidence{Funding: funding} },
 			HasEnoughEligibleDestinations: func(_ context.Context, profile string) (bool, error) {
 				if profile != placementprofile.Standard {
 					t.Fatalf("capacity assessed for the wrong profile: %q", profile)
@@ -449,10 +437,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		},
 		db: db, chain: chain, obs: obs,
 	}
-	h, err := deploymentHandler(core)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := must(deploymentHandler(core))(t)
 	chainID := strconv.FormatInt(cfg.ChainID, 10)
 	prefix := "/msp/deployments/" + chainID + "/" + strings.ToLower(cfg.FWSS.Hex())
 	requestPrefix := "/msp/deployments/" + chainID + "/0x" + strings.ToUpper(cfg.FWSS.Hex()[2:])
@@ -475,7 +460,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	rejected := func(w *httptest.ResponseRecorder, status int, want error) {
 		t.Helper()
 		if w.Code != status || strings.TrimSpace(w.Body.String()) != want.Error() || w.Header().Get("Location") != "" {
-			t.Fatalf("rejected replay = %d %q location %q; want %d %q and no location", w.Code, w.Body, w.Header().Get("Location"), status, want)
+			t.Fatalf("rejected request = %d %q location %q; want %d %q and no location", w.Code, w.Body, w.Header().Get("Location"), status, want)
 		}
 	}
 	invalidSignature := func(data []byte) []byte {
@@ -483,10 +468,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		invalid[len(invalid)-32] ^= 0x80 // Change the signature without changing the ABI envelope.
 		return invalid
 	}
-	external := post(requestCtx, "42", upload.ID, data)
-	if external.Code != http.StatusBadRequest || strings.TrimSpace(external.Body.String()) != errAuthorization.Error() {
-		t.Fatalf("same-route external dataset append = %d %q; want invalid authorization", external.Code, external.Body)
-	}
+	rejected(post(requestCtx, "42", upload.ID, data), http.StatusBadRequest, errAuthorization)
 	requireAcceptanceWrites(t, ctx, reader, 0, 0, 0)
 	if got := heads.Load(); got != 0 {
 		t.Fatalf("external append made %d source requests before rejection", got)
@@ -503,7 +485,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		Value: cleanupDeposit, GasLimit: 100_000, Data: create.Calldata}
 	created := must(admissions.Accept(ctx, seed))(t)
 	raw := must(signed.MarshalBinary())(t)
-	creationClaim := issueAdmission(t, ctx, admissions, created, creationSenderNonce, txmanager.SignedTx{Hash: signed.Hash().Hex(), Raw: raw})
+	creationClaim := issueAdmission(t, ctx, admissions, created.ID, seed.AdmissionData, creationSenderNonce, txmanager.SignedTx{Hash: signed.Hash().Hex(), Raw: raw})
 	_, err = reader.CurrentDataset(ctx, deployment.ChainID, created.DatasetRef)
 	requireError(t, err, ErrNotFound)
 
@@ -517,14 +499,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}})
 	}), nil)
 	collision := packAdd(4, 2, piece)
-	for _, dataset := range []string{"42", ""} {
-		payload := collision
-		if dataset == "" {
-			payload = must(contractevents.PDPCreateAndAdd.Pack(createData, collision))(t)
-		}
-		rejected(post(ctx, dataset, upload.ID, payload), http.StatusConflict, errNonceConflict)
-		rejected(post(ctx, dataset, upload.ID, invalidSignature(payload)), http.StatusBadRequest, errAuthorization)
-	}
+	rejected(post(ctx, "42", upload.ID, collision), http.StatusConflict, errNonceConflict)
+	rejected(post(ctx, "42", upload.ID, invalidSignature(collision)), http.StatusBadRequest, errAuthorization)
 
 	// An unavailable head must not reveal to an unauthenticated create
 	// request whether its add nonce is owned by Storage or is unclaimed.
@@ -539,41 +515,30 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	wire.headUnavailable.Store(false)
 	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 
-	blockedResponse := func(w *httptest.ResponseRecorder, message string) {
+	blocked := func(second string, want error) {
 		t.Helper()
-		if w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != message {
-			t.Fatalf("response = %d %q; want 503 %q", w.Code, w.Body, message)
-		}
+		rejected(postPair(requestCtx, "42", cid, upload.ID, second, data), http.StatusServiceUnavailable, want)
 		if _, err := reader.FindByNonce(ctx, nonceKey); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("rejected admission left a nonce owner: %v", err)
 		}
 	}
-	blocked := func(message string) {
-		t.Helper()
-		blockedResponse(post(requestCtx, "42", upload.ID, data), message)
-	}
-	blocked(errSourceUnconfirmed.Error())
+	blocked(upload.ID, errSourceUnconfirmed)
 	providerFound = true
-	blockedResponse(postPair(requestCtx, "42", cid, upload.ID, other.ID, data), errSourceUnconfirmed.Error())
+	blocked(other.ID, errSourceUnconfirmed)
 	if got := heads.Load(); got != 0 {
 		t.Fatalf("%d source HEADs ran before the batch's bindings were validated", got)
 	}
 	witnessReady = false
-	blocked(errSourceUnconfirmed.Error())
-	witnessReady, retentionLimit = true, time.Now().Add(time.Minute)
-	blocked(errSourceUnconfirmed.Error())
+	blocked(upload.ID, errSourceUnconfirmed)
 	// Enough time at refresh, but not if acceptance waits for its locks.
-	retentionLimit = time.Now().Add(core.cfg.MinimumRetention + retentionClockMargin + commitWait/2)
-	blocked(errSourceUnconfirmed.Error())
+	witnessReady, retentionLimit = true, time.Now().Add(core.cfg.MinimumRetention+retentionClockMargin+commitWait/2)
+	blocked(upload.ID, errSourceUnconfirmed)
 	retentionLimit, funding = time.Time{}, KnownShortfall
-	blocked(errBackendFunds.Error())
-	funding, capacity = Unknown, KnownShortfall
-	blocked(errBackendSPs.Error())
-	capacity = Unknown
-	enoughDestinations = false
-	blocked(errBackendSPs.Error())
+	blocked(upload.ID, errBackendFunds)
+	funding, enoughDestinations = Unknown, false
+	blocked(upload.ID, errBackendSPs)
 	capacityErr = errors.New("eligibility read failed")
-	blocked(errUnavailable.Error())
+	blocked(upload.ID, errUnavailable)
 	enoughDestinations, capacityErr = true, nil
 	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
 
@@ -591,12 +556,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if want := "operation saved; resend the original signed request to recover its transaction hash"; w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("disconnected response = %d %q; want 503 %q", w.Code, w.Body, want)
 	}
-	saved, err := reader.FindByNonce(ctx, nonceKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if recovered.id != saved.ID {
-		t.Fatalf("concurrent shortfall recovered %s, want winner %s", recovered.id, saved.ID)
+	saved := must(reader.FindByNonce(ctx, nonceKey))(t)
+	if recovered.ID != saved.ID {
+		t.Fatalf("concurrent shortfall recovered %s, want winner %s", recovered.ID, saved.ID)
 	}
 	var createdID pgtype.UUID
 	requireError(t, createdID.Scan(created.ID), nil)
@@ -647,11 +609,11 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatal("accepted replay reran the capacity gate")
 		return false, nil
 	}
-	funding, capacity = KnownShortfall, KnownShortfall
-	h, err = deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: replayChain{chain}})
-	if err != nil {
-		t.Fatal(err)
+	recoveryCfg.BackendEvidence = func() BackendEvidence {
+		t.Fatal("accepted replay reran the backend evidence gate")
+		return BackendEvidence{}
 	}
+	h = must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: replayChain{chain}}))(t)
 	// The Tx observer can settle the creation later; it was not needed for
 	// admission. It must settle before the sender lane can issue the append.
 	requireError(t, writerWork.RecordReceipt(ctx, creationClaim, txmanager.Receipt{TxHash: signed.Hash().Hex(),
@@ -668,7 +630,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 	preflight(anchor)
-	issueAdmission(t, ctx, reader, saved, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
+	issueAdmission(t, ctx, reader, saved.ID, saved.AdmissionData, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 
 	// The same signed creation re-includes before the worker notices the
 	// fork. A new append can observe it; the accepted append cannot move.
@@ -823,7 +785,7 @@ type disconnectStore struct {
 	disconnect context.CancelFunc
 }
 
-func (s *disconnectStore) Accept(ctx context.Context, intent Acceptance) (Admission, error) {
+func (s *disconnectStore) Accept(ctx context.Context, intent Acceptance) (AcceptedAdmission, error) {
 	saved, err := s.Store.Accept(ctx, intent)
 	if err == nil {
 		s.disconnect()

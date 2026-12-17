@@ -222,19 +222,26 @@ func (q *Queries) FirstHash(ctx context.Context, id pgtype.UUID) (FirstHashRow, 
 	return i, err
 }
 
-const insertOriginal = `-- name: InsertOriginal :execrows
+const insertAttempt = `-- name: InsertAttempt :execrows
 INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 1, chain_id, $1::text, $2::bytea FROM tx_requests WHERE id = $3
+SELECT id, $1::integer, chain_id, $2::text, $3::bytea
+FROM tx_requests WHERE id = $4
 `
 
-type InsertOriginalParams struct {
-	Hash string
-	Raw  []byte
-	ID   pgtype.UUID
+type InsertAttemptParams struct {
+	AttemptNumber int32
+	Hash          string
+	Raw           []byte
+	ID            pgtype.UUID
 }
 
-func (q *Queries) InsertOriginal(ctx context.Context, arg InsertOriginalParams) (int64, error) {
-	result, err := q.db.Exec(ctx, insertOriginal, arg.Hash, arg.Raw, arg.ID)
+func (q *Queries) InsertAttempt(ctx context.Context, arg InsertAttemptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertAttempt,
+		arg.AttemptNumber,
+		arg.Hash,
+		arg.Raw,
+		arg.ID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -446,26 +453,6 @@ func (q *Queries) RequestSender(ctx context.Context, id pgtype.UUID) (RequestSen
 	var i RequestSenderRow
 	err := row.Scan(&i.ChainID, &i.Sender)
 	return i, err
-}
-
-const saveCancellation = `-- name: SaveCancellation :execrows
-INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes)
-SELECT id, 2, chain_id, $1::text, $2::bytea
-FROM tx_requests WHERE id = $3
-`
-
-type SaveCancellationParams struct {
-	Hash string
-	Raw  []byte
-	ID   pgtype.UUID
-}
-
-func (q *Queries) SaveCancellation(ctx context.Context, arg SaveCancellationParams) (int64, error) {
-	result, err := q.db.Exec(ctx, saveCancellation, arg.Hash, arg.Raw, arg.ID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }
 
 const stopBeforeIssue = `-- name: StopBeforeIssue :exec
