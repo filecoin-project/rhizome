@@ -208,8 +208,7 @@ func TestPostgresWorkerPlansWhilePullBlocksAndFencesTakeover(t *testing.T) {
 func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 	f := newBackendTest(t)
 	first := registerTestDataset(t, f.ctx, f.first.store, "B", 22)
-	second := registerTestDataset(t, f.ctx, f.first.store, "B", 23)
-	f.exec(`UPDATE storage_datasets SET eligible = false WHERE id = $1::text::uuid`, second)
+	second := seedTestDataset(t, f.ctx, f.first.store, "B", 23, placementprofile.Standard, false)
 	var pulls []PullRequest
 	destination := &controlledPullSP{pull: func(_ context.Context, req PullRequest) (PullResult, error) {
 		pulls = append(pulls, req)
@@ -247,35 +246,15 @@ func TestPostgresPullIssueRequiresLockedDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(f.ctx) }()
-	if _, err := tx.Exec(f.ctx, `UPDATE storage_datasets SET eligible = (id = $2::text::uuid)
-		WHERE id IN ($1::text::uuid, $2::text::uuid)`, first, second); err != nil {
+	if _, err := tx.Exec(f.ctx, `UPDATE storage_datasets SET eligible = false WHERE id = $1::text::uuid`, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(f.ctx, `UPDATE storage_datasets SET eligible = true WHERE id = $1::text::uuid`, second); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- w.advancePull(f.ctx, original) }()
-	wait, cancel := context.WithTimeout(f.ctx, 2*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	pid := int32(tx.Conn().PgConn().PID())
-	for {
-		var blocked bool
-		err := f.second.store.pool.QueryRow(wait, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND $1::integer = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if blocked {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("pull did not wait for the initially eligible destination: %v", err)
-		case <-ticker.C:
-		case <-wait.Done():
-			t.Fatal(wait.Err())
-		}
-	}
+	f.waitForBlockedTransaction(tx, done)
 	if err := tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}

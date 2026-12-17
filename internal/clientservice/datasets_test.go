@@ -11,12 +11,13 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/storage"
 	"github.com/filecoin-project/rhizome/internal/txmanager"
+	"github.com/filecoin-project/rhizome/internal/txmanager/txfixture"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
+func TestPostgresAppendRequiresExactPublishedCreation(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
 	create := withCreate(acceptance(upload, "71", testPieceA), uint256.FromUint64(54))
@@ -33,33 +34,45 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	var admissionID pgtype.UUID
 	requireError(t, admissionID.Scan(created.ID), nil)
 	appendIntent.AppendCreation.RequestID = admissionID
-	_, err = reader.Accept(ctx, appendIntent)
-	requireError(t, err, txmanager.ErrNotFound)
+	reject := func(attempt Acceptance, want error) {
+		t.Helper()
+		_, err := reader.Accept(ctx, attempt)
+		requireError(t, err, want)
+		requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+	}
+	reject(appendIntent, txmanager.ErrCreationUnpublished)
 
 	hash := "0x" + strings.Repeat("b", 64)
 	claim := issueAdmission(t, ctx, writer, created.ID, create.AdmissionData, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
-	wrong := appendIntent
-	wrong.AppendCreation = new(*appendIntent.AppendCreation)
-	wrong.AppendCreation.RequestID = unknown
-	_, err = reader.Accept(ctx, wrong)
-	requireError(t, err, ErrNotFound)
-	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
-	// The caller verified the exact creation on chain. It need not wait for
-	// the transaction receipt observer.
-	accepted := must(reader.Accept(ctx, appendIntent))(t)
-	appended := savedRequest(t, ctx, writer, accepted.ID)
-	if accepted.DatasetRef != created.DatasetRef || !sameOptional(appended.AppendCreation, appendIntent.AppendCreation) {
-		t.Fatalf("append did not retain the provisional creation: %+v", appended)
-	}
+	reject(appendIntent, txmanager.ErrCreationUnpublished)
 	if _, err := reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef); err != ErrNotFound {
-		t.Fatalf("an append pin exposed unobserved creation membership: %v", err)
+		t.Fatalf("signed creation exposed unpublished membership: %v", err)
 	}
 
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{TxHash: hash, BlockHash: appendIntent.AppendCreation.Block.BlockHash.Hex(),
 		BlockNumber: appendIntent.AppendCreation.Block.BlockNumber, Success: true, DatasetID: appendIntent.DatasetID, PieceIDs: []uint64{0}}, time.Hour), nil)
+	wrong := appendIntent
+	wrong.AppendCreation = new(*appendIntent.AppendCreation)
+	wrong.AppendCreation.RequestID = unknown
+	reject(wrong, ErrNotFound)
+	wrong.AppendCreation.RequestID = admissionID
+	wrong.AppendCreation.Block.BlockNumber++
+	reject(wrong, txmanager.ErrCreationUnpublished)
+	wrong.AppendCreation.Block = appendIntent.AppendCreation.Block
+	wrong.AppendCreation.Block.BlockHash = common.HexToHash("0xbb")
+	reject(wrong, txmanager.ErrCreationUnpublished)
+	wrong.AppendCreation.Block = appendIntent.AppendCreation.Block
+	wrong.DatasetID = new(*appendIntent.DatasetID + 1)
+	reject(wrong, txmanager.ErrCreationUnpublished)
+
+	accepted := must(reader.Accept(ctx, appendIntent))(t)
+	appended := savedRequest(t, ctx, writer, accepted.ID)
+	if accepted.DatasetRef != created.DatasetRef || !sameOptional(appended.AppendCreation, appendIntent.AppendCreation) {
+		t.Fatalf("append did not retain the published creation: %+v", appended)
+	}
 	current := must(reader.CurrentDataset(ctx, testDeployment.ChainID, created.DatasetRef))(t)
 	if current.CreationTx != hash || current.VerifierDatasetID != *appendIntent.DatasetID {
-		t.Fatalf("observed creation did not bind the stable dataset: %+v", current)
+		t.Fatalf("published creation did not bind the stable dataset: %+v", current)
 	}
 }
 
@@ -105,21 +118,32 @@ func TestPostgresStaleSourceCannotCreateDemand(t *testing.T) {
 func TestPostgresAppendRejectsPreflightFromKnownOldBasis(t *testing.T) {
 	ctx, writer, reader := newAdmissionStores(t)
 	upload := must(writer.CreateDeploymentUpload(ctx, testDeployment, "alice", "provider-A", testUploadConstraints()))(t)
-	_, pin, _ := settledCreation(t, ctx, writer, upload, 21, time.Hour)
+	created, pin, receipt := settledCreation(t, ctx, writer, upload, 21, time.Hour)
 	input := acceptance(upload, "72", testPieceA)
 	input.AppendCreation = &pin
-	basis := must(writer.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
-	input.observedBasis = &basis
+	oldBasis := must(writer.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
+	input.observedBasis = &oldBasis
+	requireUnpublished := func() {
+		t.Helper()
+		_, err := reader.Accept(ctx, input)
+		requireError(t, err, txmanager.ErrCreationUnpublished)
+		requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
+	}
 	requireError(t, pgx.BeginFunc(ctx, writer.pool, func(tx pgx.Tx) error {
 		if _, err := chainevidence.LockBasis(ctx, tx, testDeployment.ChainID); err != nil {
 			return err
 		}
 		return chainevidence.AdvanceBasis(ctx, tx, testDeployment.ChainID)
 	}), nil)
-	_, err := reader.Accept(ctx, input)
-	requireError(t, err, ErrNotFound)
-	requireAcceptanceWrites(t, ctx, writer, 1, 1, 2)
-	basis = must(reader.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
+	requireUnpublished()
+	currentBasis := must(reader.CurrentAdmissionBasis(ctx, testDeployment.ChainID))(t)
+	input.observedBasis = &currentBasis
+	requireUnpublished()
+	claim := txfixture.Claim(t, ctx, reader.transactions, testAdmissionConfig, created.ID)
+	requireError(t, reader.transactions.RecordReceipt(ctx, claim, receipt, time.Hour), nil)
+	input.observedBasis = &oldBasis
+	requireUnpublished()
+	input.observedBasis = &currentBasis
 	must(reader.Accept(ctx, input))(t)
 	requireAcceptanceWrites(t, ctx, writer, 2, 2, 3)
 }

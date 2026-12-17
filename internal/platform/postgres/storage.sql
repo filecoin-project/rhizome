@@ -47,7 +47,6 @@ CREATE TABLE storage_datasets (
     access_scope text NOT NULL DEFAULT '',
     eligible boolean NOT NULL DEFAULT true,
     lost_at timestamptz,
-    last_selected_at timestamptz,
     accepts_additions boolean GENERATED ALWAYS AS (
         eligible AND lost_at IS NULL AND access_mode = 'public'
     ) STORED NOT NULL,
@@ -61,11 +60,11 @@ CREATE TRIGGER immutable_storage_dataset_identity BEFORE UPDATE OF
     creation_tx_hash, creation_block_hash, creation_block_number ON storage_datasets
     FOR EACH ROW EXECUTE FUNCTION reject_pinned_identity_change();
 CREATE UNIQUE INDEX storage_live_dataset_ids ON storage_datasets (assigned_dataset_id) WHERE lost_at IS NULL;
-CREATE INDEX storage_destination_pool ON storage_datasets (provider_id, profile, payee, last_selected_at, id)
+CREATE UNIQUE INDEX storage_writable_dataset ON storage_datasets (provider_id, profile)
     WHERE accepts_additions;
 
 CREATE VIEW storage_eligible_destinations AS
-SELECT DISTINCT provider_id, profile, payee
+SELECT provider_id, profile, payee
 FROM storage_datasets WHERE accepts_additions;
 
 CREATE TABLE storage_refreshes (

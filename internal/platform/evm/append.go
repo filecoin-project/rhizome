@@ -59,7 +59,8 @@ func (a *Adapter) readAppendDataset(ctx context.Context, view View, datasetID ui
 }
 
 // CreationLookup resolves the tracked creation and its placement profile for
-// the client-chosen ID on the pinned view. A nil inclusion is unresolved.
+// the client-chosen ID on the pinned view. A nil inclusion without an error
+// means there is no matching successful creation.
 type CreationLookup func(context.Context, View, uint256.Int) (*Inclusion, string, error)
 
 func (a *Adapter) resolveAppendCreation(ctx context.Context, view View, datasetID uint64, payer common.Address, clientID uint256.Int, lookup CreationLookup) (AppendBinding, string, error) {

@@ -65,18 +65,12 @@ func (q *Queries) BatchCandidates(ctx context.Context, arg BatchCandidatesParams
 
 const countPendingBatches = `-- name: CountPendingBatches :one
 SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-WHERE d.provider_id = $1
-AND d.profile = $2 AND d.lost_at IS NULL
+WHERE d.provider_id = $1 AND d.lost_at IS NULL
 AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL AND b.plan_until > clock_timestamp()
 `
 
-type CountPendingBatchesParams struct {
-	ProviderID      string
-	RequiredProfile string
-}
-
-func (q *Queries) CountPendingBatches(ctx context.Context, arg CountPendingBatchesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countPendingBatches, arg.ProviderID, arg.RequiredProfile)
+func (q *Queries) CountPendingBatches(ctx context.Context, providerID string) (int64, error) {
+	row := q.db.QueryRow(ctx, countPendingBatches, providerID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -92,7 +86,7 @@ AND p.retained_until > statement_timestamp() + $4::bigint * interval '1 millisec
 GROUP BY p.provider_id, p.required_profile, p.payee
 HAVING (min(p.commit_by) <= statement_timestamp() OR count(DISTINCT p.commitment_root) >= $5::bigint)
 AND (SELECT count(*) FROM storage_datasets d JOIN storage_batches b ON b.dataset_id = d.id
-    WHERE (d.provider_id, d.profile) = (p.provider_id, p.required_profile)
+    WHERE d.provider_id = p.provider_id
     AND d.lost_at IS NULL AND b.abandoned_at IS NULL AND b.effect_tx_hash IS NULL
     AND b.plan_until > statement_timestamp()) < $6::bigint
 ORDER BY min(p.commit_by), p.provider_id, p.required_profile LIMIT 1
@@ -201,37 +195,32 @@ func (q *Queries) LockBatchCandidateSources(ctx context.Context, sourceIds []str
 	return err
 }
 
-const lockBatchDestination = `-- name: LockBatchDestination :exec
+const lockBatchProvider = `-- name: LockBatchProvider :exec
 SELECT pg_advisory_xact_lock(hashtextextended(
-    json_build_array('storage batch destination', $1::text, $2::text)::text, 0))
+    json_build_array('storage batch provider', $1::text)::text, 0))
 `
 
-type LockBatchDestinationParams struct {
-	ProviderID      string
-	RequiredProfile string
-}
-
-func (q *Queries) LockBatchDestination(ctx context.Context, arg LockBatchDestinationParams) error {
-	_, err := q.db.Exec(ctx, lockBatchDestination, arg.ProviderID, arg.RequiredProfile)
+func (q *Queries) LockBatchProvider(ctx context.Context, providerID string) error {
+	_, err := q.db.Exec(ctx, lockBatchProvider, providerID)
 	return err
 }
 
-const lockNextDataset = `-- name: LockNextDataset :one
+const lockWritableDataset = `-- name: LockWritableDataset :one
 SELECT id::text AS id, assigned_dataset_id, client_dataset_id, creation_tx_hash, creation_block_hash, creation_block_number
 FROM storage_datasets
 WHERE provider_id = $1
 AND profile = $2 AND accepts_additions
 AND payee = $3
-ORDER BY last_selected_at NULLS FIRST, id LIMIT 1 FOR UPDATE
+FOR UPDATE
 `
 
-type LockNextDatasetParams struct {
+type LockWritableDatasetParams struct {
 	ProviderID      string
 	RequiredProfile string
 	Payee           string
 }
 
-type LockNextDatasetRow struct {
+type LockWritableDatasetRow struct {
 	ID                  string
 	AssignedDatasetID   uint64
 	ClientDatasetID     uint256.Int
@@ -240,9 +229,9 @@ type LockNextDatasetRow struct {
 	CreationBlockNumber uint64
 }
 
-func (q *Queries) LockNextDataset(ctx context.Context, arg LockNextDatasetParams) (LockNextDatasetRow, error) {
-	row := q.db.QueryRow(ctx, lockNextDataset, arg.ProviderID, arg.RequiredProfile, arg.Payee)
-	var i LockNextDatasetRow
+func (q *Queries) LockWritableDataset(ctx context.Context, arg LockWritableDatasetParams) (LockWritableDatasetRow, error) {
+	row := q.db.QueryRow(ctx, lockWritableDataset, arg.ProviderID, arg.RequiredProfile, arg.Payee)
+	var i LockWritableDatasetRow
 	err := row.Scan(
 		&i.ID,
 		&i.AssignedDatasetID,
@@ -302,13 +291,4 @@ func (q *Queries) RecheckBatchCandidates(ctx context.Context, arg RecheckBatchCa
 		return nil, err
 	}
 	return items, nil
-}
-
-const selectDataset = `-- name: SelectDataset :exec
-UPDATE storage_datasets SET last_selected_at = clock_timestamp() WHERE id = $1::text::uuid
-`
-
-func (q *Queries) SelectDataset(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, selectDataset, id)
-	return err
 }

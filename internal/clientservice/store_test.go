@@ -318,6 +318,10 @@ func TestPostgresAcceptanceClaimsAreAtomic(t *testing.T) {
 	_, err := two.Accept(ctx, retry)
 	requireError(t, err, ErrConflict)
 	retry.Call.Value = winner.input.Call.Value
+	retry.Call.Target = "0x" + strings.Repeat("3", 40)
+	_, err = two.Accept(ctx, retry)
+	requireError(t, err, ErrConflict)
+	retry.Call.Target = winner.input.Call.Target
 	retry.Entries[0], retry.Entries[1] = retry.Entries[1], retry.Entries[0]
 	_, err = two.Accept(ctx, retry)
 	requireError(t, err, ErrConflict)

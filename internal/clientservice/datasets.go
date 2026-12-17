@@ -41,8 +41,8 @@ func currentDataset(ctx context.Context, q *admission.Queries, chainID int64, id
 		CreationBlock: row.CreationBlock, CreationHash: row.CreationHash, CreationTx: row.CreationTx}, nil
 }
 
-// TrackedCreation finds the Client-owned creation request; Txmanager owns the
-// evidence for it, including an observation made before outcome publication.
+// TrackedCreation finds the Client-owned creation request. Txmanager owns its
+// outcome publication; a missing managed request is not a publication delay.
 func (s *Store) TrackedCreation(ctx context.Context, deployment Deployment, client, payer string, clientID uint256.Int,
 	view evm.View, chain admissionChain) (pgtype.UUID, *evm.Inclusion, string, error) {
 	deployment, err := deployment.normalize()

@@ -3,7 +3,6 @@ package clientservice
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -77,7 +76,7 @@ type admissionReplay struct {
 	Client, FWSS, Role string
 	ClientDatasetID    uint256.Int
 	DatasetID          *uint64
-	Digest             []byte
+	Binding            []byte
 }
 
 // findByNonce returns the route needed to authenticate a nonce lookup. Only
@@ -98,7 +97,7 @@ func (s *Store) findByNonce(ctx context.Context, key NonceKey) (admissionReplay,
 	return admissionReplay{
 		AcceptedAdmission: AcceptedAdmission{ID: claim.ID.String(), DatasetRef: row.ClientDatasetRef, FirstHash: row.FirstHash},
 		Client:            row.Client, FWSS: row.Fwss, ClientDatasetID: row.ClientDatasetID, DatasetID: row.DatasetID,
-		Role: claim.Role, Digest: claim.AuthorizationDigest,
+		Role: claim.Role, Binding: row.Binding,
 	}, nil
 }
 
@@ -126,12 +125,10 @@ func (s *Store) lookupAcceptance(ctx context.Context, a AdmissionData, pieces []
 	if a.CreateNonce != nil {
 		createNonce = &a.CreateNonce.Nonce
 	}
-	digest := sha256.Sum256(a.Binding)
 	if saved.Client != a.Client || saved.ChainID != a.Call.ChainID || saved.Fwss != a.FWSS || saved.Payee != a.Payee ||
 		saved.ClientDatasetID != a.ClientDatasetID || !sameOptional(saved.DatasetID, a.DatasetID) ||
 		saved.Payer != a.AddNonce.Payer || saved.AddNonce != a.AddNonce.Nonce || !sameOptional(saved.CreateNonce, createNonce) ||
-		!bytes.Equal(saved.Binding, a.Binding) || !bytes.Equal(claim.AuthorizationDigest, digest[:]) ||
-		saved.Target != a.Call.Target || saved.Value != a.Call.Value {
+		!bytes.Equal(saved.Binding, a.Binding) || saved.Target != a.Call.Target || saved.Value != a.Call.Value {
 		return AcceptedAdmission{}, ErrConflict
 	}
 	ordered, err := s.q.AdmissionPieces(ctx, claim.ID)
@@ -173,7 +170,7 @@ func (s *Store) Accept(ctx context.Context, input Acceptance) (AcceptedAdmission
 			return err
 		}
 		if input.observedBasis != nil && *input.observedBasis != basis {
-			return fmt.Errorf("%w: append chain basis changed before acceptance", ErrNotFound)
+			return txmanager.ErrCreationUnpublished
 		}
 		q := s.q.WithTx(tx)
 		ref, err := bindDataset(ctx, q, a)
@@ -274,12 +271,9 @@ func (s *Store) CurrentAdmissionBasis(ctx context.Context, chainID int64) (txman
 }
 
 func claimNonces(ctx context.Context, tx pgx.Tx, id pgtype.UUID, a AdmissionData) error {
-	// The canonical binding commits to both typed authorizations, their roles,
-	// and exact signed semantics. Do not bind interchangeable signature bytes.
-	digest := sha256.Sum256(a.Binding)
 	var claims [2]txmanager.FWSSClaim
 	claims[0] = txmanager.FWSSClaim{ChainID: a.AddNonce.ChainID, Payer: a.AddNonce.Payer,
-		Nonce: a.AddNonce.Nonce, Role: "add", AuthorizationDigest: digest[:]}
+		Nonce: a.AddNonce.Nonce, Role: "add"}
 	count := 1
 	if a.CreateNonce != nil {
 		claims[1] = claims[0]

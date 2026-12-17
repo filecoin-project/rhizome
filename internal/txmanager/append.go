@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/filecoin-project/rhizome/internal/platform/assert"
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
+	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/txmanager/internal/transactions"
 	"github.com/filecoin-project/rhizome/internal/uint256"
 	"github.com/jackc/pgx/v5"
@@ -26,50 +27,39 @@ type AppendPrecondition struct {
 	Payer, Payee    common.Address
 }
 
+// ErrCreationUnpublished means the managed creation has no usable publication for this append.
+var ErrCreationUnpublished = errors.New("managed dataset creation not ready; retry the original request")
+
 type creationChain interface {
 	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
-	Receipt(context.Context, evm.Signed, uint64, []byte, uint256.Int) (*evm.Inclusion, error)
 }
 
-// ResolveCreation reads only this request's applicable published outcome. If
-// it has none on the pinned view, observe the exact original signed attempt
-// without updating any Tx state or waiting for the worker to publish.
+// ResolveCreation checks the known managed request's published outcome against
+// the pinned view. A nil inclusion without an error is a verified failure.
 func (s *Store) ResolveCreation(ctx context.Context, id pgtype.UUID, view evm.View, chain creationChain) (*evm.Inclusion, error) {
 	row, err := s.q.TrackedCreationOutcome(ctx, id)
-	if err == nil {
-		included := evm.View{BlockHash: common.HexToHash(row.BlockHash), BlockNumber: row.BlockNumber}
-		applicable, err := chain.IsAncestor(ctx, view, included)
-		if err != nil {
-			return nil, err
-		}
-		if applicable {
-			if !row.Success {
-				return nil, nil
-			}
-			return &evm.Inclusion{BlockHash: included.BlockHash, BlockNumber: included.BlockNumber,
-				Success: true, DataSetID: row.DatasetID}, nil
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
-	}
-
-	attempt, err := s.q.TrackedCreationAttempt(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, ErrCreationUnpublished
 	}
 	if err != nil {
 		return nil, err
 	}
-	signed := evm.Signed{Hash: common.HexToHash(attempt.SignedHash), Raw: attempt.SignedBytes}
-	inclusion, err := chain.Receipt(ctx, signed, *attempt.SenderNonce, attempt.Calldata, attempt.Value)
-	if err != nil || inclusion == nil || !inclusion.Success {
+	included := evm.View{BlockHash: common.HexToHash(row.BlockHash), BlockNumber: row.BlockNumber}
+	applicable, err := chain.IsAncestor(ctx, view, included)
+	if errors.Is(err, chainevidence.ErrViewNotCanonical) {
+		return nil, ErrCreationUnpublished
+	}
+	if err != nil {
 		return nil, err
 	}
-	applicable, err := chain.IsAncestor(ctx, view, evm.View{BlockHash: inclusion.BlockHash, BlockNumber: inclusion.BlockNumber})
-	if err != nil || !applicable {
-		return nil, err
+	if !applicable {
+		return nil, ErrCreationUnpublished
 	}
-	return inclusion, nil
+	if !row.Success {
+		return nil, nil
+	}
+	return &evm.Inclusion{BlockHash: included.BlockHash, BlockNumber: included.BlockNumber,
+		Success: true, DataSetID: row.DatasetID}, nil
 }
 
 func readAppendCreation(ctx context.Context, row *transactions.ReadRequestRow) *AppendCreation {

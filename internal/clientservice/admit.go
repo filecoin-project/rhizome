@@ -3,7 +3,6 @@ package clientservice
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"log/slog"
 
@@ -50,6 +49,8 @@ func (a *service) admit(ctx context.Context, req evm.Request, uploadIDs []string
 			return AcceptedAdmission{}, errNonceConflict
 		case errors.Is(err, storage.ErrStagedSourceUnavailable):
 			failure = errSourceUnconfirmed
+		case errors.Is(err, txmanager.ErrCreationUnpublished):
+			failure = txmanager.ErrCreationUnpublished
 		default:
 			failure = errUnavailable
 		}
@@ -90,18 +91,31 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 	}
 
 	stepCtx, stepDone = a.obs.StartStep(ctx, "estimate_commit_gas")
-	gas, err := a.chain.EstimateGasLimit(stepCtx, intent.Calldata, intent.Value, intent.View)
-	stepDone(err)
-	if err != nil {
-		return Acceptance{}, classifyChainError(err)
+	gas, gasErr := a.chain.EstimateGasLimit(stepCtx, intent.Calldata, intent.Value, intent.View)
+	stepDone(gasErr)
+	if gasErr == nil {
+		evidence, err := a.checkBackendEvidence(ctx, intent.RequiredProfile)
+		slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", a.deployment.FWSS,
+			"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
+			"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
+		if err != nil {
+			return Acceptance{}, err
+		}
 	}
 
-	evidence, err := a.checkBackendEvidence(ctx, intent.RequiredProfile)
-	slog.DebugContext(ctx, "client admission preflight", "chain_id", key.ChainID, "fwss", a.deployment.FWSS,
-		"block_hash", intent.View.BlockHash, "block_number", intent.View.BlockNumber,
-		"backend_funding", evidence.Funding, "backend_capacity", evidence.Capacity)
-	if err != nil {
-		return Acceptance{}, err
+	// A gas failure may mean the pinned view was orphaned, not that the
+	// request failed on the canonical branch.
+	if intent.Append != nil {
+		canonical, err := a.chain.Canonical(ctx, intent.View.BlockNumber, intent.View.BlockHash)
+		if err != nil {
+			return Acceptance{}, errUnavailable
+		}
+		if !canonical {
+			return Acceptance{}, txmanager.ErrCreationUnpublished
+		}
+	}
+	if gasErr != nil {
+		return Acceptance{}, classifyChainError(gasErr)
 	}
 
 	accept := Acceptance{
@@ -120,10 +134,6 @@ func (a *service) prepareAcceptance(ctx context.Context, req evm.Request, key No
 	}
 	if pin := intent.Append; pin != nil {
 		accept.AppendCreation = &txmanager.AppendCreation{RequestID: creationRequestID, Block: pin.Creation}
-		canonical, err := a.chain.Canonical(ctx, intent.View.BlockNumber, intent.View.BlockHash)
-		if err != nil || !canonical {
-			return Acceptance{}, errUnavailable
-		}
 	}
 	return accept, nil
 }
@@ -211,9 +221,8 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 	if err != nil {
 		return AcceptedAdmission{}, classifyChainError(err)
 	}
-	digest := sha256.Sum256(intent.Binding)
 	if prior.Role != "add" || prior.Client != a.client || prior.FWSS != a.deployment.FWSS || intent.AddNonce != key.Nonce ||
-		!sameOptional(prior.DatasetID, req.DataSetID) || !bytes.Equal(prior.Digest, digest[:]) {
+		!sameOptional(prior.DatasetID, req.DataSetID) || !bytes.Equal(prior.Binding, intent.Binding) {
 		return AcceptedAdmission{}, errNonceConflict
 	}
 	return prior.AcceptedAdmission, nil
@@ -221,6 +230,8 @@ func (a *service) recoverAccepted(ctx context.Context, req evm.Request, key Nonc
 
 func classifyChainError(err error) error {
 	switch {
+	case errors.Is(err, txmanager.ErrCreationUnpublished):
+		return txmanager.ErrCreationUnpublished
 	case errors.Is(err, evm.ErrInvalidRequest):
 		return errAuthorization
 	case errors.Is(err, evm.ErrSimulationRejected):

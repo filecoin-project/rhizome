@@ -77,6 +77,9 @@ func runDatasetOperator(ctx context.Context, pool *pgxpool.Pool, store *storage.
 		Creation: storage.Inclusion{TxHash: r.TxHash.Hex(), BlockHash: r.BlockHash.Hex(), BlockNumber: r.BlockNumber,
 			DataSetID: r.DataSetID, ClientDataSetID: r.ClientDataSetID, Success: r.Success, Finalized: r.Finalized},
 	})
+	if errors.Is(err, storage.ErrWritableDatasetConflict) {
+		return err
+	}
 	if err != nil {
 		return diagnostic("could not register backend dataset", err)
 	}

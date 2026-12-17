@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -363,10 +364,13 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		digest := fwsshash.Digest(domain, meaning)
 		return must(crypto.Sign(digest[:], key))(t)
 	}
-	packAdd := func(nonce int64, count int, piece piececid.Piece) []byte {
+	packAddFor := func(clientID *big.Int, nonce int64, count int, piece piececid.Piece) []byte {
 		n := big.NewInt(nonce)
 		sig := sign(fwsshash.AddPieces(clientID, n, count, func(int) []byte { return piece.Bytes }, 0, nil))
 		return must(contractevents.FWSSAdd.Pack(n, [][]string{}, [][]string{}, sig))(t)
+	}
+	packAdd := func(nonce int64, count int, piece piececid.Piece) []byte {
+		return packAddFor(clientID, nonce, count, piece)
 	}
 	data := packAdd(2, 2, piece)
 	initial := must(piececid.ParseText(testPieceB))(t)
@@ -406,10 +410,12 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	upload, other := newUpload(selectedID), newUpload("other-provider")
 	witnessReady, providerFound := true, false
 	var retentionLimit time.Time
+	var refreshes int
 	funding := Unknown
 	enoughDestinations := true
 	var capacityErr error
 	refresh := func(_ context.Context, req staging.RefreshRequest) (staging.RefreshResult, error) {
+		refreshes++
 		if req.PieceCID != cid || req.StagingRef != "" {
 			t.Fatalf("incorrect source refresh request=%+v", req)
 		}
@@ -461,6 +467,17 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		if w.Code != status || strings.TrimSpace(w.Body.String()) != want.Error() || w.Header().Get("Location") != "" {
 			t.Fatalf("rejected request = %d %q location %q; want %d %q and no location", w.Code, w.Body, w.Header().Get("Location"), status, want)
 		}
+		var marker, retry string
+		if want == txmanager.ErrCreationUnpublished {
+			marker, retry = "creation-unpublished", "1"
+			headers := strings.Split(w.Header().Get("Access-Control-Expose-Headers"), ", ")
+			if !slices.Contains(headers, "Retry-After") || !slices.Contains(headers, "Rhizome-Error") {
+				t.Fatalf("browser cannot read creation deferral headers: %v", w.Header())
+			}
+		}
+		if w.Header().Get("Rhizome-Error") != marker || w.Header().Get("Retry-After") != retry {
+			t.Fatalf("rejected response headers = %v; want Rhizome-Error %q and Retry-After %q", w.Header(), marker, retry)
+		}
 	}
 	invalidSignature := func(data []byte) []byte {
 		invalid := slices.Clone(data)
@@ -473,10 +490,9 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatalf("external append made %d source requests before rejection", got)
 	}
 
-	// The SDK can append using the signed attempt before Txmanager records
-	// the creation's canonical receipt.
-	seed := acceptance(upload, "3", testPieceB)
-	seed = withCreate(seed, *create.CreateNonce)
+	// The signed attempt and canonical receipt exist before either HTTP
+	// owner can use the creation. Only a worker can publish the outcome.
+	seed := withCreate(acceptance(upload, "3", testPieceB), *create.CreateNonce)
 	seed.FWSS, seed.Payee, seed.AddNonce = deployment.FWSS, cfg.Payee.Hex(), core.nonceKey(create.AddNonce)
 	seed.CreateNonce = new(core.nonceKey(*create.CreateNonce))
 	seed.Binding = create.Binding
@@ -485,8 +501,67 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	created := must(admissions.Accept(ctx, seed))(t)
 	raw := must(signed.MarshalBinary())(t)
 	creationClaim := issueAdmission(t, ctx, admissions, created.ID, seed.AdmissionData, creationSenderNonce, txmanager.SignedTx{Hash: signed.Hash().Hex(), Raw: raw})
+	anchor := evm.View{BlockHash: wire.head.Hash, BlockNumber: uint64(*wire.head.Number)}
+	receipt := must(chain.Receipt(ctx, evm.Signed{Hash: signed.Hash(), Raw: raw}, creationSenderNonce, create.Calldata, cleanupDeposit))(t)
+	if receipt == nil || !receipt.Success || receipt.DataSetID == nil || *receipt.DataSetID != datasetID {
+		t.Fatalf("expected SDK-visible creation, got %+v", receipt)
+	}
 	_, err = reader.CurrentDataset(ctx, deployment.ChainID, created.DatasetRef)
 	requireError(t, err, ErrNotFound)
+
+	statusPath := prefix + "/pdp/data-sets/created/" + signed.Hash().Hex()
+	requireCreateStatus := func(want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, statusPath, nil))
+		var status pdphttp.CreateStatus
+		if w.Code != http.StatusOK {
+			t.Fatalf("create status = %d %q", w.Code, w.Body)
+		}
+		requireError(t, json.Unmarshal(w.Body.Bytes(), &status), nil)
+		confirmed := want == "confirmed"
+		if status.TxStatus != want || status.DataSetCreated != confirmed ||
+			(confirmed && (status.DataSetID == nil || *status.DataSetID != datasetID)) {
+			t.Fatalf("create status = %+v; want %s", status, want)
+		}
+	}
+	requireCreateStatus("pending")
+	requireLookupFailure := func(dataset string, payload []byte, want error) {
+		t.Helper()
+		reads, beforeHEAD, beforeRefresh := wire.receiptReads.Load(), heads.Load(), refreshes
+		rejected(post(ctx, dataset, upload.ID, payload), http.StatusServiceUnavailable, want)
+		if wire.receiptReads.Load() != reads || heads.Load() != beforeHEAD || refreshes != beforeRefresh {
+			t.Fatal("rejected publication lookup discovered receipts or contacted a staged source")
+		}
+	}
+	requireDeferred := func(dataset string, payload []byte) {
+		t.Helper()
+		requireLookupFailure(dataset, payload, txmanager.ErrCreationUnpublished)
+	}
+	requireDeferred("42", data)
+	rejected(post(ctx, "42", upload.ID, invalidSignature(data)), http.StatusBadRequest, errAuthorization)
+	requireAcceptanceWrites(t, ctx, reader, 1, 1, 2)
+	var attempts int
+	var staged, planned bool
+	requireError(t, pools[1].QueryRow(ctx, `SELECT (SELECT count(*) FROM tx_attempts),
+		EXISTS (SELECT 1 FROM storage_staged_sources WHERE piece_cid = $1),
+		EXISTS (SELECT 1 FROM piece_work WHERE piece_cid = $1)`, piece.Bytes).Scan(&attempts, &staged, &planned), nil)
+	if attempts != 1 || staged || planned {
+		t.Fatalf("deferred append left %d attempts, staged=%t, planned=%t", attempts, staged, planned)
+	}
+
+	// Let the second owner's worker recover the exact saved attempt after
+	// the first receipt observer disappears, without a new client request.
+	_, err = pools[1].Exec(ctx, `UPDATE tx_requests SET lease_until = '-infinity' WHERE id = $1::text::uuid`, created.ID)
+	requireError(t, err, nil)
+	observer := txmanager.New(worker, chain, cfg, obs, slog.Default(), nil)
+	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
+	requireCreateStatus("confirmed")
+	requireError(t, writerWork.RecordReceipt(ctx, creationClaim, txmanager.Receipt{TxHash: signed.Hash().Hex(),
+		BlockHash: anchor.BlockHash.Hex(), BlockNumber: anchor.BlockNumber,
+		Success: true, DatasetID: new(datasetID), PieceIDs: []uint64{0}}, time.Hour), txmanager.ErrLostClaim)
+	// HTTP admission must use publication even without a receipt RPC result.
+	wire.receipt = nil
 
 	// Storage shares this payer's nonce space, but has no retained client
 	// authorization. Check the incoming signature before disclosing a collision.
@@ -494,7 +569,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	requireError(t, admissions.begin(ctx, func(tx pgx.Tx) error {
 		return txmanager.ClaimFWSS(ctx, tx, "storage", batch, []txmanager.FWSSClaim{{
 			ChainID: cfg.ChainID, Payer: cfg.Sender.Hex(), Nonce: uint256.FromUint64(4),
-			Role: "add", AuthorizationDigest: bytes.Repeat([]byte{1}, 32),
+			Role: "add",
 		}})
 	}), nil)
 	collision := packAdd(4, 2, piece)
@@ -544,7 +619,43 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	capacityErr = errors.New("eligibility read failed")
 	blocked(upload.ID, errUnavailable)
 	enoughDestinations, capacityErr = true, nil
-	requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
+
+	// Change the height response independently of the pinned head. This
+	// places the fork (or the failed read) at a specific preflight stage.
+	fork := *wire.head
+	fork.Hash = common.HexToHash("0xbeef")
+	readFork := func() (*chainevidence.Block, error) { return &fork, nil }
+	readUnavailable := func() (*chainevidence.Block, error) { return nil, errors.New("block read unavailable") }
+	wire.readHeight = readFork
+	requireDeferred("42", data)
+	wire.readHeight = readUnavailable
+	requireLookupFailure("42", data, errUnavailable)
+	wire.readHeight = nil
+
+	gasUnavailable := errors.New("gas estimator unavailable")
+	for _, tc := range []struct {
+		name      string
+		gasErr    error
+		readAfter func() (*chainevidence.Block, error)
+		status    int
+		want      error
+	}{
+		{"gas failed on orphan", gasUnavailable, readFork, http.StatusServiceUnavailable, txmanager.ErrCreationUnpublished},
+		{"gas failed on canonical head", gasUnavailable, nil, http.StatusServiceUnavailable, errUnavailable},
+		{"simulation rejected on canonical head", admissionGasRevert{}, nil, http.StatusUnprocessableEntity, errSimulation},
+		{"cannot check failed simulation view", admissionGasRevert{}, readUnavailable, http.StatusServiceUnavailable, errUnavailable},
+		{"view orphaned after gas estimate", nil, readFork, http.StatusServiceUnavailable, txmanager.ErrCreationUnpublished},
+		{"final view unavailable", nil, readUnavailable, http.StatusServiceUnavailable, errUnavailable},
+	} {
+		t.Log(tc.name)
+		wire.afterEstimate = func() error {
+			wire.readHeight = tc.readAfter
+			return tc.gasErr
+		}
+		rejected(post(ctx, "42", upload.ID, data), tc.status, tc.want)
+		wire.afterEstimate, wire.readHeight = nil, nil
+		requireAcceptanceWrites(t, ctx, reader, 1, 1, 3)
+	}
 
 	// The second instance passes its initial replay lookup, then the first
 	// commits while the second is still checking funding.
@@ -566,11 +677,10 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	}
 	var createdID pgtype.UUID
 	requireError(t, createdID.Scan(created.ID), nil)
-	anchor := evm.View{BlockHash: wire.head.Hash, BlockNumber: uint64(*wire.head.Number)}
 	pin := txmanager.AppendCreation{RequestID: createdID, Block: anchor}
 	request := savedRequest(t, ctx, reader, saved.ID)
 	if saved.DatasetRef != created.DatasetRef || !sameOptional(request.AppendCreation, &pin) {
-		t.Fatalf("immediate SDK append did not pin the original local creation: %+v", request.AppendCreation)
+		t.Fatalf("retried append did not pin the published creation: %+v", request.AppendCreation)
 	}
 	assertInterests := func() {
 		t.Helper()
@@ -612,31 +722,28 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		t.Fatal("accepted replay reran the backend evidence gate")
 		return BackendEvidence{}
 	}
-	h = must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: replayChain{chain}}))(t)
-	// The Tx observer can settle the creation later; it was not needed for
-	// admission. It must settle before the sender lane can issue the append.
-	requireError(t, writerWork.RecordReceipt(ctx, creationClaim, txmanager.Receipt{TxHash: signed.Hash().Hex(),
-		BlockHash: wire.head.Hash.Hex(), BlockNumber: uint64(*wire.head.Number),
-		Success: true, DatasetID: new(datasetID), PieceIDs: []uint64{0}}, time.Hour), nil)
-	// Published canonical evidence suffices even while receipt RPC is unavailable.
-	wire.receipt = nil
-	preflight := func(want evm.View) {
+	liveHandler := h
+	replayHandler := must(deploymentHandler(&service{cfg: recoveryCfg, db: reader, obs: obs, chain: replayChain{chain}}))(t)
+	preflight := func(dataset uint64, want evm.View) {
 		t.Helper()
-		intent, id, err := core.verifyAuthorizationAgainstChain(ctx, appendRequest)
-		if err != nil || id != createdID || intent.Append == nil || intent.Append.Creation != want {
+		req := appendRequest
+		req.DataSetID = &dataset
+		intent, id, err := core.verifyAuthorizationAgainstChain(ctx, req)
+		if err != nil || id != createdID || intent.Append == nil || intent.Append.Creation != want || intent.Append.DatasetID != dataset {
 			t.Fatalf("append preflight did not resolve tracked creation at %+v: pin=%+v, request=%s, err=%v",
 				want, intent.Append, id, err)
 		}
 	}
-	preflight(anchor)
+	preflight(datasetID, anchor)
 	issueAdmission(t, ctx, reader, saved.ID, AdmissionData{FWSS: deployment.FWSS, Call: request.Call,
 		DatasetID: saved.DatasetID, AppendCreation: request.AppendCreation}, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 
-	// The same signed creation re-includes before the worker notices the
-	// fork. A new append can observe it; the accepted append cannot move.
+	// A re-inclusion at the same numeric ID is not a usable publication
+	// before the observer notices the fork, even while the old row applies.
 	remine := evm.View{BlockHash: common.HexToHash("0x4321"), BlockNumber: anchor.BlockNumber}
 	wire.setCreation(t, signed, datasetID, initial, remine.BlockHash)
-	preflight(remine)
+	fresh := packAdd(6, 2, piece)
+	requireDeferred("42", fresh)
 	published := must(worker.GetRequest(ctx, createdID))(t).Outcome.Receipt
 	if published == nil || published.BlockHash != anchor.BlockHash.Hex() {
 		t.Fatalf("read-only append preflight changed the worker's published creation: %+v", published)
@@ -645,7 +752,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	if !sameOptional(stillSaved.AppendCreation, &pin) {
 		t.Fatalf("resolving a re-included creation retargeted the accepted append: %+v", stillSaved.AppendCreation)
 	}
-	w = post(ctx, "42", "replacement", data)
+	h = replayHandler
+	w = post(ctx, "42", upload.ID, data)
 	if want := prefix + "/pdp/data-sets/42/pieces/added/" + hash; w.Code != http.StatusCreated || w.Header().Get("Location") != want {
 		t.Fatalf("replay response = %d location %q body %q; want 201 location %q", w.Code, w.Header().Get("Location"), w.Body, want)
 	}
@@ -674,19 +782,75 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	rejected(changed, http.StatusConflict, errNonceConflict)
 	rejected(post(ctx, "42", "replacement", invalidSignature(data)), http.StatusBadRequest, errAuthorization)
 	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
+
+	h = liveHandler
+	clearOrphan := func() {
+		t.Helper()
+		_, err := pools[1].Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1`, createdID)
+		requireError(t, err, nil)
+		requireError(t, observer.ReconcileOne(ctx, ctx), nil)
+		requireCreateStatus("pending")
+	}
+	clearOrphan()
+	requireDeferred("42", fresh)
+	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
+	preflight(datasetID, remine)
+
+	// A fork can give the same managed request a different verifier ID and
+	// give the old ID to another client-chosen dataset. Neither acceptance
+	// nor replay follows the reused number.
+	renumbered := evm.View{BlockHash: common.HexToHash("0x5678"), BlockNumber: anchor.BlockNumber}
+	wire.setCreation(t, signed, datasetID+1, initial, renumbered.BlockHash)
+	requireDeferred("43", fresh)
+	clearOrphan()
+	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
+	preflight(datasetID+1, renumbered)
+	rejected(post(ctx, "42", upload.ID, fresh), http.StatusBadRequest, errAuthorization)
+	// A valid signature for the other live dataset still has no managed creation.
+	reused := packAddFor(big.NewInt(99), 6, 2, piece)
+	rejected(post(ctx, "42", upload.ID, reused), http.StatusBadRequest, errAuthorization)
+	requireAcceptanceWrites(t, ctx, reader, 2, 3, 4)
+
+	// A verified negative is permanent for fresh admission on this view;
+	// an unpublished observation of that negative is not.
+	wire.setCreation(t, signed, datasetID+1, initial, common.HexToHash("0x9876"))
+	wire.receipt["status"], wire.receipt["logs"] = "0x0", []any{}
+	clearOrphan()
+	requireDeferred("43", fresh)
+	requireError(t, observer.ReconcileOne(ctx, ctx), nil)
+	requireCreateStatus("failed")
+	rejected(post(ctx, "43", upload.ID, fresh), http.StatusBadRequest, errAuthorization)
+	wire.setCreation(t, signed, datasetID+1, initial, common.HexToHash("0x8765"))
+	requireDeferred("43", fresh)
+	h = replayHandler
+	if replay := post(ctx, "42", "replacement", data); replay.Code != http.StatusCreated || replay.Header().Get("Location") != w.Header().Get("Location") {
+		t.Fatalf("renumbering changed saved response: %d %v", replay.Code, replay.Header())
+	}
+	if stillSaved := savedRequest(t, ctx, reader, saved.ID); !sameOptional(stillSaved.AppendCreation, &pin) {
+		t.Fatalf("re-inclusion changed the accepted append's creation: %+v", stillSaved.AppendCreation)
+	}
+	freshKey := core.nonceKey(uint256.FromUint64(6))
+	if _, err := reader.findByNonce(ctx, freshKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("fresh append left a nonce owner: %v", err)
+	}
 }
 
 type appendAdmissionRPC struct {
 	cfg             evm.Config
 	head            *chainevidence.Block
 	headUnavailable atomic.Bool
+	readHeight      func() (*chainevidence.Block, error)
+	afterEstimate   func() error
 	receipt         map[string]any
+	receiptReads    atomic.Int32
+	datasetID       uint64
 }
 
 func (s *appendAdmissionRPC) setCreation(t *testing.T, tx *types.Transaction, datasetID uint64, p piececid.Piece, hash common.Hash) {
 	t.Helper()
 	number := hexutil.Uint64(8)
 	s.head = &chainevidence.Block{Hash: hash, Number: &number, Transactions: []common.Hash{tx.Hash()}}
+	s.datasetID = datasetID
 	jsonFields := func(v any) map[string]any {
 		raw := must(json.Marshal(v))(t)
 		var m map[string]any
@@ -718,6 +882,9 @@ func (s *appendAdmissionRPC) GetBlockByNumber(at string, full bool) (*chainevide
 		return nil, errors.New("chain head unavailable")
 	}
 	if !full && (at == "latest" || at == hexutil.EncodeUint64(uint64(*s.head.Number))) {
+		if at != "latest" && s.readHeight != nil {
+			return s.readHeight()
+		}
 		return s.head, nil
 	}
 	return nil, errors.New("unexpected block query")
@@ -731,6 +898,7 @@ func (s *appendAdmissionRPC) GetBlockByHash(hash common.Hash, full bool) (*chain
 }
 
 func (s *appendAdmissionRPC) GetTransactionReceipt(id common.Hash) map[string]any {
+	s.receiptReads.Add(1)
 	if id == s.head.Transactions[0] {
 		return s.receipt
 	}
@@ -741,8 +909,21 @@ func (s *appendAdmissionRPC) Call(call chainevidence.ReadCall, at rpc.BlockNumbe
 	if at.BlockHash == nil || *at.BlockHash != s.head.Hash || !at.RequireCanonical || call.From != s.cfg.Sender {
 		return nil, errors.New("append call is not pinned")
 	}
+	if len(call.Data) != 4+32 {
+		return nil, errors.New("unexpected append call")
+	}
 	pdp, fwss := contractevents.PDPABI, contractevents.FWSSABI
-	switch set := big.NewInt(42); {
+	set, clientID := new(big.Int).SetBytes(call.Data[4:]), big.NewInt(12345)
+	switch {
+	case !set.IsUint64():
+		return nil, errors.New("invalid verifier dataset ID")
+	case set.Uint64() == s.datasetID:
+	case set.Uint64() == 42:
+		clientID.SetUint64(99)
+	default:
+		return nil, errors.New("unexpected verifier dataset ID")
+	}
+	switch {
 	case call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetListener(set)):
 		return pdp.Methods["getDataSetListener"].Outputs.Pack(s.cfg.FWSS)
 	case call.To == s.cfg.Verifier && bytes.Equal(call.Data, contractevents.PDP.PackGetDataSetStorageProvider(set)):
@@ -751,7 +932,7 @@ func (s *appendAdmissionRPC) Call(call chainevidence.ReadCall, at rpc.BlockNumbe
 		z := new(big.Int)
 		return fwss.Methods["getDataSet"].Outputs.Pack(contractevents.DataSetInfoView{
 			PdpRailId: big.NewInt(1), CacheMissRailId: z, CdnRailId: z, Payer: s.cfg.Sender, Payee: s.cfg.Payee,
-			ServiceProvider: s.cfg.Sender, CommissionBps: z, ClientDataSetId: big.NewInt(12345),
+			ServiceProvider: s.cfg.Sender, CommissionBps: z, ClientDataSetId: clientID,
 			PdpEndEpoch: z, ProviderId: z, PendingOneTimePayments: z, LifecycleReserveBalance: z, DataSetId: set,
 		})
 	}
@@ -762,8 +943,18 @@ func (s *appendAdmissionRPC) EstimateGas(_ chainevidence.ReadCall, at rpc.BlockN
 	if at.BlockHash == nil || *at.BlockHash != s.head.Hash || !at.RequireCanonical {
 		return 0, errors.New("gas estimate not pinned")
 	}
+	if s.afterEstimate != nil {
+		if err := s.afterEstimate(); err != nil {
+			return 0, err
+		}
+	}
 	return 100_000, nil
 }
+
+type admissionGasRevert struct{}
+
+func (admissionGasRevert) Error() string  { return "execution reverted" }
+func (admissionGasRevert) ErrorCode() int { return 3 }
 
 type replayChain struct{ *evm.Adapter }
 

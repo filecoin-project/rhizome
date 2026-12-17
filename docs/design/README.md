@@ -54,7 +54,7 @@ Exercise [deployment routing and replay](execution-and-integrations.md#deploymen
 
 ### 4. Complete storage maintenance and retrieval
 
-Specify ordinary repair, provider/dataset-wide replacement, urgency-sensitive batching, and location selection for staged/suspect/outgoing data. Verify batch rotation across eligible compatible destinations, an eligibility change before versus after issue, and [bounded alternatives for unconfirmed commitments](execution-and-integrations.md#curio-backend-commitments). Coverage deadlines belong to candidate work. Compact membership assignments resolve exact memberships from ordered entries and applicable outcomes without a chain indexer.
+Specify ordinary repair, provider/dataset-wide replacement, urgency-sensitive batching, and location selection for staged/suspect/outgoing data. Verify [destination switches](storage-workflows.md#backend-destination-registration-and-eligibility) before versus after issue, and [bounded alternatives for unconfirmed commitments](execution-and-integrations.md#curio-backend-commitments). Coverage deadlines belong to candidate work. Compact membership assignments resolve exact memberships from ordered entries and applicable outcomes without a chain indexer.
 
 Client deletion is required for release; complete its [membership-scoped retention and release](storage-model.md#client-piece-deletion) and asynchronous backend removal. Do not treat a sweep of unreported effects as deletion.
 

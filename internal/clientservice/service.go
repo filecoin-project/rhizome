@@ -32,7 +32,6 @@ type admissionChain interface {
 	VerifySignedRequest(evm.Request, *uint256.Int) (evm.Authorization, error)
 	Canonical(context.Context, uint64, common.Hash) (bool, error)
 	IsAncestor(context.Context, evm.View, evm.View) (bool, error)
-	Receipt(context.Context, evm.Signed, uint64, []byte, uint256.Int) (*evm.Inclusion, error)
 	EstimateGasLimit(context.Context, []byte, uint256.Int, evm.View) (uint64, error)
 }
 

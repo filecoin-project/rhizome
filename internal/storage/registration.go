@@ -10,6 +10,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
 	"github.com/filecoin-project/rhizome/internal/storage/internal/storagesql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DatasetRegistration carries the verified exact incarnation on the pinned backend chain.
@@ -19,6 +20,17 @@ type DatasetRegistration struct {
 	Profile, Payer, Payee string
 	Creation              Inclusion
 	Branch                int64
+}
+
+// ErrWritableDatasetConflict means another dataset already accepts additions for the SP and profile.
+var ErrWritableDatasetConflict = errors.New("the provider already has a writable backend dataset for this placement profile; disable it with set-backend-dataset-eligible LOCAL_UUID false before retrying")
+
+func registrationWriteError(err error) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok &&
+		pgErr.Code == "23505" && pgErr.ConstraintName == "storage_writable_dataset" {
+		return ErrWritableDatasetConflict
+	}
+	return err
 }
 
 // RegisterDataset publishes a verified creation once; replay preserves its eligibility.
@@ -53,7 +65,7 @@ func (s *Store) RegisterDataset(ctx context.Context, r DatasetRegistration) (str
 			CreationTxHash: strings.ToLower(a.TxHash), CreationBlockHash: strings.ToLower(a.BlockHash), CreationBlockNumber: a.BlockNumber,
 		}
 		if err := q.InsertRegistration(ctx, params); err != nil {
-			return err
+			return registrationWriteError(err)
 		}
 		id, err = q.RegistrationID(ctx, storagesql.RegistrationIDParams(params))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -69,7 +81,7 @@ func (s *Store) SetDatasetEligible(ctx context.Context, id string, eligible bool
 		q := storagesql.New(tx)
 		n, err := q.SetRegistrationEligibility(ctx, storagesql.SetRegistrationEligibilityParams{ID: id, Eligible: eligible})
 		if err != nil {
-			return err
+			return registrationWriteError(err)
 		}
 		if n == 0 {
 			return errors.New("backend dataset is not registered or has been lost")
