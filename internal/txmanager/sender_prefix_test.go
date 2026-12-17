@@ -24,7 +24,7 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 	requests := newTxStore(pools[0])
 	proofID, call := enqueueProof(t, ctx, pools[0], requests)
 	original := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
-	admissionSigned := txmanager.SignedTx{Hash: common.HexToHash("0x02").Hex(), Raw: []byte{2}}
+	admissionSigned := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs, _, err := telemetry.New(ctx, logger, false)
 	requireError(t, err, nil)
@@ -56,44 +56,141 @@ func TestPostgresNewerAdmissionIssueWaitsForReopenedProofNonce(t *testing.T) {
 		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
 		chain.requireDone()
 	}
-	dueProof := func() {
+	schedule := func(id string, delay time.Duration) {
 		t.Helper()
-		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1`, proofID)
+		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() + $1::interval
+			WHERE id = $2::text::uuid`, delay, id)
 		requireError(t, err, nil)
 	}
 	pass("sender nonce", "sign", "broadcast")
 	policy.mined, policy.block = original.Hash, common.HexToHash("0x11")
-	dueProof()
+	schedule(proofID.String(), 0)
 	pass()
+	schedule(proofID.String(), time.Hour)
 
 	admissions := admissionsForTest(pools[0], requests)
 	input := acceptance(scopedUploads(t, ctx, admissions), 91)
 	input.Call.Sender, input.Call.Target = call.Sender, call.Target
 	admission := must(admissions.Accept(ctx, input))(t)
-	newer := must(requests.ClaimDue(ctx, time.Hour))(t)
-	if n := must(requests.ReserveNonce(ctx, newer, 31))(t); newer.ID != admission.ID || n != 32 {
-		t.Fatalf("newer admission reserved an unexpected nonce: %s %d", newer.ID, n)
+	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
+		if nonce != 32 {
+			t.Fatalf("newer admission nonce = %d, want 32", nonce)
+		}
+		return admissionSigned
 	}
-	requireError(t, requests.SaveSigned(ctx, newer, admissionSigned), nil)
+	chain.broadcast = func(_ context.Context, raw []byte) error {
+		if !bytes.Equal(raw, admissionSigned.Raw) {
+			t.Fatalf("newer admission sent %x, want %x", raw, admissionSigned.Raw)
+		}
+		return nil
+	}
+	chain.receipt = func(_ context.Context, hash common.Hash, _ []byte, _ uint256.Int) *evm.Inclusion {
+		if hash != admissionSigned.Hash {
+			t.Fatalf("looked up %s, want newer admission %s", hash, admissionSigned.Hash)
+		}
+		return nil
+	}
+	pass("sender nonce", "sign", "broadcast")
+	schedule(admission.ID, time.Hour)
 
-	dueProof()
+	schedule(proofID.String(), 0)
 	pass("canonical") // Orphan the consumed lower nonce.
 	older := must(requests.ClaimDue(ctx, time.Hour))(t)
 	if older.ID != proofID.String() || older.SenderNonce == nil || *older.SenderNonce != 31 || older.Receipt != nil {
 		t.Fatalf("orphaned proof lost the original unresolved nonce: %+v", older)
 	}
-	requireError(t, requests.Retry(ctx, newer, 0), nil)
-	pass() // Older recovery is in progress. The assigned newer nonce may not issue.
+	schedule(admission.ID, 0)
+	pass("receipt") // Lookup is safe, but rebroadcast must wait for the lower nonce.
 
 	requireError(t, requests.RecordReceipt(ctx, older, txmanager.Receipt{TxHash: original.Hash.Hex(),
 		BlockHash: common.HexToHash("0x22").Hex(), BlockNumber: 101, Success: true}, time.Hour), nil)
-	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, admission.ID)
+	schedule(admission.ID, 0)
+	pass("receipt", "broadcast")
+}
+
+func TestPostgresReopenedNonceBlocksReservationAndReplacementSigning(t *testing.T) {
+	ctx, pools := testdb.Postgres(t, 2)
+	requireError(t, postgres.Migrate(ctx, pools[0]), nil)
+	installDeployment(t, ctx, pools[0], deployment.FWSS)
+	requests := newTxStore(pools[0])
+	lower, call := enqueueProof(t, ctx, pools[0], requests)
+	policy := &proofPolicyFixture{t: t, id: lower, call: call, valid: true}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs, _, err := telemetry.New(ctx, logger, false)
 	requireError(t, err, nil)
+
+	older := evm.Signed{Hash: common.HexToHash("0x10"), Raw: []byte{10}}
+	newer := evm.Signed{Hash: common.HexToHash("0x01"), Raw: []byte{1}}
+	cancel := evm.Signed{Hash: common.HexToHash("0x02"), Raw: []byte{2}}
+	want := older
+	chain := &proofTransportFixture{takeoverChain: &takeoverChain{t: t, nonce: 31}}
+	chain.sign = func(nonce uint64, _ []byte, _ uint256.Int, _ uint64) evm.Signed {
+		if want.Hash == newer.Hash && nonce != 32 {
+			t.Fatalf("takeover signed nonce %d, want reserved nonce 32", nonce)
+		}
+		return want
+	}
+	chain.replace = func(raw, _ []byte, _ uint64) evm.Signed {
+		if !bytes.Equal(raw, newer.Raw) {
+			t.Fatalf("replacement used wrong original: %x", raw)
+		}
+		return cancel
+	}
 	chain.broadcast = func(_ context.Context, raw []byte) error {
-		if !bytes.Equal(raw, admissionSigned.Raw) {
-			t.Fatalf("recovering lower nonce replaced the newer durable attempt: %x", raw)
+		if !bytes.Equal(raw, want.Raw) {
+			t.Fatalf("sent %x, want %x", raw, want.Raw)
 		}
 		return nil
 	}
-	pass("broadcast")
+	worker := txmanager.New(newTxStore(pools[1]), chain, proofConfig(call), obs, logger, policy)
+	wakeOnly := func(id string) {
+		t.Helper()
+		_, err := pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = CASE WHEN id = $1::text::uuid
+			THEN clock_timestamp() ELSE clock_timestamp() + interval '1 hour' END`, id)
+		requireError(t, err, nil)
+	}
+	pass := func(calls ...string) {
+		t.Helper()
+		wakeOnly(policy.id.String())
+		chain.want = calls
+		requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+		chain.requireDone()
+	}
+	claimLower := func() txmanager.Claim {
+		t.Helper()
+		wakeOnly(lower.String())
+		return must(requests.ClaimDue(ctx, time.Hour))(t)
+	}
+	settle := func(block string) {
+		t.Helper()
+		requireError(t, requests.RecordReceipt(ctx, claimLower(), txmanager.Receipt{TxHash: older.Hash.Hex(),
+			BlockHash: common.HexToHash(block).Hex(), BlockNumber: 100, Success: true}, time.Hour), nil)
+	}
+	pass("sender nonce", "sign", "broadcast")
+	settle("0x11")
+
+	// The first owner reserved, then stopped before signing.
+	policy.id, _ = enqueueProof(t, ctx, pools[0], requests)
+	reserved := must(requests.ClaimDue(ctx, time.Hour))(t)
+	if nonce := must(requests.ReserveNonce(ctx, reserved, 31))(t); nonce != 32 {
+		t.Fatalf("reserved nonce %d, want 32", nonce)
+	}
+	requireError(t, requests.Retry(ctx, reserved, time.Hour), nil)
+	requireError(t, requests.ClearReceipt(ctx, claimLower(), time.Hour), nil)
+	want = newer
+	pass() // No signing until the lower nonce settles.
+	settle("0x22")
+	pass("sign", "broadcast")
+
+	// This time the newer proof escaped and expired. Lookup remains safe,
+	// but even a same-nonce cancellation must wait to be signed.
+	policy.valid = false
+	requireError(t, requests.ClearReceipt(ctx, claimLower(), time.Hour), nil)
+	pass()
+	if len(policy.lookups) != 1 || policy.lookups[0] != newer.Hash {
+		t.Fatalf("blocked replacement must still check the original: %v", policy.lookups)
+	}
+	settle("0x33")
+	want = cancel
+	pass("replace", "broadcast")
 }

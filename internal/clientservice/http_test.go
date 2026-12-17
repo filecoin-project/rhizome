@@ -489,13 +489,8 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	seed.Call = txmanager.Call{ChainID: cfg.ChainID, Sender: cfg.Sender.Hex(), Target: cfg.Verifier.Hex(),
 		Value: cleanupDeposit, GasLimit: 100_000, Data: create.Calldata}
 	created := must(admissions.Accept(ctx, seed))(t)
-	creationClaim := must(writerWork.ClaimDue(ctx, time.Minute))(t)
-	if creationClaim.ID != created.ID {
-		t.Fatalf("claimed %s, expected creation %s", creationClaim.ID, created.ID)
-	}
-	must(writerWork.ReserveNonce(ctx, creationClaim, creationSenderNonce))(t)
 	raw := must(signed.MarshalBinary())(t)
-	requireError(t, writerWork.SaveSigned(ctx, creationClaim, txmanager.SignedTx{Hash: signed.Hash().Hex(), Raw: raw}), nil)
+	creationClaim := issueAdmission(t, ctx, admissions, created, creationSenderNonce, txmanager.SignedTx{Hash: signed.Hash().Hex(), Raw: raw})
 	_, err = reader.CurrentDataset(ctx, deployment.ChainID, created.DatasetRef)
 	requireError(t, err, ErrNotFound)
 
@@ -645,6 +640,7 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 		}
 	}
 	preflight(anchor)
+	issueAdmission(t, ctx, reader, saved, 7, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 
 	// The same signed creation re-includes before the worker notices the
 	// fork. A new append can observe it; the accepted append cannot move.
@@ -658,16 +654,6 @@ func TestAddHTTPReplayAfterDisconnect(t *testing.T) {
 	stillSaved := must(reader.FindByNonce(ctx, nonceKey))(t)
 	if stillSaved.AppendCreation == nil || *stillSaved.AppendCreation != *saved.AppendCreation {
 		t.Fatalf("resolving a re-included creation retargeted the accepted append: %+v", stillSaved.AppendCreation)
-	}
-	claim, err := worker.ClaimDue(ctx, time.Minute)
-	if err != nil || claim.ID != saved.ID {
-		t.Fatalf("accepted work not discoverable: %+v, %v", claim, err)
-	}
-	if _, err := worker.ReserveNonce(ctx, claim, 7); err != nil {
-		t.Fatal(err)
-	}
-	if err := worker.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}); err != nil {
-		t.Fatal(err)
 	}
 	w = post(ctx, "42", "replacement", data)
 	if want := prefix + "/pdp/data-sets/42/pieces/added/" + hash; w.Code != http.StatusCreated || w.Header().Get("Location") != want {

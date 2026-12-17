@@ -58,11 +58,9 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 		requireProofError(t, err)
 		requireProofError(t, saved.EnqueueAction(ctx, claimWork(), admissions, requests, basis, incarnation, worker.fwss,
 			[]byte(preconditions), true, call))
-		claim, err := requests.ClaimDue(ctx, time.Minute)
-		requireProofError(t, err)
+		claim, receipt := issueProofFixture(t, ctx, pool, requests, cfg, n)
 		var id pgtype.UUID
 		requireProofError(t, id.Scan(claim.ID))
-		receipt := issueProofFixture(t, ctx, pool, requests, claim, id, n)
 		requireProofError(t, requests.RecordReceipt(ctx, claim, receipt, time.Hour))
 		return id, receipt
 	}
@@ -97,12 +95,11 @@ func TestPostgresProofStatusSelectsLatestApplicable(t *testing.T) {
 	record(old, oldReceipt)
 	assertStatus("older proof remains usable when the newest is stale", oldProof)
 
-	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(newer), time.Hour))
-	cancelHash := common.BigToHash(uintArg(43)).Hex()
-	_, err = pool.Exec(ctx, `INSERT INTO tx_attempts (request_id, attempt_number, chain_id, signed_hash, signed_bytes, issued)
-		VALUES ($1, 2, $2, $3, '\x02', true)`, newer, cfg.ChainID, cancelHash)
-	requireProofError(t, err)
-	canceled := txmanager.Receipt{TxHash: cancelHash, BlockHash: cancelHash, BlockNumber: 43, Success: true}
+	requireProofError(t, requests.ClearReceipt(ctx, claimRequest(newer), 0))
+	cancelHash := common.BigToHash(uintArg(43))
+	chain := &proofIssueChain{cancel: true, signed: evm.Signed{Hash: cancelHash, Raw: cancelHash[:]}}
+	chain.issue(t, ctx, requests, cfg)
+	canceled := txmanager.Receipt{TxHash: cancelHash.Hex(), BlockHash: cancelHash.Hex(), BlockNumber: 43, Success: true}
 	record(newer, canceled)
 	assertStatus("a successful cancellation is not a proof", oldProof)
 

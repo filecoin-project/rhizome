@@ -157,7 +157,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 		return a.db.validateReceiptBranch(ctx, claim, finalized, recheckAfter)
 	}
 
-	if claim.issued {
+	if claim.Signed != nil {
 		found, err := a.reconcileReceipts(ctx, claim)
 		if err != nil || found {
 			return err
@@ -165,7 +165,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 	}
 
 	if claim.replacement != nil {
-		if err := a.db.issue(ctx, claim, true); err != nil {
+		if err := a.db.fenceAssignedNonce(ctx, claim); err != nil {
 			return err
 		}
 		return a.broadcast(ctx, claim, *claim.replacement)
@@ -177,7 +177,7 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 			return err
 		}
 		if !valid {
-			if claim.issued {
+			if claim.Signed != nil {
 				return a.cancelObsoleteProof(ctx, claim)
 			}
 			return a.db.stopBeforeIssue(ctx, claim)
@@ -214,14 +214,12 @@ func (a *Worker) advance(ctx context.Context, claim Claim) error {
 				return a.db.stopBeforeIssue(ctx, claim)
 			}
 		}
-		// Record the original hash and exact bytes with the possibly-issued
-		// fence, then cross the external boundary.
 		if err := a.db.issueFirst(ctx, claim, signed); err != nil {
 			return err
 		}
 		return a.broadcast(ctx, claim, signed)
 	}
-	if err := a.db.issue(ctx, claim, false); err != nil {
+	if err := a.db.fenceAssignedNonce(ctx, claim); err != nil {
 		return err
 	}
 	return a.broadcast(ctx, claim, *claim.Signed)
@@ -246,19 +244,11 @@ func (a *Worker) cancelObsoleteProof(ctx context.Context, claim Claim) error {
 	if err != nil {
 		return err
 	}
-	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), data, gas)
-	if err != nil {
-		return err
-	}
-	attempt := SignedTx{Raw: signed.Raw, Hash: signed.Hash.Hex()}
-	if err := a.db.issueCancellation(ctx, claim, attempt); err != nil {
-		return err
-	}
-	return a.broadcast(ctx, claim, attempt)
+	return a.issueCancellation(ctx, claim, data, gas)
 }
 
 func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
-	if !claim.issued {
+	if claim.Signed == nil {
 		return a.db.stopBeforeIssue(ctx, claim)
 	}
 	dataset := claim.appendBinding.DatasetID
@@ -266,7 +256,14 @@ func (a *Worker) resolveObsoleteAppend(ctx context.Context, claim Claim) error {
 	if err != nil {
 		return err
 	}
-	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), evm.AppendCancellationData(dataset), gas)
+	return a.issueCancellation(ctx, claim, evm.AppendCancellationData(dataset), gas)
+}
+
+func (a *Worker) issueCancellation(ctx context.Context, claim Claim, data []byte, gas uint64) error {
+	if err := a.db.fenceAssignedNonce(ctx, claim); err != nil {
+		return err
+	}
+	signed, err := a.chain.SignReplacement(ctx, claim.Signed.evmAttempt(), data, gas)
 	if err != nil {
 		return err
 	}
@@ -282,6 +279,9 @@ func (a *Worker) sign(ctx context.Context, claim Claim) (_ SignedTx, err error) 
 	defer func() { done(err) }()
 	var assigned uint64
 	if claim.SenderNonce != nil {
+		if err := a.db.fenceAssignedNonce(signingCtx, claim); err != nil {
+			return SignedTx{}, err
+		}
 		assigned = *claim.SenderNonce
 	} else {
 		next, err := a.chain.SenderNonce(signingCtx)

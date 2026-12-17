@@ -36,10 +36,8 @@ func TestPostgresAppendMatchesProvisionalCreation(t *testing.T) {
 	_, err = reader.Accept(ctx, appendIntent)
 	requireError(t, err, txmanager.ErrNotFound)
 
-	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
 	hash := "0x" + strings.Repeat("b", 64)
-	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	claim := issueAdmission(t, ctx, writer, created, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	wrong := appendIntent
 	wrong.AppendCreation = new(*appendIntent.AppendCreation)
 	wrong.AppendCreation.RequestID = unknown
@@ -141,12 +139,7 @@ func settledCreation(t *testing.T, ctx context.Context, writer *Store, upload Up
 	pin := txmanager.AppendCreation{RequestID: admissionID,
 		Block: evm.View{BlockNumber: 2, BlockHash: common.HexToHash("0x" + strings.Repeat("3", 64))}}
 	hash := "0x" + strings.Repeat("4", 64)
-	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	if claim.ID != created.ID {
-		t.Fatalf("claimed %s, expected creation %s", claim.ID, created.ID)
-	}
-	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
-	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	claim := issueAdmission(t, ctx, writer, created, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
 		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, receipt, delay), nil)

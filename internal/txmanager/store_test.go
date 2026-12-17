@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"reflect"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/proving"
@@ -132,13 +134,46 @@ func acceptance(uploads [2]clientservice.Upload, nonce uint64) clientservice.Acc
 	}
 }
 
+// Hand the reservation to the worker, then reclaim its saved attempt for receipt publication.
+func issueReserved(t *testing.T, ctx context.Context, pool *pgxpool.Pool, work *txmanager.Store,
+	claim txmanager.Claim, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
+	t.Helper()
+	requireError(t, work.Retry(ctx, claim, 0), nil)
+	chain := &takeoverChain{t: t, want: []string{"sign", "broadcast"},
+		sign: func(assigned uint64, data []byte, value uint256.Int, gas uint64) evm.Signed {
+			if assigned != nonce || !bytes.Equal(data, claim.Call.Data) || value != claim.Call.Value || gas != claim.Call.GasLimit {
+				t.Fatalf("signed a different call at nonce %d: %x %s %d", assigned, data, value, gas)
+			}
+			return evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}
+		},
+		broadcast: func(_ context.Context, raw []byte) error {
+			if !bytes.Equal(raw, signed.Raw) {
+				t.Fatalf("broadcast %x, want %x", raw, signed.Raw)
+			}
+			return nil
+		},
+	}
+	obs, _, err := telemetry.New(ctx, slog.Default(), false)
+	requireError(t, err, nil)
+	worker := txmanager.New(work, chain, proofConfig(claim.Call), obs, slog.Default(), nil)
+	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+	chain.requireDone()
+	_, err = pool.Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() WHERE id = $1::text::uuid`, claim.ID)
+	requireError(t, err, nil)
+	saved := must(work.ClaimDue(ctx, time.Minute))(t)
+	if saved.ID != claim.ID || saved.SenderNonce == nil || *saved.SenderNonce != nonce || !reflect.DeepEqual(saved.Signed, &signed) {
+		t.Fatalf("lost issued attempt for %s: %+v", claim.ID, saved)
+	}
+	return saved
+}
+
 type appendTarget struct {
 	clientID uint256.Int
 	pin      txmanager.AppendCreation
 	receipt  txmanager.Receipt
 }
 
-func seedAppendTarget(t *testing.T, ctx context.Context, admissions *clientservice.Store, work *txmanager.Store,
+func seedAppendTarget(t *testing.T, ctx context.Context, pool *pgxpool.Pool, admissions *clientservice.Store, work *txmanager.Store,
 	uploads [2]clientservice.Upload, dataset uint64) appendTarget {
 	t.Helper()
 	input := acceptance(uploads, 800)
@@ -156,7 +191,7 @@ func seedAppendTarget(t *testing.T, ctx context.Context, admissions *clientservi
 	pin := txmanager.AppendCreation{RequestID: requestID,
 		Block: evm.View{BlockNumber: 1, BlockHash: common.HexToHash("0x" + strings.Repeat("7", 64))}}
 	hash := "0x" + strings.Repeat("8", 64)
-	requireError(t, work.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	claim = issueReserved(t, ctx, pool, work, claim, 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	receipt := txmanager.Receipt{TxHash: hash, BlockHash: pin.Block.BlockHash.Hex(), BlockNumber: pin.Block.BlockNumber,
 		Success: true, DatasetID: &dataset, PieceIDs: []uint64{0}}
 	requireError(t, work.RecordReceipt(ctx, claim, receipt, time.Hour), nil)
@@ -298,7 +333,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	workOne, workTwo := newTxStore(pools[0]), newTxStore(pools[1])
 	one, two := admissionsForTest(pools[0], workOne), admissionsForTest(pools[1], workTwo)
 	uploads := scopedUploads(t, ctx, one)
-	target := seedAppendTarget(t, ctx, one, workOne, uploads, math.MaxUint64)
+	target := seedAppendTarget(t, ctx, pools[0], one, workOne, uploads, math.MaxUint64)
 	input := target.acceptance(uploads, 81)
 	input.Call.GasLimit = math.MaxUint64
 	a := must(one.Accept(ctx, input))(t)
@@ -317,7 +352,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		t.Fatalf("claim lost the executable call: %+v", first.Call)
 	}
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("e", 64), Raw: []byte{0xfa, 0xce}}
-	requireError(t, workOne.SaveSigned(ctx, first, signed), nil)
+	first = issueReserved(t, ctx, pools[0], workOne, first, nonce, signed)
 	if hash := must(two.FirstHash(ctx, a.ID))(t); hash != signed.Hash {
 		t.Fatalf("retained first hash = %q, want %q", hash, signed.Hash)
 	}
@@ -328,7 +363,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	}
 	byHash := must(two.GetAdmission(ctx, a.ID))(t)
 	if byHash.Receipt != nil || !reflect.DeepEqual(byHash.Signed, &signed) {
-		t.Fatalf("signed response alias not recoverable before broadcast: %+v", byHash)
+		t.Fatalf("signed response alias not recoverable before inclusion: %+v", byHash)
 	}
 	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
@@ -338,8 +373,7 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 		takeover.SenderNonce == nil || *takeover.SenderNonce != nonce {
 		t.Fatalf("takeover lost durable assignment or bytes: %+v", takeover)
 	}
-	requireError(t, workOne.SaveSigned(ctx, first, signed), txmanager.ErrLostClaim)
-	requireError(t, workTwo.SaveSigned(ctx, takeover, txmanager.SignedTx{Hash: signed.Hash, Raw: []byte{0xff}}), txmanager.ErrConflict)
+	requireError(t, workOne.Renew(ctx, first, time.Minute), txmanager.ErrLostClaim)
 
 	inputB := target.acceptance(uploads, 82)
 	b := must(one.Accept(ctx, inputB))(t)
@@ -375,6 +409,8 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	if next := must(workOne.ReserveNonce(ctx, second, chainNonce))(t); second.ID != b.ID || next != chainNonce+1 {
 		t.Fatalf("stale chain read reused an earlier nonce: claim %q nonce %d", second.ID, next)
 	}
+	signedB := txmanager.SignedTx{Hash: "0x" + strings.Repeat("f", 64), Raw: []byte{0xfa, 0xcf}}
+	second = issueReserved(t, ctx, pools[0], workOne, second, chainNonce+1, signedB)
 
 	_, err = pools[0].Exec(ctx, `UPDATE tx_requests SET due_at = clock_timestamp() - interval '1 second' WHERE id = $1::text::uuid`, a.ID)
 	requireError(t, err, nil)
@@ -415,8 +451,6 @@ func TestPostgresSignedTakeoverAndReceiptReorg(t *testing.T) {
 	_, err = workTwo.ReserveNonce(ctx, third, chainNonce+2)
 	requireError(t, err, senderlane.ErrBusy)
 
-	signedB := txmanager.SignedTx{Hash: "0x" + strings.Repeat("f", 64), Raw: []byte{0xfa, 0xcf}}
-	requireError(t, workOne.SaveSigned(ctx, second, signedB), nil)
 	requireError(t, workOne.Retry(ctx, second, 0), nil)
 	second = must(workTwo.ClaimDue(ctx, time.Minute))(t)
 	if second.ID != b.ID || !reflect.DeepEqual(second.Signed, &signedB) {
@@ -449,7 +483,7 @@ func TestPostgresCreateStatusUsesCurrentReceiptDataset(t *testing.T) {
 	claim := must(work.ClaimDue(ctx, time.Minute))(t)
 	must(work.ReserveNonce(ctx, claim, 1))(t)
 	signed := txmanager.SignedTx{Hash: "0x" + strings.Repeat("a", 64), Raw: []byte{0x01}}
-	requireError(t, work.SaveSigned(ctx, claim, signed), nil)
+	claim = issueReserved(t, ctx, pools[0], work, claim, 1, signed)
 	assertStatus := func(dataset *uint64, confirmed bool) {
 		t.Helper()
 		status := must(admissions.DeploymentStatusByHash(ctx, deployment, signed.Hash))(t)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"math/big"
 	"reflect"
@@ -13,8 +14,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/rhizome/internal/platform/evm"
 	"github.com/filecoin-project/rhizome/internal/platform/evm/chainevidence"
 	"github.com/filecoin-project/rhizome/internal/platform/postgres"
+	"github.com/filecoin-project/rhizome/internal/platform/telemetry"
 	"github.com/filecoin-project/rhizome/internal/platform/testdb"
 	"github.com/filecoin-project/rhizome/internal/protocol/piececid"
 	"github.com/filecoin-project/rhizome/internal/protocol/placementprofile"
@@ -37,6 +40,60 @@ func newAdmissionStores(t *testing.T) (context.Context, *Store, *Store) {
 	wakes := txmanager.Wakes{}
 	writerWork, readerWork := txmanager.NewStore(pools[0], wakes), txmanager.NewStore(pools[1], wakes)
 	return ctx, NewStore(pools[0], writerWork, storage.New(pools[0])), NewStore(pools[1], readerWork, storage.New(pools[1]))
+}
+
+type admissionIssueChain struct {
+	*evm.Adapter
+	t       *testing.T
+	request *Admission
+	nonce   uint64
+	signed  evm.Signed
+	sent    bool
+}
+
+func (c *admissionIssueChain) SenderNonce(context.Context) (uint64, error) { return c.nonce, nil }
+
+func (c *admissionIssueChain) CheckAppend(_ context.Context, pin evm.AppendBinding) (bool, error) {
+	return pin.Creation == c.request.AppendCreation.Block && pin.DatasetID == *c.request.DatasetID, nil
+}
+
+func (c *admissionIssueChain) Sign(_ context.Context, nonce uint64, data []byte, value uint256.Int, gas uint64) (evm.Signed, error) {
+	call := c.request.Call
+	if nonce != c.nonce || !bytes.Equal(data, call.Data) || value != call.Value || gas != call.GasLimit {
+		c.t.Fatalf("wrong call for %s: nonce=%d data=%x value=%v gas=%d", c.request.ID, nonce, data, value, gas)
+	}
+	return c.signed, nil
+}
+
+func (c *admissionIssueChain) Broadcast(_ context.Context, attempt evm.Signed) error {
+	if attempt.Hash != c.signed.Hash || !bytes.Equal(attempt.Raw, c.signed.Raw) {
+		c.t.Fatalf("broadcast a different transaction for %s: %+v", c.request.ID, attempt)
+	}
+	c.sent = true
+	return nil
+}
+
+// Issue through the worker and reclaim the attempt for the test's receipt observer.
+func issueAdmission(t *testing.T, ctx context.Context, s *Store, a Admission, nonce uint64, signed txmanager.SignedTx) txmanager.Claim {
+	t.Helper()
+	cfg := evm.Config{ChainID: a.Call.ChainID, FWSS: common.HexToAddress(a.FWSS),
+		Sender: common.HexToAddress(a.Call.Sender), Verifier: common.HexToAddress(a.Call.Target)}
+	chain := &admissionIssueChain{t: t, request: &a, nonce: nonce, signed: evm.Signed{Hash: common.HexToHash(signed.Hash), Raw: signed.Raw}}
+	obs, _, err := telemetry.New(ctx, slog.Default(), false)
+	requireError(t, err, nil)
+	worker := txmanager.New(s.transactions, chain, cfg, obs, slog.Default(), nil)
+	requireError(t, worker.ReconcileOne(ctx, ctx), nil)
+	if !chain.sent {
+		t.Fatalf("admission %s was not broadcast", a.ID)
+	}
+	// ClaimDue is not deployment-scoped, so put this request ahead of other chains.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, a.ID)
+	requireError(t, err, nil)
+	claim := must(s.transactions.ClaimDue(ctx, time.Minute))(t)
+	if claim.ID != a.ID || claim.SenderNonce == nil || *claim.SenderNonce != nonce || !reflect.DeepEqual(claim.Signed, &signed) {
+		t.Fatalf("lost issued attempt for %s: %+v", a.ID, claim)
+	}
+	return claim
 }
 
 func must[T any](value T, err error) func(*testing.T) T {
@@ -474,16 +531,8 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	if admissions[0].ID == admissions[1].ID {
 		t.Fatal("chains sharing the payer and nonces reused an admission")
 	}
-	_, err := writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = statement_timestamp() - interval '1 second'
-		WHERE id = $1::text::uuid`, admissions[0].ID)
-	requireError(t, err, nil)
-	claim := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
-	if claim.ID != admissions[0].ID {
-		t.Fatalf("claimed %s, expected %s", claim.ID, admissions[0].ID)
-	}
-	must(writer.transactions.ReserveNonce(ctx, claim, 0))(t)
 	hash := "0x" + strings.Repeat("f", 64)
-	requireError(t, writer.transactions.SaveSigned(ctx, claim, txmanager.SignedTx{Hash: hash, Raw: []byte{1}}), nil)
+	claim := issueAdmission(t, ctx, writer, admissions[0], 0, txmanager.SignedTx{Hash: hash, Raw: []byte{1}})
 	must(reader.DeploymentStatusByHash(ctx, testDeployment, hash))(t)
 	if _, err := reader.DeploymentStatusByHash(ctx, otherChain, hash); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("status visible through another chain: %v", err)
@@ -505,8 +554,7 @@ func TestDeploymentCollisionAndSharedDemand(t *testing.T) {
 	assertDemand(2)
 	requireError(t, writer.transactions.RecordReceipt(ctx, claim, txmanager.Receipt{BlockHash: hash, BlockNumber: 9}, time.Hour), nil)
 	assertDemand(0)
-	_, err = writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = statement_timestamp() - interval '1 second'
-		WHERE id = $1::text::uuid`, claim.ID)
+	_, err := writer.pool.Exec(ctx, `UPDATE tx_requests SET due_at = '-infinity' WHERE id = $1::text::uuid`, claim.ID)
 	requireError(t, err, nil)
 	recheck := must(writer.transactions.ClaimDue(ctx, time.Minute))(t)
 	if recheck.ID != claim.ID {
